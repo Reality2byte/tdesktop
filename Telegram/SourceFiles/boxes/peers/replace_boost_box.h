@@ -9,11 +9,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/object_ptr.h"
 
+class QPainter;
+
 namespace style {
 struct UserpicsRow;
 } // namespace style
 
 class ChannelData;
+
+namespace Data {
+struct UniqueGift;
+} // namespace Data
 
 namespace Main {
 class Session;
@@ -60,6 +66,9 @@ object_ptr<Ui::BoxContent> ReassignBoostsBox(
 enum class UserpicsTransferType {
 	BoostReplace,
 	StarRefJoin,
+	AuctionRecipient,
+	ChannelFutureOwner,
+	GuardBotReplace,
 };
 [[nodiscard]] object_ptr<Ui::RpWidget> CreateUserpicsTransfer(
 	not_null<Ui::RpWidget*> parent,
@@ -72,3 +81,20 @@ enum class UserpicsTransferType {
 	rpl::producer<std::vector<not_null<PeerData*>>> peers,
 	const style::UserpicsRow &st,
 	int limit);
+
+[[nodiscard]] object_ptr<Ui::RpWidget> CreateGiftTransfer(
+	not_null<Ui::RpWidget*> parent,
+	std::shared_ptr<Data::UniqueGift> unique,
+	not_null<PeerData*> to);
+
+using PaintRoundImageCallback = Fn<void(
+	QPainter &p,
+	int x,
+	int y,
+	int outerWidth,
+	int size)>;
+
+[[nodiscard]] PaintRoundImageCallback GenerateGiftUniqueUserpicCallback(
+	not_null<Main::Session*> session,
+	std::shared_ptr<Data::UniqueGift> unique,
+	Fn<void()> update);

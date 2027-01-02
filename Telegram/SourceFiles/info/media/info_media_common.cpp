@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "history/history_item.h"
 #include "storage/storage_shared_media.h"
+
 #include "styles/style_info.h"
 #include "styles/style_overview.h"
 
@@ -28,10 +29,18 @@ UniversalMsgId GetUniversalId(not_null<const BaseLayout*> layout) {
 	return GetUniversalId(layout->getItem()->fullId());
 }
 
+uint64 GetLayoutCacheKey(not_null<const BaseLayout*> layout) {
+	return uint64(reinterpret_cast<quintptr>(layout.get()));
+}
+
 bool ChangeItemSelection(
 		ListSelectedMap &selected,
 		not_null<const HistoryItem*> item,
-		ListItemSelectionData selectionData) {
+		ListItemSelectionData selectionData,
+		int limit) {
+	if (!limit) {
+		limit = MaxSelectedItems;
+	}
 	const auto changeExisting = [&](auto it) {
 		if (it == selected.cend()) {
 			return false;
@@ -41,7 +50,7 @@ bool ChangeItemSelection(
 		}
 		return false;
 	};
-	if (selected.size() < MaxSelectedItems) {
+	if (selected.size() < limit) {
 		const auto &[i, ok] = selected.try_emplace(item, selectionData);
 		if (ok) {
 			return true;
@@ -52,12 +61,13 @@ bool ChangeItemSelection(
 }
 
 int MinItemHeight(Type type, int width) {
-	auto &songSt = st::overviewFileLayout;
+	const auto &songSt = st::overviewFileLayout;
 
 	switch (type) {
 	case Type::Photo:
 	case Type::GIF:
 	case Type::Video:
+	case Type::PhotoVideo:
 	case Type::RoundFile: {
 		auto itemsLeft = st::infoMediaSkip;
 		auto itemsInRow = (width - itemsLeft)

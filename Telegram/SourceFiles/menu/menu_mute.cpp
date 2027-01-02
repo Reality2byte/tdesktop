@@ -8,10 +8,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "menu/menu_mute.h"
 
 #include "boxes/ringtones_box.h"
-#include "data/data_session.h"
-#include "data/data_thread.h"
 #include "data/notify/data_notify_settings.h"
 #include "data/notify/data_peer_notify_settings.h"
+#include "data/data_session.h"
+#include "data/data_thread.h"
 #include "info/profile/info_profile_values.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
@@ -22,14 +22,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/animation_value.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/format_values.h"
-#include "ui/widgets/checkbox.h"
 #include "ui/widgets/menu/menu_action.h"
+#include "ui/widgets/checkbox.h"
 #include "ui/widgets/popup_menu.h"
-#include "ui/painter.h"
-#include "styles/style_boxes.h"
+
 #include "styles/style_info.h" // infoTopBarMenu
-#include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
+
+#include <QtGui/QPainter>
 
 namespace MuteMenu {
 namespace {
@@ -60,16 +60,32 @@ void IconWithText::setData(const QString &text, const QPoint &iconPosition) {
 void IconWithText::paintEvent(QPaintEvent *e) {
 	Ui::Menu::Action::paintEvent(e);
 
+	const auto &font = st::menuIconMuteForAnyTextFont;
+	const auto available = st().itemPadding.left()
+		- _iconPosition.x()
+		- st::menuIconMuteForAnyTextSkip;
+	auto text = _text;
+	if (font->width(text) > available) {
+		text.removeIf([](QChar ch) { return ch.isSpace(); });
+	}
+	const auto width = font->width(text);
+
 	auto p = QPainter(this);
-	p.setFont(st::menuIconMuteForAnyTextFont);
+	if (width > available && available > 0) {
+		const auto scale = available / float64(width);
+		p.translate(_iconPosition);
+		p.scale(scale, scale);
+		p.translate(-_iconPosition);
+	}
+	p.setFont(font);
 	p.setPen(st::menuIconColor);
-	p.drawText(_iconPosition, _text);
+	p.drawText(_iconPosition, text);
 }
 
 class MuteItem final : public Ui::Menu::Action {
 public:
 	MuteItem(
-		not_null<RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
 		Descriptor descriptor);
 
@@ -80,24 +96,25 @@ private:
 	const QPoint _itemIconPosition;
 	Ui::Animations::Simple _animation;
 	bool _isMuted = false;
-	bool _inited;
+	bool _inited = false;
 
 };
 
 MuteItem::MuteItem(
-	not_null<RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
 	Descriptor descriptor)
 : Ui::Menu::Action(
 	parent,
 	st,
-	Ui::CreateChild<QAction>(parent.get()),
+	QString(),
+	nullptr,
 	nullptr,
 	nullptr)
 , _itemIconPosition(st.itemIconPosition) {
 	descriptor.isMutedValue(
-	) | rpl::start_with_next([=](bool isMuted) {
-		action()->setText(isMuted
+	) | rpl::on_next([=](bool isMuted) {
+		setText(isMuted
 			? tr::lng_mute_menu_duration_unmute(tr::now)
 			: tr::lng_mute_menu_duration_forever(tr::now));
 		if (_inited && isMuted == _isMuted) {
@@ -113,13 +130,13 @@ MuteItem::MuteItem(
 	}, lifetime());
 	_animation.stop();
 
-	setClickedCallback([=] {
+	setActionTriggered([=] {
 		descriptor.updateMutePeriod(_isMuted ? 0 : kMuteForeverValue);
 	});
 }
 
 void MuteItem::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto progress = _animation.value(_isMuted ? 1. : 0.);
 	const auto color = anim::color(
@@ -202,7 +219,7 @@ void PickMuteBox(
 			return;
 		}
 		state->menu = base::make_unique_q<Ui::PopupMenu>(
-			top,
+			box,
 			st::popupMenuWithIcons);
 		state->menu->addAction(
 			tr::lng_manage_messages_ttl_after_custom(tr::now),
@@ -253,6 +270,7 @@ Descriptor ThreadDescriptor(not_null<Data::Thread*> thread) {
 		.currentSound = currentSound,
 		.updateSound = updateSound,
 		.updateMutePeriod = updateMutePeriod,
+		.volumeController = Data::ThreadRingtonesVolumeController(thread),
 	};
 }
 
@@ -290,7 +308,17 @@ Descriptor DefaultDescriptor(
 		.currentSound = currentSound,
 		.updateSound = updateSound,
 		.updateMutePeriod = updateMutePeriod,
+		.volumeController = DefaultRingtonesVolumeController(session, type),
 	};
+}
+
+bool ToggleMuteForever(not_null<Data::Thread*> thread) {
+	const auto settings = &thread->owner().notifySettings();
+	const auto muted = !settings->isMuted(thread);
+	settings->update(thread, muted
+		? Data::MuteValue{ .forever = true }
+		: Data::MuteValue{ .unmute = true });
+	return muted;
 }
 
 void FillMuteMenu(
@@ -304,7 +332,8 @@ void FillMuteMenu(
 				RingtonesBox,
 				session,
 				*currentSound,
-				descriptor.updateSound));
+				descriptor.updateSound,
+				descriptor.volumeController));
 		}
 	};
 	menu->addAction(
@@ -337,18 +366,16 @@ void FillMuteMenu(
 		};
 
 		auto item = base::make_unique_q<IconWithText>(
-			menu,
+			menu->menu(),
 			st,
-			Ui::Menu::CreateAction(
-				menu->menu().get(),
-				tr::lng_mute_menu_duration_any(
-					tr::now,
-					lt_duration,
-					Ui::FormatMuteFor(muteFor)),
-				callback),
+			tr::lng_mute_menu_duration_any(
+				tr::now,
+				lt_duration,
+				Ui::FormatMuteFor(muteFor)),
+			callback,
 			&st::menuIconMuteForAny,
 			&st::menuIconMuteForAny);
-		item->setData(Ui::FormatMuteForTiny(muteFor), iconTextPosition);
+		item->setData(Ui::FormatMuteForBadge(muteFor), iconTextPosition);
 		menu->addAction(std::move(item));
 	}
 
@@ -358,21 +385,25 @@ void FillMuteMenu(
 		&st::menuIconMuteFor);
 
 	menu->addAction(
-		base::make_unique_q<MuteItem>(menu, menu->st().menu, descriptor));
+		base::make_unique_q<MuteItem>(
+			menu->menu(),
+			menu->st().menu,
+			descriptor));
 }
 
 void SetupMuteMenu(
 		not_null<Ui::RpWidget*> parent,
 		rpl::producer<> triggers,
 		Fn<std::optional<Descriptor>()> makeDescriptor,
-		std::shared_ptr<Ui::Show> show) {
+		std::shared_ptr<Ui::Show> show,
+		Fn<QPoint()> positionCallback) {
 	struct State {
 		base::unique_qptr<Ui::PopupMenu> menu;
 	};
 	const auto state = parent->lifetime().make_state<State>();
 	std::move(
 		triggers
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (state->menu) {
 			return;
 		} else if (const auto descriptor = makeDescriptor()) {
@@ -380,7 +411,9 @@ void SetupMuteMenu(
 				parent,
 				st::popupMenuWithIcons);
 			FillMuteMenu(state->menu.get(), *descriptor, show);
-			state->menu->popup(QCursor::pos());
+			state->menu->popup(positionCallback
+				? positionCallback()
+				: QCursor::pos());
 		}
 	}, parent->lifetime());
 }

@@ -7,15 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/filter_icon_panel.h"
 
-#include "ui/widgets/shadow.h"
-#include "ui/image/image_prepare.h"
+#include "core/application.h"
+#include "lang/lang_keys.h"
 #include "ui/effects/panel_animation.h"
-#include "ui/ui_utility.h"
+#include "ui/image/image_prepare.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/shadow.h"
+#include "ui/cached_round_corners.h"
 #include "ui/filter_icons.h"
 #include "ui/painter.h"
-#include "ui/cached_round_corners.h"
-#include "lang/lang_keys.h"
-#include "core/application.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_chat_helpers.h"
 #include "styles/style_window.h"
 
@@ -68,10 +70,14 @@ constexpr auto kIcons = std::array{
 
 } // namespace
 
-FilterIconPanel::FilterIconPanel(QWidget *parent)
+FilterIconPanel::FilterIconPanel(
+	QWidget *parent,
+	std::optional<FilterIcon> current)
 : RpWidget(parent)
 , _inner(Ui::CreateChild<Ui::RpWidget>(this))
-, _innerBg(ImageRoundRadius::Small, st::dialogsBg) {
+, _innerBg(st::emojiPanRadius, st::dialogsBg)
+, _current(current)
+, _shadow(st::emojiPanAnimation.shadow) {
 	setup();
 }
 
@@ -79,7 +85,7 @@ FilterIconPanel::~FilterIconPanel() {
 	hideFast();
 }
 
-rpl::producer<FilterIcon> FilterIconPanel::chosen() const {
+rpl::producer<FilterIconChosen> FilterIconPanel::chosen() const {
 	return _chosen.events();
 }
 
@@ -93,7 +99,7 @@ void FilterIconPanel::setup() {
 	macWindowDeactivateEvents(
 	) | rpl::filter([=] {
 		return !isHidden();
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		hideAnimated();
 	}, lifetime());
 
@@ -115,17 +121,36 @@ void FilterIconPanel::setupInner() {
 		st::windowFilterIconPadding).size();
 	_inner->resize(full);
 
+	const auto header = st::windowFilterIconHeaderPosition;
+	const auto reset = Ui::CreateChild<LinkButton>(
+		_inner,
+		tr::lng_background_reset_default(tr::now));
+	reset->resizeToWidth(std::min(reset->naturalWidth(), full.width() / 2));
+	reset->moveToRight(header.x(), header.y());
+	reset->setVisible(_current.has_value());
+	reset->setClickedCallback([=] { _chosen.fire({}); });
+	chosen() | rpl::on_next([=](FilterIconChosen choice) {
+		_current = choice.icon;
+		reset->setVisible(_current.has_value());
+		_inner->update();
+	}, _inner->lifetime());
+
 	_inner->paintRequest(
-		) | rpl::start_with_next([=](QRect clip) {
-		auto p = Painter(_inner);
+	) | rpl::on_next([=](QRect clip) {
+		auto p = QPainter(_inner);
 		_innerBg.paint(p, _inner->rect());
 		p.setFont(st::emojiPanHeaderFont);
 		p.setPen(st::emojiPanHeaderFg);
-		p.drawTextLeft(
-			st::windowFilterIconHeaderPosition.x(),
-			st::windowFilterIconHeaderPosition.y(),
-			_inner->width(),
-			tr::lng_filters_icon_header(tr::now));
+		const auto available = full.width()
+			- 2 * header.x()
+			- (_current ? reset->width() + header.x() : 0);
+		const auto title = tr::lng_filters_icon_header(tr::now);
+		Ui::DrawTextLeft(
+			p,
+			header.x(),
+			header.y(),
+			full.width(),
+			st::emojiPanHeaderFont->elided(title, available));
 
 		const auto selected = (_pressed >= 0) ? _pressed : _selected;
 		for (auto i = 0; i != kIcons.size(); ++i) {
@@ -134,7 +159,14 @@ void FilterIconPanel::setupInner() {
 				continue;
 			}
 			const auto over = (i == selected);
-			if (over) {
+			const auto current = (kIcons[i] == _current);
+			if (current) {
+				const auto hq = PainterHighQualityEnabler(p);
+				p.setPen(Qt::NoPen);
+				p.setBrush(st::activeButtonBg);
+				const auto circle = QRect(0, 0, rect.height(), rect.height());
+				p.drawEllipse(style::centerrect(rect, circle));
+			} else if (over) {
 				Ui::FillRoundRect(
 					p,
 					rect,
@@ -145,7 +177,9 @@ void FilterIconPanel::setupInner() {
 			icon->paintInCenter(
 				p,
 				rect,
-				(over
+				(current
+					? st::activeButtonFg
+					: over
 					? st::dialogsUnreadBgMutedOver
 					: st::dialogsUnreadBgMuted)->c);
 		}
@@ -153,7 +187,7 @@ void FilterIconPanel::setupInner() {
 
 	_inner->setMouseTracking(true);
 	_inner->events(
-	) | rpl::start_with_next([=](not_null<QEvent*> e) {
+	) | rpl::on_next([=](not_null<QEvent*> e) {
 		switch (e->type()) {
 		case QEvent::Leave: setSelected(-1); break;
 		case QEvent::MouseMove:
@@ -240,12 +274,15 @@ void FilterIconPanel::mouseRelease(Qt::MouseButton button) {
 	setPressed(-1);
 	if (pressed == _selected && pressed >= 0) {
 		Assert(pressed < kIcons.size());
-		_chosen.fire_copy(kIcons[pressed]);
+		_chosen.fire({
+			.icon = kIcons[pressed],
+			.geometry = countRect(pressed).translated(_inner->pos()),
+		});
 	}
 }
 
 void FilterIconPanel::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	// This call can finish _a_show animation and destroy _showAnimation.
 	const auto opacityAnimating = _a_opacity.animating();
@@ -276,11 +313,7 @@ void FilterIconPanel::paintEvent(QPaintEvent *e) {
 		hideFinished();
 	} else {
 		if (!_cache.isNull()) _cache = QPixmap();
-		Ui::Shadow::paint(
-			p,
-			innerRect(),
-			width(),
-			st::emojiPanAnimation.shadow);
+		_shadow.paint(p, innerRect(), st::emojiPanRadius);
 	}
 }
 
@@ -296,7 +329,7 @@ void FilterIconPanel::leaveEventHook(QEvent *e) {
 	} else {
 		_hideTimer.callOnce(kHideTimeoutMs);
 	}
-	return TWidget::leaveEventHook(e);
+	return RpWidget::leaveEventHook(e);
 }
 
 void FilterIconPanel::otherEnter() {
@@ -375,14 +408,15 @@ void FilterIconPanel::startShowAnimation() {
 	if (!_a_show.animating()) {
 		auto image = grabForAnimation();
 
-		_showAnimation = std::make_unique<Ui::PanelAnimation>(st::emojiPanAnimation, Ui::PanelAnimation::Origin::TopRight);
+		_showAnimation = std::make_unique<Ui::PanelAnimation>(st::emojiPanAnimation, Ui::PanelAnimation::Origin::TopLeft);
 		auto inner = rect().marginsRemoved(st::emojiPanMargins);
 		_showAnimation->setFinalImage(
 			std::move(image),
 			QRect(
 				inner.topLeft() * style::DevicePixelRatio(),
-				inner.size() * style::DevicePixelRatio()));
-		_showAnimation->setCornerMasks(Images::CornersMask(ImageRoundRadius::Small));
+				inner.size() * style::DevicePixelRatio()),
+			st::emojiPanRadius);
+		_showAnimation->setCornerMasks(Images::CornersMask(st::emojiPanRadius));
 		_showAnimation->start();
 	}
 	hideChildren();

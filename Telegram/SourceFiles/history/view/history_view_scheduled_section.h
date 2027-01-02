@@ -7,13 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "window/section_widget.h"
-#include "window/section_memento.h"
-#include "history/view/history_view_list_widget.h"
-#include "history/view/history_view_corner_buttons.h"
 #include "data/data_messages.h"
+#include "history/view/history_view_corner_buttons.h"
+#include "history/view/history_view_list_widget.h"
+#include "window/section_memento.h"
+#include "window/section_widget.h"
 
+class QPainter;
 class History;
+class SendFilesBox;
 enum class SendMediaType;
 struct SendingAlbum;
 
@@ -33,13 +35,15 @@ namespace Api {
 struct MessageToSend;
 struct SendOptions;
 struct SendAction;
+struct MediaEdit;
 } // namespace Api
 
 namespace Ui {
-class ScrollArea;
+class ElasticScroll;
 class PlainShadow;
 class FlatButton;
 struct PreparedList;
+struct PreparedBundle;
 class SendFilesWay;
 class ImportantTooltip;
 } // namespace Ui
@@ -82,7 +86,6 @@ public:
 
 	not_null<History*> history() const;
 	Dialogs::RowDescriptor activeChat() const override;
-	bool preventsClose(Fn<void()> &&continueCallback) const override;
 
 	bool hasTopBarShadow() const override {
 		return true;
@@ -95,6 +98,8 @@ public:
 		not_null<Window::SectionMemento*> memento,
 		const Window::SectionShow &params) override;
 	std::shared_ptr<Window::SectionMemento> createMemento() override;
+	auto createIdentityMemento()
+		-> std::shared_ptr<Window::SectionMemento> override;
 	bool showMessage(
 		PeerId peerId,
 		const Window::SectionShow &params,
@@ -138,7 +143,8 @@ public:
 	void listMarkContentsRead(
 		const base::flat_set<not_null<HistoryItem*>> &items) override;
 	MessagesBarData listMessagesBar(
-		const std::vector<not_null<Element*>> &elements) override;
+		const std::vector<not_null<Element*>> &elements,
+		bool markLastAsRead) override;
 	void listContentRefreshed() override;
 	void listUpdateDateLink(
 		ClickHandlerPtr &link,
@@ -170,13 +176,15 @@ public:
 		FullMsgId context,
 		bool showInMediaView) override;
 	void listPaintEmpty(
-		Painter &p,
+		QPainter &p,
 		const Ui::ChatPaintContext &context) override;
 	QString listElementAuthorRank(not_null<const Element*> view) override;
 	bool listElementHideTopicButton(not_null<const Element*> view) override;
 	History *listTranslateHistory() override;
 	void listAddTranslatedItems(
 		not_null<TranslateTracker*> tracker) override;
+	Ui::ElasticScroll *listScrollArea() const override;
+	bool listThanosEffectEnabled() const override;
 
 	// CornerButtonsDelegate delegate.
 	void cornerButtonsShowAtPosition(
@@ -202,6 +210,9 @@ private:
 	void updateInnerVisibleArea();
 	void updateControlsGeometry();
 	void updateAdaptiveLayout();
+	void refreshBottomShadow();
+	[[nodiscard]] auto createIdentityMementoTyped()
+		-> std::shared_ptr<ScheduledMemento>;
 	void saveState(not_null<ScheduledMemento*> memento);
 	void restoreState(not_null<ScheduledMemento*> memento);
 	void showAtPosition(
@@ -215,6 +226,7 @@ private:
 	void clearProcessingVideoTracking(bool fast);
 
 	void setupComposeControls();
+	void topicDestroyed();
 
 	void setupDragArea();
 
@@ -224,8 +236,13 @@ private:
 
 	[[nodiscard]] Api::SendAction prepareSendAction(
 		Api::SendOptions options) const;
-	void send();
+	[[nodiscard]] bool showSendMessageError(
+		const TextWithTags &textWithTags) const;
+	void sendScheduled(Api::SendOptions initialOptions);
 	void send(Api::SendOptions options);
+	void sendTextWithTags(
+		TextWithTags textWithTags,
+		Api::SendOptions options);
 	void sendVoice(const Controls::VoiceToSend &data);
 	void sendVoice(
 		const Controls::VoiceToSend &data,
@@ -234,10 +251,11 @@ private:
 		not_null<HistoryItem*> item,
 		Api::SendOptions options,
 		mtpRequestId *const saveEditMsgRequestId,
-		bool spoilered);
+		Api::MediaEdit mediaEdit);
 	void highlightSingleNewMessage(const Data::MessagesSlice &slice);
 	void chooseAttach();
-	[[nodiscard]] SendMenu::Details sendMenuDetails() const;
+	[[nodiscard]] SendMenu::Details sendMenuDetails() const override;
+	bool processChosenSticker(ChatHelpers::FileChosen &&chosen) override;
 
 	void pushReplyReturn(not_null<HistoryItem*> item);
 	void checkReplyReturns();
@@ -256,15 +274,11 @@ private:
 		std::optional<bool> overrideSendImagesAsPhotos,
 		const QString &insertTextOnCancel = QString());
 	bool showSendingFilesError(const Ui::PreparedList &list) const;
-	bool showSendingFilesError(
-		const Ui::PreparedList &list,
-		std::optional<bool> compress) const;
+	bool showSendingFilesError(const Ui::PreparedBundle &bundle) const;
+
 	void sendingFilesConfirmed(
-		Ui::PreparedList &&list,
-		Ui::SendFilesWay way,
-		TextWithTags &&caption,
-		Api::SendOptions options,
-		bool ctrlShiftEnter);
+		std::shared_ptr<Ui::PreparedBundle> bundle,
+		Api::SendOptions options);
 
 	bool sendExistingDocument(
 		not_null<DocumentData*> document,
@@ -285,11 +299,13 @@ private:
 	const not_null<History*> _history;
 	const Data::ForumTopic *_forumTopic;
 	std::shared_ptr<Ui::ChatTheme> _theme;
-	object_ptr<Ui::ScrollArea> _scroll;
+	object_ptr<Ui::ElasticScroll> _scroll;
 	QPointer<ListWidget> _inner;
 	object_ptr<TopBarWidget> _topBar;
 	object_ptr<Ui::PlainShadow> _topBarShadow;
+	base::unique_qptr<Ui::PlainShadow> _bottomShadow;
 	std::unique_ptr<ComposeControls> _composeControls;
+	QPointer<SendFilesBox> _sendFilesBox;
 	bool _skipScrollEvent = false;
 
 	Data::MessagePosition _processingVideoPosition;
@@ -327,6 +343,10 @@ public:
 		return _history;
 	}
 
+	[[nodiscard]] const Data::ForumTopic *forumTopic() const {
+		return _forumTopic;
+	}
+
 	[[nodiscard]] not_null<ListMemento*> list() {
 		return &_list;
 	}
@@ -335,9 +355,11 @@ public:
 		return _sentToScheduledId;
 	}
 
+	Data::ForumTopic *topicForRemoveRequests() const override;
+
 private:
 	const not_null<History*> _history;
-	const Data::ForumTopic *_forumTopic;
+	Data::ForumTopic *_forumTopic;
 	ListMemento _list;
 	MsgId _sentToScheduledId = 0;
 

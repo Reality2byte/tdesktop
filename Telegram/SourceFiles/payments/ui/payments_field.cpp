@@ -7,15 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/ui/payments_field.h"
 
-#include "ui/widgets/fields/input_field.h"
-#include "ui/boxes/country_select_box.h"
-#include "ui/text/format_values.h"
-#include "ui/ui_utility.h"
-#include "ui/widgets/fields/special_fields.h"
-#include "countries/countries_instance.h"
 #include "base/platform/base_platform_info.h"
 #include "base/event_filter.h"
-#include "base/qt/qt_common_adapters.h"
+#include "countries/countries_instance.h"
+#include "ui/boxes/country_select_box.h"
+#include "ui/text/format_values.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/fields/special_fields.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_payments.h"
 
 #include <QtCore/QRegularExpression>
@@ -136,19 +136,19 @@ struct SimpleFieldState {
 [[nodiscard]] bool IsBackspace(const FieldValidateRequest &request) {
 	return (request.wasAnchor == request.wasPosition)
 		&& (request.wasPosition == request.nowPosition + 1)
-		&& (base::StringViewMid(request.wasValue, 0, request.wasPosition - 1)
-			== base::StringViewMid(request.nowValue, 0, request.nowPosition))
-		&& (base::StringViewMid(request.wasValue, request.wasPosition)
-			== base::StringViewMid(request.nowValue, request.nowPosition));
+		&& (QStringView(request.wasValue).mid(0, request.wasPosition - 1)
+			== QStringView(request.nowValue).mid(0, request.nowPosition))
+		&& (QStringView(request.wasValue).mid(request.wasPosition)
+			== QStringView(request.nowValue).mid(request.nowPosition));
 }
 
 [[nodiscard]] bool IsDelete(const FieldValidateRequest &request) {
 	return (request.wasAnchor == request.wasPosition)
 		&& (request.wasPosition == request.nowPosition)
-		&& (base::StringViewMid(request.wasValue, 0, request.wasPosition)
-			== base::StringViewMid(request.nowValue, 0, request.nowPosition))
-		&& (base::StringViewMid(request.wasValue, request.wasPosition + 1)
-			== base::StringViewMid(request.nowValue, request.nowPosition));
+		&& (QStringView(request.wasValue).mid(0, request.wasPosition)
+			== QStringView(request.nowValue).mid(0, request.nowPosition))
+		&& (QStringView(request.wasValue).mid(request.wasPosition + 1)
+			== QStringView(request.nowValue).mid(request.nowPosition));
 }
 
 [[nodiscard]] auto MoneyValidator(const CurrencyRule &rule) {
@@ -256,6 +256,30 @@ struct SimpleFieldState {
 		return true;
 	}
 	Unexpected("FieldType in Payments::Ui::UseMaskedField.");
+}
+
+[[nodiscard]] Qt::InputMethodHints HintsForType(FieldType type) {
+	switch (type) {
+	case FieldType::Text:
+	case FieldType::Country:
+		return {};
+	case FieldType::Email:
+		return Qt::ImhEmailCharactersOnly
+			| Qt::ImhNoAutoUppercase
+			| Qt::ImhNoPredictiveText;
+	case FieldType::CardNumber:
+	case FieldType::CardCVC:
+		return Qt::ImhDigitsOnly
+			| Qt::ImhNoPredictiveText
+			| Qt::ImhSensitiveData;
+	case FieldType::CardExpireDate:
+		return Qt::ImhDigitsOnly | Qt::ImhNoPredictiveText;
+	case FieldType::Phone:
+		return Qt::ImhDialableCharactersOnly | Qt::ImhNoPredictiveText;
+	case FieldType::Money:
+		return Qt::ImhFormattedNumbersOnly | Qt::ImhNoPredictiveText;
+	}
+	Unexpected("FieldType in Payments::Ui::HintsForType.");
 }
 
 [[nodiscard]] base::unique_qptr<RpWidget> CreateWrap(
@@ -375,7 +399,7 @@ struct SimpleFieldState {
 	};
 	std::move(
 		textPossiblyChanged
-	) | rpl::start_with_next(updateRight, result->lifetime());
+	) | rpl::on_next(updateRight, result->lifetime());
 	if (state->left) {
 		state->left->raise();
 	}
@@ -433,6 +457,9 @@ Field::Field(QWidget *parent, FieldConfig &&config)
 , _countryIso2(config.value) {
 	if (_masked) {
 		setupMaskedGeometry();
+		_masked->setInputMethodHints(HintsForType(_config.type));
+	} else {
+		_input->setInputMethodHints(HintsForType(_config.type));
 	}
 	if (_config.type == FieldType::Country) {
 		setupCountry();
@@ -473,16 +500,20 @@ rpl::producer<> Field::submitted() const {
 	return _submitted.events();
 }
 
+rpl::producer<> Field::textPossiblyChanged() const {
+	return _textPossiblyChanged.events();
+}
+
 void Field::setupMaskedGeometry() {
 	Expects(_masked != nullptr);
 
 	_wrap->resize(_masked->size());
 	_wrap->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		_masked->resize(width, _masked->height());
 	}, _masked->lifetime());
 	_masked->heightValue(
-	) | rpl::start_with_next([=](int height) {
+	) | rpl::on_next([=](int height) {
 		_wrap->resize(_wrap->width(), height);
 	}, _masked->lifetime());
 }
@@ -506,7 +537,7 @@ void Field::setupCountry() {
 			CountrySelectBox::Type::Countries);
 		const auto raw = box.data();
 		raw->countryChosen(
-		) | rpl::start_with_next([=](QString iso2) {
+		) | rpl::on_next([=](QString iso2) {
 			_countryIso2 = iso2;
 			_masked->setText(Countries::Instance().countryNameByISO2(iso2));
 			_masked->hideError();
@@ -519,7 +550,7 @@ void Field::setupCountry() {
 				}
 			}
 		}, _masked->lifetime());
-		raw->boxClosing() | rpl::start_with_next([=] {
+		raw->boxClosing() | rpl::on_next([=] {
 			setFocus();
 		}, _masked->lifetime());
 		_config.showBox(std::move(box));
@@ -613,7 +644,7 @@ void Field::setupValidator(Fn<ValidateResult(ValidateRequest)> validator) {
 		const auto raw = _input->rawTextEdit();
 		QObject::connect(raw, &QTextEdit::cursorPositionChanged, save);
 		_input->changes(
-		) | rpl::start_with_next(validate, _input->lifetime());
+		) | rpl::on_next(validate, _input->lifetime());
 	}
 }
 
@@ -652,21 +683,21 @@ void Field::setupSubmit() {
 		QObject::connect(_masked, &MaskedInputField::submitted, submitted);
 	} else {
 		_input->submits(
-		) | rpl::start_with_next(submitted, _input->lifetime());
+		) | rpl::on_next(submitted, _input->lifetime());
 	}
 }
 
 void Field::setNextField(not_null<Field*> field) {
 	_nextField = field;
 
-	finished() | rpl::start_with_next([=] {
+	finished() | rpl::on_next([=] {
 		field->setFocus();
 	}, _masked ? _masked->lifetime() : _input->lifetime());
 }
 
 void Field::setPreviousField(not_null<Field*> field) {
 	frontBackspace(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		field->setFocus();
 	}, _masked ? _masked->lifetime() : _input->lifetime());
 }

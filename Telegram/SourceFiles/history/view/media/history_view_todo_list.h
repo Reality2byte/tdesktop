@@ -7,10 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/weak_ptr.h"
+#include "data/data_todo_list.h"
 #include "history/view/media/history_view_media.h"
 #include "ui/effects/animations.h"
-#include "data/data_todo_list.h"
-#include "base/weak_ptr.h"
+
+class QPainter;
 
 namespace Ui {
 class RippleAnimation;
@@ -29,7 +31,7 @@ public:
 		Element *replacing);
 	~TodoList();
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 
 	bool toggleSelectionByHandlerClick(const ClickHandlerPtr &p) const override {
@@ -53,7 +55,7 @@ public:
 	TextForMimeData selectedText(TextSelection selection) const override;
 
 	void paintBubbleFireworks(
-		Painter &p,
+		QPainter &p,
 		const QRect &bubble,
 		crl::time ms) const override;
 
@@ -63,6 +65,8 @@ public:
 
 	void unloadHeavyPart() override;
 	bool hasHeavyPart() const override;
+
+	void hideSpoilers() override;
 
 	std::vector<TodoTaskInfo> takeTasksInfo() override;
 
@@ -90,7 +94,7 @@ private:
 	void setupPreviousState(const std::vector<TodoTaskInfo> &info);
 
 	int paintTask(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
@@ -98,22 +102,27 @@ private:
 		int outerWidth,
 		const PaintContext &context) const;
 	void paintRadio(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
 		const PaintContext &context) const;
 	void paintStatus(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
 		const PaintContext &context) const;
 	void paintBottom(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int paintw,
+		const PaintContext &context) const;
+	void appendTaskHighlight(
+		int id,
+		int top,
+		int height,
 		const PaintContext &context) const;
 
 	void radialAnimationCallback() const;
@@ -121,7 +130,8 @@ private:
 	void toggleRipple(Task &task, bool pressed);
 	void toggleCompletion(int id);
 
-	[[nodiscard]] int bottomButtonHeight() const;
+	[[nodiscard]] int countTopSkip() const;
+	[[nodiscard]] int footerHeight() const;
 
 	const not_null<TodoListData*> _todolist;
 	int _todoListVersion = 0;

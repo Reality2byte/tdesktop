@@ -7,9 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_types.h"
 
-#include "ui/widgets/fields/input_field.h"
-#include "storage/cache/storage_cache_types.h"
 #include "base/openssl_help.h"
+#include "media/media_common.h"
+#include "storage/cache/storage_cache_types.h"
+#include "ui/widgets/fields/input_field.h"
+
+#include <QtCore/QtEndian>
+#include <QtGui/QTextDocument>
 
 namespace Data {
 namespace {
@@ -48,8 +52,8 @@ Storage::Cache::Key WebDocumentCacheKey(const WebFileLocation &location) {
 	const auto bytes = bytes::make_span(hash);
 	const auto bytes1 = bytes.subspan(0, sizeof(uint32));
 	const auto bytes2 = bytes.subspan(sizeof(uint32), sizeof(uint64));
-	const auto part1 = *reinterpret_cast<const uint32*>(bytes1.data());
-	const auto part2 = *reinterpret_cast<const uint64*>(bytes2.data());
+	const auto part1 = qFromUnaligned<uint32>(bytes1.data());
+	const auto part2 = qFromUnaligned<uint64>(bytes2.data());
 	return Storage::Cache::Key{
 		Data::kWebDocumentCacheTag | (dcId << 32) | part1,
 		part2
@@ -65,9 +69,9 @@ Storage::Cache::Key UrlCacheKey(const QString &location) {
 	const auto bytes3 = bytes.subspan(
 		sizeof(uint32) + sizeof(uint64),
 		sizeof(uint16));
-	const auto part1 = *reinterpret_cast<const uint32*>(bytes1.data());
-	const auto part2 = *reinterpret_cast<const uint64*>(bytes2.data());
-	const auto part3 = *reinterpret_cast<const uint16*>(bytes3.data());
+	const auto part1 = qFromUnaligned<uint32>(bytes1.data());
+	const auto part2 = qFromUnaligned<uint64>(bytes2.data());
+	const auto part3 = qFromUnaligned<uint16>(bytes3.data());
 	return Storage::Cache::Key{
 		Data::kUrlCacheTag | (uint64(part3) << 32) | part1,
 		part2
@@ -75,6 +79,9 @@ Storage::Cache::Key UrlCacheKey(const QString &location) {
 }
 
 Storage::Cache::Key GeoPointCacheKey(const GeoPointLocation &location) {
+	if (location.memoryOnly) {
+		return {};
+	}
 	const auto zoomscale = ((uint32(location.zoom) & 0x0FU) << 8)
 		| (uint32(location.scale) & 0x0FU);
 	const auto widthheight = ((uint32(location.width) & 0xFFFFU) << 16)
@@ -107,8 +114,9 @@ void MessageCursor::fillFrom(not_null<const Ui::InputField*> field) {
 
 void MessageCursor::applyTo(not_null<Ui::InputField*> field) {
 	auto cursor = field->textCursor();
-	cursor.setPosition(anchor, QTextCursor::MoveAnchor);
-	cursor.setPosition(position, QTextCursor::KeepAnchor);
+	const auto end = cursor.document()->characterCount() - 1;
+	cursor.setPosition(std::clamp(anchor, 0, end));
+	cursor.setPosition(std::clamp(position, 0, end), QTextCursor::KeepAnchor);
 	field->setTextCursor(cursor);
 	field->scrollTo(scroll);
 }
@@ -118,16 +126,6 @@ PeerId PeerFromMessage(const MTPmessage &message) {
 		return data.vpeer_id() ? peerFromMTP(*data.vpeer_id()) : PeerId(0);
 	}, [](const auto &data) {
 		return peerFromMTP(data.vpeer_id());
-	});
-}
-
-MTPDmessage::Flags FlagsFromMessage(const MTPmessage &message) {
-	return message.match([](const MTPDmessageEmpty &) {
-		return MTPDmessage::Flags(0);
-	}, [](const MTPDmessage &data) {
-		return data.vflags().v;
-	}, [](const MTPDmessageService &data) {
-		return mtpCastFlags(data.vflags().v);
 	});
 }
 
@@ -157,8 +155,9 @@ BusinessShortcutId BusinessShortcutIdFromMessage(
 bool GoodStickerDimensions(int width, int height) {
 	// Show all .webp (except very large ones) as stickers,
 	// allow to open them in media viewer to see details.
-	constexpr auto kLargetsStickerSide = 2560;
-	return (width > 0)
-		&& (height > 0)
-		&& (width * height <= kLargetsStickerSide * kLargetsStickerSide);
+	constexpr auto kLargestStickerSide = 2560;
+	return ::Media::ValidFrameSize(
+		width,
+		height,
+		kLargestStickerSide * kLargestStickerSide);
 }

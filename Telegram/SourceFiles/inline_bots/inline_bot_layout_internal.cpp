@@ -7,47 +7,75 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "inline_bots/inline_bot_layout_internal.h"
 
-#include "data/data_photo.h"
-#include "data/data_document.h"
-#include "data/data_session.h"
-#include "data/data_file_origin.h"
-#include "data/data_photo_media.h"
-#include "data/data_document_media.h"
-#include "data/stickers/data_stickers.h"
 #include "chat_helpers/gifs_list_widget.h" // ChatHelpers::AddGifAction.
 #include "chat_helpers/stickers_lottie.h"
+#include "data/stickers/data_stickers.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_file_origin.h"
+#include "data/data_photo.h"
+#include "data/data_photo_media.h"
+#include "data/data_session.h"
+// DrawThumbnailAsSongCover
+#include "history/view/media/history_view_document.h"
+#include "history/view/media/history_view_media_common.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/history_location_manager.h"
 #include "inline_bots/inline_bot_result.h"
+#include "lang/lang_keys.h"
 #include "lottie/lottie_single_player.h"
 #include "media/audio/media_audio.h"
 #include "media/clip/media_clip_reader.h"
 #include "media/player/media_player_instance.h"
-#include "history/history_location_manager.h"
-#include "history/view/history_view_cursor_state.h"
-#include "history/view/media/history_view_document.h" // DrawThumbnailAsSongCover
-#include "history/view/media/history_view_media_common.h"
+#include "media/media_common.h"
 #include "ui/image/image.h"
 #include "ui/text/format_values.h"
 #include "ui/cached_round_corners.h"
 #include "ui/painter.h"
-#include "main/main_session.h"
-#include "lang/lang_keys.h"
-#include "styles/style_overview.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_widgets.h"
+#include "styles/style_chat_style.h"
+#include "styles/style_overview.h"
 
 namespace InlineBots {
 namespace Layout {
 namespace internal {
+namespace {
 
 using TextState = HistoryView::TextState;
 
 constexpr auto kMaxInlineArea = 1280 * 720;
+constexpr auto kMaxInlineFrameSide = 4096;
+constexpr auto kThumbnailDurationTolerance = crl::time(250);
+
+using ::Media::ValidFrameSize;
+
+[[nodiscard]] QSize ScaleDown(int w, int h, int maxW, int maxH) {
+	if (w * maxH > h * maxW) {
+		if (maxH < h) {
+			w = w * maxH / h;
+			h = maxH;
+		}
+	} else {
+		if (maxW < w) {
+			h = h * maxW / w;
+			w = maxW;
+		}
+	}
+	return { w, h };
+}
+
+[[nodiscard]] QSize BoundFrameSize(int w, int h) {
+	const auto side = kMaxInlineFrameSide / style::DevicePixelRatio();
+	return HistoryView::DownscaledSize({ w, h }, { side, side });
+}
 
 [[nodiscard]] bool CanPlayInline(not_null<DocumentData*> document) {
-	const auto dimensions = document->dimensions;
-	return dimensions.width() * dimensions.height() <= kMaxInlineArea;
+	return ValidFrameSize(document->dimensions, kMaxInlineArea);
 }
+
+} // namespace
 
 FileBase::FileBase(not_null<Context*> context, std::shared_ptr<Result> result)
 : ItemBase(context, std::move(result)) {
@@ -115,8 +143,9 @@ void Gif::initDimensions() {
 	if (w <= 0 || h <= 0) {
 		_maxw = 0;
 	} else {
-		w = w * st::inlineMediaHeight / h;
-		_maxw = qMax(w, int32(st::inlineResultsMinWidth));
+		const auto bounded = BoundFrameSize(w, h);
+		w = bounded.width() * st::inlineMediaHeight / bounded.height();
+		_maxw = std::max(w, int32(st::inlineResultsMinWidth));
 	}
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
@@ -124,6 +153,8 @@ void Gif::initDimensions() {
 void Gif::setPosition(int32 position) {
 	AbstractLayoutItem::setPosition(position);
 	if (_position < 0) {
+		_video = false;
+		_pendingOriginal.reset();
 		_gif.reset();
 	}
 }
@@ -142,6 +173,9 @@ int Gif::resizeGetHeight(int width) {
 }
 
 QRect Gif::innerContentRect() const {
+	if (_video) {
+		return QRect(0, 0, _width, st::inlineMediaHeight);
+	}
 	ensureDataMediaCreated(getShownDocument());
 
 	const auto size = (!_thumb.isNull())
@@ -150,7 +184,26 @@ QRect Gif::innerContentRect() const {
 	return QRect(QPoint(), size);
 }
 
-void Gif::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+Media::Clip::Reader *Gif::videoReader() const {
+	return (_gif && _gif->started()) ? _gif.get() : nullptr;
+}
+
+std::shared_ptr<const AVFrame> Gif::takeVideoFrame(
+		crl::time now,
+		QSize &scaled) const {
+	const auto reader = videoReader();
+	auto result = reader ? reader->videoFrame() : nullptr;
+	if (result) {
+		scaled = countFrameSize();
+		reader->videoFrameDisplayed(result.get(), scaled, now);
+	}
+	return result;
+}
+
+void Gif::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	const auto document = getShownDocument();
 	ensureDataMediaCreated(document);
 	const auto preview = Data::VideoPreviewState(_dataMedia.get());
@@ -163,15 +216,18 @@ void Gif::paint(Painter &p, const QRect &clip, const PaintContext *context) cons
 	if (loaded
 		&& !_gif
 		&& !_gif.isBad()
+		&& !_inlineOverCap
 		&& CanPlayInline(document)) {
 		auto that = const_cast<Gif*>(this);
+		that->_thumbnailPosition = preview.usingThumbnail() ? 0 : -1;
 		that->_gif = preview.makeAnimation([=](
 				Media::Clip::Notification notification) {
 			that->clipCallback(notification);
 		});
 	}
 
-	const auto animating = (_gif && _gif->started());
+	const auto reader = videoReader();
+	_video = (reader && context->videoLayer && reader->videoFrame());
 	if (displayLoading) {
 		ensureAnimation();
 		if (!_animation->radial.animating()) {
@@ -182,17 +238,19 @@ void Gif::paint(Painter &p, const QRect &clip, const PaintContext *context) cons
 
 	const auto frame = countFrameSize();
 	const auto r = QRect(0, 0, _width, st::inlineMediaHeight);
-	if (animating) {
-		const auto pixmap = _gif->current({
-			.frame = frame,
-			.outer = r.size(),
-		}, context->paused ? 0 : context->ms);
+	if (reader && (!_video || _thumb.isNull())) {
+		const auto pixmap = reader->frameInfo(
+			{ .frame = frame, .outer = r.size() },
+			context->paused ? 0 : context->ms).image;
 		if (_thumb.isNull()) {
 			_thumb = pixmap;
-			_thumbGood = true;
+			_thumbGood = !pixmap.isNull();
 		}
-		p.drawImage(r.topLeft(), pixmap);
-	} else {
+		if (!_video) {
+			reader->moveToNextFrame();
+			p.drawImage(r.topLeft(), pixmap);
+		}
+	} else if (!reader) {
 		prepareThumbnail(r.size(), frame);
 		if (_thumb.isNull()) {
 			p.fillRect(r, st::overviewPhotoBg);
@@ -299,6 +357,16 @@ void Gif::clickHandlerActiveChanged(const ClickHandlerPtr &p, bool active) {
 QSize Gif::countFrameSize() const {
 	bool animating = (_gif && _gif->ready());
 	int32 framew = animating ? _gif->width() : content_width(), frameh = animating ? _gif->height() : content_height(), height = st::inlineMediaHeight;
+	if (framew <= 0 || frameh <= 0) {
+		framew = content_width();
+		frameh = content_height();
+	}
+	if (framew <= 0 || frameh <= 0) {
+		return { _width, height };
+	}
+	const auto bounded = BoundFrameSize(framew, frameh);
+	framew = bounded.width();
+	frameh = bounded.height();
 	if (framew * height > frameh * _width) {
 		if (framew < st::maxStickerSize || frameh > height) {
 			if (frameh > height || (framew * height / frameh) <= st::maxStickerSize) {
@@ -320,7 +388,7 @@ QSize Gif::countFrameSize() const {
 			}
 		}
 	}
-	return QSize(framew, frameh);
+	return BoundFrameSize(framew, frameh);
 }
 
 void Gif::validateThumbnail(
@@ -403,27 +471,63 @@ void Gif::radialAnimationCallback(crl::time now) const {
 }
 
 void Gif::unloadHeavyPart() {
+	_video = false;
+	_pendingOriginal.reset();
 	_gif.reset();
 	_dataMedia = nullptr;
+}
+
+void Gif::checkThumbnailLoop() {
+	const auto position = _gif->getPositionMs();
+	const auto previous = std::exchange(_thumbnailPosition, position);
+	if (position >= previous || !_dataMedia->loaded()) {
+		return;
+	}
+	_thumbnailPosition = -1;
+	_pendingOriginal = Media::Clip::MakeReader(
+		_dataMedia->owner()->location(),
+		_dataMedia->bytes(),
+		[=](Media::Clip::Notification notification) {
+			clipCallback(notification);
+		});
 }
 
 void Gif::clipCallback(Media::Clip::Notification notification) {
 	using namespace Media::Clip;
 	switch (notification) {
 	case Notification::Reinit: {
+		if (_pendingOriginal) {
+			if (_pendingOriginal->state() == State::Error) {
+				_pendingOriginal.reset();
+			} else if (_pendingOriginal->ready()) {
+				const auto size = QSize(
+					_pendingOriginal->width(),
+					_pendingOriginal->height());
+				if (ValidFrameSize(size, kMaxInlineArea)) {
+					_gif.swap(_pendingOriginal);
+				}
+				_pendingOriginal.reset();
+			}
+		}
 		if (_gif) {
 			if (_gif->state() == State::Error) {
 				_gif.setBad();
 			} else if (_gif->ready() && !_gif->started()) {
-				if (_gif->width() * _gif->height() > kMaxInlineArea) {
-					getShownDocument()->dimensions = QSize(
-						_gif->width(),
-						_gif->height());
+				const auto size = QSize(_gif->width(), _gif->height());
+				if (!ValidFrameSize(size, kMaxInlineArea)) {
+					_inlineOverCap = true;
 					_gif.reset();
 				} else {
+					const auto duration = _gif->getDurationMs();
+					if (duration <= 0
+						|| duration + kThumbnailDurationTolerance
+							>= _dataMedia->owner()->duration()) {
+						_thumbnailPosition = -1;
+					}
 					_gif->start({
 						.frame = countFrameSize(),
 						.outer = { _width, st::inlineMediaHeight },
+						.preferVideoFrame = context()->inlineVideoEnabled(),
 					});
 				}
 			} else if (_gif->autoPausedGif() && !context()->inlineItemVisible(this)) {
@@ -435,8 +539,15 @@ void Gif::clipCallback(Media::Clip::Notification notification) {
 	} break;
 
 	case Notification::Repaint: {
+		if (_gif && _thumbnailPosition >= 0) {
+			checkThumbnailLoop();
+		}
 		if (_gif && !_gif->currentDisplayed()) {
-			update();
+			if (_gif->videoFrame()) {
+				context()->inlineVideoFrame(this, !_video);
+			} else {
+				update();
+			}
 		}
 	} break;
 	}
@@ -490,7 +601,10 @@ QRect Sticker::innerContentRect() const {
 	return QRect(pos, size);
 }
 
-void Sticker::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Sticker::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	ensureDataMediaCreated(getShownDocument());
 
 	auto over = _a_over.value(_active ? 1. : 0.);
@@ -575,8 +689,8 @@ QSize Sticker::boundingBox() const {
 }
 
 QSize Sticker::getThumbSize() const {
-	const auto width = qMax(content_width(), 1);
-	const auto height = qMax(content_height(), 1);
+	const auto width = std::max(content_width(), 1);
+	const auto height = std::max(content_height(), 1);
 	return HistoryView::DownscaledSize({ width, height }, boundingBox());
 }
 
@@ -589,7 +703,7 @@ void Sticker::setupLottie() const {
 		boundingBox() * style::DevicePixelRatio());
 
 	_lottie->updates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		update();
 	}, _lifetime);
 }
@@ -616,7 +730,7 @@ void Sticker::prepareThumbnail() const {
 	if (sticker && _dataMedia->loaded()) {
 		if (!_lottie && sticker->isLottie()) {
 			setupLottie();
-		} else if (!_webm && sticker->isWebm()) {
+		} else if (!_webm && !_webm.isBad() && sticker->isWebm()) {
 			setupWebm();
 		}
 	}
@@ -663,15 +777,18 @@ void Photo::initDimensions() {
 	const auto photo = getShownPhoto();
 	int32 w = photo->width(), h = photo->height();
 	if (w <= 0 || h <= 0) {
-		_maxw = 0;
-	} else {
-		w = w * st::inlineMediaHeight / h;
-		_maxw = qMax(w, int32(st::inlineResultsMinWidth));
+		w = h = 1;
 	}
+	const auto bounded = BoundFrameSize(w, h);
+	w = bounded.width() * st::inlineMediaHeight / bounded.height();
+	_maxw = std::max(w, int32(st::inlineResultsMinWidth));
 	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
 }
 
-void Photo::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Photo::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 height = st::inlineMediaHeight;
 	QSize frame = countFrameSize();
 
@@ -708,6 +825,25 @@ PhotoData *Photo::getShownPhoto() const {
 QSize Photo::countFrameSize() const {
 	const auto photo = getShownPhoto();
 	int32 framew = photo->width(), frameh = photo->height(), height = st::inlineMediaHeight;
+	if ((framew <= 0 || frameh <= 0) && _photoMedia) {
+		using PhotoSize = Data::PhotoSize;
+		if (const auto image = _photoMedia->image(PhotoSize::Thumbnail)) {
+			framew = image->width();
+			frameh = image->height();
+		} else if (const auto image = _photoMedia->image(PhotoSize::Small)) {
+			framew = image->width();
+			frameh = image->height();
+		} else if (const auto image = _photoMedia->thumbnailInline()) {
+			framew = image->width();
+			frameh = image->height();
+		}
+	}
+	if (framew <= 0 || frameh <= 0) {
+		return { _width, height };
+	}
+	const auto bounded = BoundFrameSize(framew, frameh);
+	framew = bounded.width();
+	frameh = bounded.height();
 	if (framew * height > frameh * _width) {
 		if (framew < st::maxStickerSize || frameh > height) {
 			if (frameh > height || (framew * height / frameh) <= st::maxStickerSize) {
@@ -729,7 +865,7 @@ QSize Photo::countFrameSize() const {
 			}
 		}
 	}
-	return QSize(framew, frameh);
+	return BoundFrameSize(framew, frameh);
 }
 
 void Photo::validateThumbnail(
@@ -772,7 +908,7 @@ void Photo::prepareThumbnail(QSize size, QSize frame) const {
 Video::Video(not_null<Context*> context, std::shared_ptr<Result> result)
 : FileBase(context, std::move(result))
 , _link(getResultPreviewHandler())
-, _title(st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft - st::inlineThumbSize - st::inlineThumbSkip)
+, _title(1)
 , _description(st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft - st::inlineThumbSize - st::inlineThumbSkip) {
 	if (int duration = content_duration()) {
 		_duration = Ui::FormatDurationText(duration);
@@ -800,7 +936,9 @@ void Video::initDimensions() {
 		title = tr::lng_media_video(tr::now);
 	}
 	_title.setText(st::semiboldTextStyle, title, titleOpts);
-	int32 titleHeight = qMin(_title.countHeight(textWidth), 2 * st::semiboldFont->height);
+	int32 titleHeight = std::min(
+		_title.countHeight(textWidth),
+		2 * st::semiboldFont->height);
 
 	int32 descriptionLines = withThumb ? (titleHeight > st::semiboldFont->height ? 1 : 2) : 3;
 
@@ -815,7 +953,10 @@ void Video::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void Video::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Video::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int left = st::inlineThumbSize + st::inlineThumbSkip;
 
 	const auto withThumb = withThumbnail();
@@ -824,7 +965,7 @@ void Video::paint(Painter &p, const QRect &clip, const PaintContext *context) co
 		if (_thumb.isNull()) {
 			p.fillRect(style::rtlrect(0, st::inlineRowMargin, st::inlineThumbSize, st::inlineThumbSize, _width), st::overviewPhotoBg);
 		} else {
-			p.drawPixmapLeft(0, st::inlineRowMargin, _width, _thumb);
+			Ui::DrawPixmapLeft(p, 0, st::inlineRowMargin, _width, _thumb);
 		}
 	} else {
 		p.fillRect(style::rtlrect(0, st::inlineRowMargin, st::inlineThumbSize, st::inlineThumbSize, _width), st::overviewVideoBg);
@@ -842,7 +983,9 @@ void Video::paint(Painter &p, const QRect &clip, const PaintContext *context) co
 
 	p.setPen(st::inlineTitleFg);
 	_title.drawLeftElided(p, left, st::inlineRowMargin, _width - left, _width, 2);
-	int32 titleHeight = qMin(_title.countHeight(_width - left), st::semiboldFont->height * 2);
+	int32 titleHeight = std::min(
+		_title.countHeight(_width - left),
+		st::semiboldFont->height * 2);
 
 	p.setPen(st::inlineDescriptionFg);
 	int32 descriptionLines = withThumb ? (titleHeight > st::semiboldFont->height ? 1 : 2) : 3;
@@ -899,8 +1042,8 @@ void Video::prepareThumbnail(QSize size) const {
 	if (_thumb.size() != size * style::DevicePixelRatio()) {
 		const auto width = size.width();
 		const auto height = size.height();
-		auto w = qMax(style::ConvertScale(thumb->width()), 1);
-		auto h = qMax(style::ConvertScale(thumb->height()), 1);
+		auto w = std::max(style::ConvertScale(thumb->width()), 1);
+		auto h = std::max(style::ConvertScale(thumb->height()), 1);
 		if (w * height > h * width) {
 			if (height < h) {
 				w = w * height / h;
@@ -954,7 +1097,10 @@ void File::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void File::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void File::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	const auto left = st::inlineFileSize + st::inlineThumbSkip;
 
 	ensureDataMediaCreated();
@@ -978,7 +1124,7 @@ void File::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 			_documentMedia,
 			inner);
 	if (!coverDrawn) {
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		if (isThumbAnimation()) {
 			const auto over = _animation->a_thumbOver.value(1.);
 			p.setBrush(
@@ -1032,7 +1178,7 @@ void File::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 	}
 	if (drawStatusSize) {
 		p.setFont(st::normalFont);
-		p.drawTextLeft(left, descriptionTop, _width, _statusText);
+		Ui::DrawTextLeft(p, left, descriptionTop, _width, _statusText);
 	}
 
 	if (!context->lastRow) {
@@ -1192,13 +1338,16 @@ void Contact::initDimensions() {
 	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
-void Contact::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Contact::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 left = st::defaultEmojiPan.headerLeft - st::inlineResultsLeft;
 
 	left = st::inlineFileSize + st::inlineThumbSkip;
 	prepareThumbnail(st::inlineFileSize, st::inlineFileSize);
 	QRect rthumb(style::rtlrect(0, st::inlineRowMargin, st::inlineFileSize, st::inlineFileSize, _width));
-	p.drawPixmapLeft(rthumb.topLeft(), _width, _thumb);
+	Ui::DrawPixmapLeft(p, rthumb.topLeft(), _width, _thumb);
 
 	int titleTop = st::inlineRowMargin + st::inlineRowFileNameTop;
 	int descriptionTop = st::inlineRowMargin + st::inlineRowFileDescriptionTop;
@@ -1242,25 +1391,174 @@ void Contact::prepareThumbnail(int width, int height) const {
 			&& (_thumb.height() == height * style::DevicePixelRatio()))) {
 		return;
 	}
-	auto w = qMax(style::ConvertScale(thumb->width()), 1);
-	auto h = qMax(style::ConvertScale(thumb->height()), 1);
-	if (w * height > h * width) {
-		if (height < h) {
-			w = w * height / h;
-			h = height;
-		}
-	} else {
-		if (width < w) {
-			h = h * width / w;
-			w = width;
-		}
-	}
+	const auto scaled = ScaleDown(
+		std::max(style::ConvertScale(thumb->width()), 1),
+		std::max(style::ConvertScale(thumb->height()), 1),
+		width,
+		height);
 	_thumb = Image(base::duplicate(*thumb)).pixNoCache(
-		QSize(w, h) * style::DevicePixelRatio(),
+		scaled * style::DevicePixelRatio(),
 		{
 			.options = Images::Option::TransparentBackground,
 			.outer = { width, height },
 		});
+}
+
+Thumbnail::Thumbnail(
+	not_null<Context*> context,
+	std::shared_ptr<Result> result)
+: ItemBase(context, std::move(result)) {
+}
+
+void Thumbnail::initDimensions() {
+	int w = 0, h = 0;
+	if (const auto photo = getResultPhoto()) {
+		w = photo->width();
+		h = photo->height();
+	} else if (const auto document = getResultDocument()) {
+		w = document->dimensions.width();
+		h = document->dimensions.height();
+	}
+	if (w <= 0 || h <= 0) {
+		w = h = 1;
+	}
+	const auto bounded = BoundFrameSize(w, h);
+	w = bounded.width() * st::inlineMediaHeight / bounded.height();
+	_maxw = std::max(w, int32(st::inlineResultsMinWidth));
+	_minh = st::inlineMediaHeight + st::inlineResultsSkip;
+}
+
+QSize Thumbnail::countFrameSize() const {
+	int w = 0, h = 0;
+	if (const auto photo = getResultPhoto()) {
+		w = photo->width();
+		h = photo->height();
+	} else if (const auto document = getResultDocument()) {
+		w = document->dimensions.width();
+		h = document->dimensions.height();
+	}
+	if (w <= 0 || h <= 0) {
+		return { _width, st::inlineMediaHeight };
+	}
+	const auto bounded = BoundFrameSize(w, h);
+	w = bounded.width();
+	h = bounded.height();
+	// Aspect-fill: scale so the smaller dimension covers the cell.
+	const auto targetHeight = st::inlineMediaHeight;
+	if (w * targetHeight > h * _width) {
+		w = w * targetHeight / h;
+		h = targetHeight;
+	} else {
+		h = h * _width / w;
+		w = _width;
+	}
+	return BoundFrameSize(w, h);
+}
+
+void Thumbnail::validateThumbnail(
+		Image *image,
+		QSize size,
+		QSize frame,
+		bool good) const {
+	if (!image || (_thumbGood && !good)) {
+		return;
+	} else if ((_thumb.size() == size * style::DevicePixelRatio())
+		&& (_thumbGood || !good)) {
+		return;
+	}
+	_thumb = image->pixNoCache(
+		frame * style::DevicePixelRatio(),
+		{
+			.options = (Images::Option::TransparentBackground
+				| (good ? Images::Option() : Images::Option::Blur)),
+			.outer = size,
+		});
+	_thumbGood = good;
+}
+
+void Thumbnail::prepareThumbnail(QSize size, QSize frame) const {
+	if (const auto photo = getResultPhoto()) {
+		if (!_photoMedia) {
+			_photoMedia = photo->createMediaView();
+			_photoMedia->wanted(Data::PhotoSize::Thumbnail, fileOrigin());
+		}
+		using PhotoSize = Data::PhotoSize;
+		validateThumbnail(
+			_photoMedia->image(PhotoSize::Thumbnail),
+			size,
+			frame,
+			true);
+		validateThumbnail(
+			_photoMedia->image(PhotoSize::Small),
+			size,
+			frame,
+			false);
+		validateThumbnail(
+			_photoMedia->thumbnailInline(),
+			size,
+			frame,
+			false);
+	} else if (const auto document = getResultDocument()) {
+		if (!_documentMedia) {
+			_documentMedia = document->createMediaView();
+			document->loadThumbnail(fileOrigin());
+		}
+		validateThumbnail(
+			_documentMedia->thumbnail(),
+			size,
+			frame,
+			true);
+		validateThumbnail(
+			_documentMedia->thumbnailInline(),
+			size,
+			frame,
+			false);
+	} else if (const auto thumb = getResultThumb(fileOrigin())) {
+		if (_thumb.isNull()) {
+			const auto scaled = ScaleDown(
+				std::max(style::ConvertScale(thumb->width()), 1),
+				std::max(style::ConvertScale(thumb->height()), 1),
+				frame.width(),
+				frame.height());
+			_thumb = Image(base::duplicate(*thumb)).pixNoCache(
+				scaled * style::DevicePixelRatio(),
+				{
+					.options = Images::Option::TransparentBackground,
+					.outer = size,
+				});
+		}
+	}
+}
+
+void Thumbnail::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
+	const auto height = st::inlineMediaHeight;
+	const auto frame = countFrameSize();
+
+	QRect r(0, 0, _width, height);
+	prepareThumbnail({ _width, height }, frame);
+	if (_thumb.isNull()) {
+		p.fillRect(r, st::overviewPhotoBg);
+	} else {
+		p.drawPixmap(r.topLeft(), _thumb);
+	}
+}
+
+TextState Thumbnail::getState(
+		QPoint point,
+		StateRequest request) const {
+	if (QRect(0, 0, _width, st::inlineMediaHeight).contains(point)) {
+		return { nullptr, _send };
+	}
+	return {};
+}
+
+void Thumbnail::unloadHeavyPart() {
+	_photoMedia = nullptr;
+	_documentMedia = nullptr;
+	ItemBase::unloadHeavyPart();
 }
 
 Article::Article(
@@ -1271,8 +1569,8 @@ Article::Article(
 , _url(getResultUrlHandler())
 , _link(getResultPreviewHandler())
 , _withThumb(withThumb)
-, _title(st::emojiPanWidth / 2)
-, _description(st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft - st::inlineThumbSize - st::inlineThumbSkip) {
+, _title(1)
+, _description(1) {
 	if (!_link) {
 		if (const auto point = _result->getLocationPoint()) {
 			_link = std::make_shared<LocationClickHandler>(*point);
@@ -1281,44 +1579,61 @@ Article::Article(
 	_thumbLetter = getResultThumbLetter();
 }
 
+int Article::textLeft() const {
+	return _withThumb
+		? (st::inlineThumbSize + st::inlineThumbSkip)
+		: (st::defaultEmojiPan.headerLeft - st::inlineResultsLeft);
+}
+
+int Article::countHeight(int textWidth) const {
+	int32 titleHeight = std::min(
+		_title.countHeight(textWidth),
+		2 * st::semiboldFont->height);
+
+	int32 descriptionLines = (_withThumb || _url) ? 2 : 3;
+	int32 descriptionHeight = std::min(
+		_description.countHeight(textWidth),
+		descriptionLines * st::normalFont->height);
+
+	int32 result = titleHeight + descriptionHeight;
+	if (_url) result += st::normalFont->height;
+	if (_withThumb) result = std::max(result, int32(st::inlineThumbSize));
+	return result + st::inlineRowMargin * 2 + st::inlineRowBorder;
+}
+
 void Article::initDimensions() {
 	_maxw = st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft;
-	int32 textWidth = _maxw - (_withThumb ? (st::inlineThumbSize + st::inlineThumbSkip) : (st::defaultEmojiPan.headerLeft - st::inlineResultsLeft));
+	const auto textWidth = _maxw - textLeft();
 	TextParseOptions titleOpts = { 0, textWidth, 2 * st::semiboldFont->height, Qt::LayoutDirectionAuto };
 	_title.setText(st::semiboldTextStyle, TextUtilities::SingleLine(_result->getLayoutTitle()), titleOpts);
-	int32 titleHeight = qMin(_title.countHeight(textWidth), 2 * st::semiboldFont->height);
 
 	int32 descriptionLines = (_withThumb || _url) ? 2 : 3;
 	QString description = _result->getLayoutDescription();
 	TextParseOptions descriptionOpts = { TextParseMultiline, textWidth, descriptionLines * st::normalFont->height, Qt::LayoutDirectionAuto };
 	_description.setText(st::defaultTextStyle, description, descriptionOpts);
-	int32 descriptionHeight = qMin(_description.countHeight(textWidth), descriptionLines * st::normalFont->height);
-
-	_minh = titleHeight + descriptionHeight;
-	if (_url) _minh += st::normalFont->height;
-	if (_withThumb) _minh = qMax(_minh, int32(st::inlineThumbSize));
-	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
 int Article::resizeGetHeight(int width) {
-	_width = qMin(width, _maxw);
+	_width = std::min(width, _maxw);
+	const auto textWidth = _width - textLeft();
 	if (_url) {
 		_urlText = getResultUrl();
 		_urlWidth = st::normalFont->width(_urlText);
-		int32 textWidth = _width - (_withThumb ? (st::inlineThumbSize + st::inlineThumbSkip) : (st::defaultEmojiPan.headerLeft - st::inlineResultsLeft));
 		if (_urlWidth > textWidth) {
 			_urlText = st::normalFont->elided(_urlText, textWidth);
 			_urlWidth = st::normalFont->width(_urlText);
 		}
 	}
-	_height = _minh;
+	_height = countHeight(textWidth);
 	return _height;
 }
 
-void Article::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
-	int32 left = st::defaultEmojiPan.headerLeft - st::inlineResultsLeft;
+void Article::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
+	const auto left = textLeft();
 	if (_withThumb) {
-		left = st::inlineThumbSize + st::inlineThumbSkip;
 		prepareThumbnail(st::inlineThumbSize, st::inlineThumbSize);
 		QRect rthumb(style::rtlrect(0, st::inlineRowMargin, st::inlineThumbSize, st::inlineThumbSize, _width));
 		if (_thumb.isNull()) {
@@ -1341,21 +1656,31 @@ void Article::paint(Painter &p, const QRect &clip, const PaintContext *context) 
 				p.fillRect(rthumb, st::overviewPhotoBg);
 			}
 		} else {
-			p.drawPixmapLeft(rthumb.topLeft(), _width, _thumb);
+			Ui::DrawPixmapLeft(p, rthumb.topLeft(), _width, _thumb);
 		}
 	}
 
 	p.setPen(st::inlineTitleFg);
 	_title.drawLeftElided(p, left, st::inlineRowMargin, _width - left, _width, 2);
-	int32 titleHeight = qMin(_title.countHeight(_width - left), st::semiboldFont->height * 2);
+	int32 titleHeight = std::min(
+		_title.countHeight(_width - left),
+		st::semiboldFont->height * 2);
 
 	p.setPen(st::inlineDescriptionFg);
 	int32 descriptionLines = (_withThumb || _url) ? 2 : 3;
 	_description.drawLeftElided(p, left, st::inlineRowMargin + titleHeight, _width - left, _width, descriptionLines);
 
 	if (_url) {
-		int32 descriptionHeight = qMin(_description.countHeight(_width - left), st::normalFont->height * descriptionLines);
-		p.drawTextLeft(left, st::inlineRowMargin + titleHeight + descriptionHeight, _width, _urlText, _urlWidth);
+		int32 descriptionHeight = std::min(
+			_description.countHeight(_width - left),
+			st::normalFont->height * descriptionLines);
+		Ui::DrawTextLeft(
+			p,
+			left,
+			st::inlineRowMargin + titleHeight + descriptionHeight,
+			_width,
+			_urlText,
+			_urlWidth);
 	}
 
 	if (!context->lastRow) {
@@ -1372,11 +1697,21 @@ TextState Article::getState(
 	auto left = _withThumb ? (st::inlineThumbSize + st::inlineThumbSkip) : 0;
 	if (QRect(left, 0, _width - left, _height).contains(point)) {
 		if (_url) {
-			auto left = st::inlineThumbSize + st::inlineThumbSkip;
-			auto titleHeight = qMin(_title.countHeight(_width - left), st::semiboldFont->height * 2);
-			auto descriptionLines = 2;
-			auto descriptionHeight = qMin(_description.countHeight(_width - left), st::normalFont->height * descriptionLines);
-			if (style::rtlrect(left, st::inlineRowMargin + titleHeight + descriptionHeight, _urlWidth, st::normalFont->height, _width).contains(point)) {
+			const auto textWidth = _width - textLeft();
+			const auto titleHeight = std::min(
+				_title.countHeight(textWidth),
+				st::semiboldFont->height * 2);
+			const auto descriptionLines = 2;
+			const auto descriptionHeight = std::min(
+				_description.countHeight(textWidth),
+				st::normalFont->height * descriptionLines);
+			const auto urlRect = style::rtlrect(
+				textLeft(),
+				st::inlineRowMargin + titleHeight + descriptionHeight,
+				_urlWidth,
+				st::normalFont->height,
+				_width);
+			if (urlRect.contains(point)) {
 				return { nullptr, _url };
 			}
 		}
@@ -1387,6 +1722,10 @@ TextState Article::getState(
 
 void Article::prepareThumbnail(int width, int height) const {
 	if (!hasResultThumb()) {
+		prepareMediaThumbnail(width, height);
+		if (!_thumb.isNull()) {
+			return;
+		}
 		if ((_thumb.width() != width * style::DevicePixelRatio())
 			|| (_thumb.height() != height * style::DevicePixelRatio())) {
 			_thumb = getResultContactAvatar(width, height);
@@ -1401,31 +1740,77 @@ void Article::prepareThumbnail(int width, int height) const {
 			&& (_thumb.height() == height * style::DevicePixelRatio()))) {
 		return;
 	}
-	auto w = qMax(style::ConvertScale(thumb->width()), 1);
-	auto h = qMax(style::ConvertScale(thumb->height()), 1);
-	if (w * height > h * width) {
-		if (height < h) {
-			w = w * height / h;
-			h = height;
-		}
-	} else {
-		if (width < w) {
-			h = h * width / w;
-			w = width;
-		}
-	}
+	const auto scaled = ScaleDown(
+		std::max(style::ConvertScale(thumb->width()), 1),
+		std::max(style::ConvertScale(thumb->height()), 1),
+		width,
+		height);
 	_thumb = Image(base::duplicate(*thumb)).pixNoCache(
-		QSize(w, h) * style::DevicePixelRatio(),
+		scaled * style::DevicePixelRatio(),
 		{
 			.options = Images::Option::TransparentBackground,
 			.outer = { width, height },
 		});
 }
 
+void Article::prepareMediaThumbnail(int width, int height) const {
+	auto thumbGood = false;
+	const auto make = [&](Image *image, bool good) {
+		if (!image || (thumbGood && !good)) {
+			return;
+		}
+		if (!_thumb.isNull() && !good) {
+			return;
+		}
+		const auto scaled = ScaleDown(
+			std::max(style::ConvertScale(image->width()), 1),
+			std::max(style::ConvertScale(image->height()), 1),
+			width,
+			height);
+		_thumb = image->pixNoCache(
+			scaled * style::DevicePixelRatio(),
+			{
+				.options = (Images::Option::TransparentBackground
+					| (good
+						? Images::Option()
+						: Images::Option::Blur)),
+				.outer = { width, height },
+			});
+		if (good) {
+			thumbGood = true;
+		}
+	};
+	if (const auto photo = getResultPhoto()) {
+		if (!_photoMedia) {
+			_photoMedia = photo->createMediaView();
+			_photoMedia->wanted(Data::PhotoSize::Thumbnail, fileOrigin());
+		}
+		using PhotoSize = Data::PhotoSize;
+		make(_photoMedia->image(PhotoSize::Thumbnail), true);
+		make(_photoMedia->image(PhotoSize::Small), false);
+		make(_photoMedia->thumbnailInline(), false);
+	} else if (const auto document = getResultDocument()) {
+		if (document->hasThumbnail()) {
+			if (!_documentMedia) {
+				_documentMedia = document->createMediaView();
+				document->loadThumbnail(fileOrigin());
+			}
+			make(_documentMedia->thumbnail(), true);
+			make(_documentMedia->thumbnailInline(), false);
+		}
+	}
+}
+
+void Article::unloadHeavyPart() {
+	_photoMedia = nullptr;
+	_documentMedia = nullptr;
+	ItemBase::unloadHeavyPart();
+}
+
 Game::Game(not_null<Context*> context, std::shared_ptr<Result> result)
 : ItemBase(context, std::move(result))
-, _title(st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft - st::inlineThumbSize - st::inlineThumbSkip)
-, _description(st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft - st::inlineThumbSize - st::inlineThumbSkip) {
+, _title(1)
+, _description(1) {
 	countFrameSize();
 }
 
@@ -1436,6 +1821,9 @@ void Game::countFrameSize() {
 			if (documentSize.isEmpty()) {
 				documentSize = QSize(st::inlineThumbSize, st::inlineThumbSize);
 			}
+			documentSize = BoundFrameSize(
+				documentSize.width(),
+				documentSize.height());
 			auto resizeByHeight1 = (documentSize.width() > documentSize.height()) && (documentSize.height() >= st::inlineThumbSize);
 			auto resizeByHeight2 = (documentSize.height() >= documentSize.width()) && (documentSize.width() < st::inlineThumbSize);
 			if (resizeByHeight1 || resizeByHeight2) {
@@ -1453,25 +1841,45 @@ void Game::countFrameSize() {
 			if (!_frameSize.height()) {
 				_frameSize.setHeight(1);
 			}
+			if (_frameSize.isValid()) {
+				_frameSize = BoundFrameSize(
+					_frameSize.width(),
+					_frameSize.height());
+			}
 		}
 	}
+}
+
+int Game::countHeight(int textWidth) const {
+	int32 titleHeight = std::min(
+		_title.countHeight(textWidth),
+		2 * st::semiboldFont->height);
+
+	int32 descriptionLines = 2;
+	int32 descriptionHeight = std::min(
+		_description.countHeight(textWidth),
+		descriptionLines * st::normalFont->height);
+
+	int32 result = titleHeight + descriptionHeight;
+	accumulate_max(result, st::inlineThumbSize);
+	return result + st::inlineRowMargin * 2 + st::inlineRowBorder;
 }
 
 void Game::initDimensions() {
 	_maxw = st::emojiPanWidth - st::emojiScroll.width - st::inlineResultsLeft;
 	TextParseOptions titleOpts = { 0, _maxw, 2 * st::semiboldFont->height, Qt::LayoutDirectionAuto };
 	_title.setText(st::semiboldTextStyle, TextUtilities::SingleLine(_result->getLayoutTitle()), titleOpts);
-	int32 titleHeight = qMin(_title.countHeight(_maxw), 2 * st::semiboldFont->height);
 
 	int32 descriptionLines = 2;
 	QString description = _result->getLayoutDescription();
 	TextParseOptions descriptionOpts = { TextParseMultiline, _maxw, descriptionLines * st::normalFont->height, Qt::LayoutDirectionAuto };
 	_description.setText(st::defaultTextStyle, description, descriptionOpts);
-	int32 descriptionHeight = qMin(_description.countHeight(_maxw), descriptionLines * st::normalFont->height);
+}
 
-	_minh = titleHeight + descriptionHeight;
-	accumulate_max(_minh, st::inlineThumbSize);
-	_minh += st::inlineRowMargin * 2 + st::inlineRowBorder;
+int Game::resizeGetHeight(int width) {
+	_width = std::min(width, _maxw);
+	_height = countHeight(_width - (st::inlineThumbSize + st::inlineThumbSkip));
+	return _height;
 }
 
 void Game::setPosition(int32 position) {
@@ -1481,7 +1889,10 @@ void Game::setPosition(int32 position) {
 	}
 }
 
-void Game::paint(Painter &p, const QRect &clip, const PaintContext *context) const {
+void Game::paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const {
 	int32 left = st::defaultEmojiPan.headerLeft - st::inlineResultsLeft;
 
 	left = st::inlineThumbSize + st::inlineThumbSkip;
@@ -1501,7 +1912,7 @@ void Game::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 		_documentMedia->automaticLoad(fileOrigin(), nullptr);
 
 		bool loaded = _documentMedia->loaded(), displayLoading = document->displayLoading();
-		if (loaded && !_gif && !_gif.isBad()) {
+		if (loaded && !_gif && !_gif.isBad() && !_inlineOverCap) {
 			auto that = const_cast<Game*>(this);
 			that->_gif = Media::Clip::MakeReader(
 				_documentMedia->owner()->location(),
@@ -1557,7 +1968,9 @@ void Game::paint(Painter &p, const QRect &clip, const PaintContext *context) con
 
 	p.setPen(st::inlineTitleFg);
 	_title.drawLeftElided(p, left, st::inlineRowMargin, _width - left, _width, 2);
-	int32 titleHeight = qMin(_title.countHeight(_width - left), st::semiboldFont->height * 2);
+	int32 titleHeight = std::min(
+		_title.countHeight(_width - left),
+		st::semiboldFont->height * 2);
 
 	p.setPen(st::inlineDescriptionFg);
 	int32 descriptionLines = 2;
@@ -1620,8 +2033,8 @@ void Game::validateThumbnail(Image *image, QSize size, bool good) const {
 	}
 	const auto width = size.width();
 	const auto height = size.height();
-	auto w = qMax(style::ConvertScale(image->width()), 1);
-	auto h = qMax(style::ConvertScale(image->height()), 1);
+	auto w = std::max(style::ConvertScale(image->width()), 1);
+	auto h = std::max(style::ConvertScale(image->height()), 1);
 	auto resizeByHeight1 = (w * height > h * width) && (h >= height);
 	auto resizeByHeight2 = (h * width >= w * height) && (w < width);
 	if (resizeByHeight1 || resizeByHeight2) {
@@ -1690,10 +2103,9 @@ void Game::clipCallback(Media::Clip::Notification notification) {
 			if (_gif->state() == State::Error) {
 				_gif.setBad();
 			} else if (_gif->ready() && !_gif->started()) {
-				if (_gif->width() * _gif->height() > kMaxInlineArea) {
-					getResultDocument()->dimensions = QSize(
-						_gif->width(),
-						_gif->height());
+				const auto size = QSize(_gif->width(), _gif->height());
+				if (!ValidFrameSize(size, kMaxInlineArea)) {
+					_inlineOverCap = true;
 					_gif.reset();
 				} else {
 					_gif->start({

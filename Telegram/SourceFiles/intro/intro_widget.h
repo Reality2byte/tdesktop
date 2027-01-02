@@ -7,12 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "mtproto/sender.h"
-#include "ui/rp_widget.h"
-#include "ui/effects/animations.h"
-#include "window/window_lock_widgets.h"
 #include "core/core_cloud_password.h"
 #include "media/player/media_player_float.h"
+#include "mtproto/sender.h"
+#include "ui/effects/animations.h"
+#include "ui/rp_widget.h"
+#include "window/window_lock_widgets.h"
 
 namespace Main {
 class Account;
@@ -43,9 +43,16 @@ enum class CallStatus {
 	Disabled,
 };
 
+enum class EmailStatus {
+	None,
+	SetupRequired,
+};
+
 struct Data {
 	// Required for the UserpicButton.
 	const not_null<Window::Controller*> controller;
+
+	base::weak_ptr<Main::Account> accountBeforeIntro;
 
 	QString country;
 	QString phone;
@@ -57,6 +64,11 @@ struct Data {
 	int codeLength = 5;
 	bool codeByTelegram = false;
 	QString codeByFragmentUrl;
+
+	EmailStatus emailStatus = EmailStatus::None;
+	QString email;
+	QString emailPatternSetup;
+	QString emailPatternLogin;
 
 	Core::CloudPasswordState pwdState;
 
@@ -96,7 +108,8 @@ public:
 		QWidget *parent,
 		not_null<Window::Controller*> controller,
 		not_null<Main::Account*> account,
-		EnterPoint point);
+		EnterPoint point,
+		Main::Account *accountBeforeIntro);
 	~Widget();
 
 	void showAnimated(QPixmap oldContentCache, bool back = false);
@@ -111,6 +124,7 @@ protected:
 	void keyPressEvent(QKeyEvent *e) override;
 
 private:
+	void setupStep();
 	void refreshLang();
 	void showFinished();
 	void createLanguageLink();
@@ -155,8 +169,6 @@ private:
 	// FloatDelegate
 	[[nodiscard]] auto floatPlayerDelegate()
 		-> not_null<Media::Player::FloatDelegate*>;
-	[[nodiscard]] auto floatPlayerSectionDelegate()
-		-> not_null<Media::Player::FloatSectionDelegate*>;
 	not_null<Ui::RpWidget*> floatPlayerWidget() override;
 	void floatPlayerToggleGifsPaused(bool paused) override;
 	not_null<Media::Player::FloatSectionDelegate*> floatPlayerGetSection(
@@ -192,6 +204,7 @@ private:
 	object_ptr<Ui::FadeWrap<Ui::IconButton>> _back;
 	object_ptr<Ui::FadeWrap<Ui::RoundButton>> _update = { nullptr };
 	object_ptr<Ui::FadeWrap<Ui::RoundButton>> _settings;
+	object_ptr<Ui::FadeWrap<Ui::FlatLabel>> _testModeLabel = { nullptr };
 
 	object_ptr<Ui::FadeWrap<Ui::RoundButton>> _next;
 	object_ptr<Ui::FadeWrap<Ui::LinkButton>> _changeLanguage = { nullptr };

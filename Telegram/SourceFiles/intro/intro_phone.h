@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/countryinput.h"
-#include "intro/intro_step.h"
 #include "base/timer.h"
+#include "intro/intro_step.h"
+#include "ui/countryinput.h"
 
 namespace Ui {
 class PhonePartInput;
@@ -27,6 +27,8 @@ public:
 		QWidget *parent,
 		not_null<Main::Account*> account,
 		not_null<Data*> data);
+
+	QString accessibilityName() override;
 
 	void selectCountry(const QString &country);
 

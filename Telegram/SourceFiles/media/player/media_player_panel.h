@@ -8,9 +8,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/timer.h"
-#include "ui/rp_widget.h"
-#include "ui/effects/animations.h"
 #include "info/info_controller.h"
+#include "ui/effects/animations.h"
+#include "ui/rp_widget.h"
 
 namespace Window {
 class SessionController;
@@ -23,8 +23,6 @@ class Shadow;
 
 namespace Media {
 namespace Player {
-
-class CoverWidget;
 
 class Panel : public Ui::RpWidget, private Info::AbstractController {
 public:
@@ -48,6 +46,8 @@ protected:
 	void leaveEventHook(QEvent *e) override;
 
 private:
+	style::color listBackground() const override;
+
 	// Info::AbstractController implementation.
 	Info::Key key() const override;
 	PeerData *migrated() const override;
@@ -63,6 +63,9 @@ private:
 
 	void ensureCreated();
 	void performDestroy();
+
+	[[nodiscard]] Data::ForumTopic *listTopic() const;
+	[[nodiscard]] Data::SavedSublist *listSublist() const;
 
 	void updateControlsGeometry();
 	void refreshList();
@@ -101,7 +104,10 @@ private:
 
 	rpl::lifetime _refreshListLifetime;
 	PeerData *_listPeer = nullptr;
+	PeerData *_listMusicPeer = nullptr;
 	PeerData *_listMigratedPeer = nullptr;
+	MsgId _listTopicRootId = 0;
+	PeerId _listSublistPeerId = 0;
 
 };
 

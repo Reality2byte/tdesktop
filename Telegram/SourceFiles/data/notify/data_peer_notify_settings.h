@@ -11,6 +11,12 @@ namespace Data {
 
 class NotifyPeerSettingsValue;
 
+enum class DefaultNotify : uint8_t {
+	User,
+	Group,
+	Broadcast,
+};
+
 struct NotifySound {
 	QString	title;
 	QString data;
@@ -35,6 +41,9 @@ inline bool operator==(const NotifySound &a, const NotifySound &b) {
 		&& (a.title == b.title)
 		&& (a.data == b.data);
 }
+
+[[nodiscard]] MTPNotificationSound SerializeSound(
+	const std::optional<NotifySound> &sound);
 
 class PeerNotifySettings {
 public:

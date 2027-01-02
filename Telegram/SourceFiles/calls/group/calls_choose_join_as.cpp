@@ -7,27 +7,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/group/calls_choose_join_as.h"
 
+#include "apiwrap.h"
+#include "base/timer_rpl.h"
+#include "base/unixtime.h"
+#include "boxes/peer_list_box.h"
 #include "calls/group/calls_group_common.h"
 #include "calls/group/calls_group_menu.h"
-#include "data/data_peer.h"
-#include "data/data_user.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
 #include "data/data_group_call.h"
-#include "main/main_session.h"
-#include "main/main_account.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "lang/lang_keys.h"
-#include "apiwrap.h"
-#include "ui/layers/generic_box.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
 #include "ui/boxes/choose_date_time.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
-#include "boxes/peer_list_box.h"
-#include "base/unixtime.h"
-#include "base/timer_rpl.h"
+#include "ui/layers/generic_box.h"
+
 #include "styles/style_boxes.h"
-#include "styles/style_layers.h"
 #include "styles/style_calls.h"
+#include "styles/style_chat_helpers.h"
 
 namespace Calls::Group {
 namespace {
@@ -224,7 +223,7 @@ void ChooseJoinAsBox(
 			&st::groupCallMultiSelect);
 	} else {
 		controller->setStyleOverrides(
-			&st::peerListJoinAsList,
+			&st::defaultChooseSendAs.list,
 			nullptr);
 	}
 	const auto content = box->addRow(
@@ -236,7 +235,7 @@ void ChooseJoinAsBox(
 	if ((context == Context::Create)
 		&& (peer->isChannel() && peer->asChannel()->hasAdminRights())) {
 		const auto makeLink = [](const QString &text) {
-			return Ui::Text::Link(text);
+			return tr::link(text);
 		};
 		const auto label = box->addRow(object_ptr<Ui::FlatLabel>(
 			box,
@@ -245,7 +244,7 @@ void ChooseJoinAsBox(
 				(livestream
 					? tr::lng_group_call_schedule_channel
 					: tr::lng_group_call_schedule)(makeLink),
-				Ui::Text::WithEntities),
+				tr::marked),
 			labelSt));
 		label->overrideLinkClickHandler([=] {
 			auto withJoinAs = info;
@@ -293,8 +292,8 @@ void ChooseJoinAsBox(
 		: tr::lng_group_call_join_confirm)(
 		tr::now,
 		lt_chat,
-		Ui::Text::Bold(name),
-		Ui::Text::WithEntities);
+		tr::bold(name),
+		tr::marked);
 }
 
 } // namespace
@@ -324,7 +323,7 @@ void ChooseJoinAsProcess::start(
 			_request->changingJoinAsFrom = changingJoinAsFrom;
 			return;
 		}
-		session->api().request(_request->id).cancel();
+		_request->peer->session().api().request(_request->id).cancel();
 		_request = nullptr;
 	}
 
@@ -337,11 +336,15 @@ void ChooseJoinAsProcess::start(
 			.changingJoinAsFrom = changingJoinAsFrom });
 	};
 
-	if (isScheduled) {
+	if (isScheduled && peer->isBroadcast()) {
 		auto box = Box(
 			ScheduleGroupCallBox,
 			JoinInfo{ .peer = peer, .joinAs = peer },
 			[=, createRequest = std::move(createRequest)](JoinInfo info) {
+				if (const auto was = _request.get()) {
+					was->peer->session().api().request(
+						was->id).cancel();
+				}
 				createRequest();
 				finish(info);
 			});
@@ -351,17 +354,49 @@ void ChooseJoinAsProcess::start(
 
 	createRequest();
 	session->account().sessionChanges(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_request = nullptr;
 	}, _request->lifetime);
 
-	requestList();
+	const auto call = peer->groupCall();
+	const auto joining = (context == Context::Join)
+		|| (context == Context::JoinWithConfirm);
+	if (joining && call && !call->loaded() && !call->rtmp()) {
+		requestCall(call);
+	} else {
+		requestList();
+	}
+}
+
+void ChooseJoinAsProcess::requestCall(not_null<Data::GroupCall*> call) {
+	const auto peer = _request->peer;
+	const auto id = call->id();
+	const auto limit = 5;
+	_request->id = peer->session().api().request(MTPphone_GetGroupCall(
+		call->input(),
+		MTP_int(limit)
+	)).done([=](const MTPphone_GroupCall &result) {
+		const auto guard = base::make_weak(&_request->guard);
+		const auto now = peer->groupCall();
+		if (now && now->id() == id && !now->loaded()) {
+			now->processFullCall(result);
+			if (!guard) {
+				return;
+			}
+		}
+		const auto ready = peer->groupCall();
+		if (ready && ready->id() == id && ready->loaded()) {
+			requestList();
+		} else {
+			_request = nullptr;
+		}
+	}).fail([=] { _request = nullptr; }).send();
 }
 
 void ChooseJoinAsProcess::requestList() {
 	const auto session = &_request->peer->session();
 	_request->id = session->api().request(MTPphone_GetGroupCallJoinAs(
-		_request->peer->input
+		_request->peer->input()
 	)).done([=](const MTPphone_JoinAsPeers &result) {
 		auto list = result.match([&](const MTPDphone_joinAsPeers &data) {
 			session->data().processUsers(data.vusers());
@@ -380,12 +415,10 @@ void ChooseJoinAsProcess::requestList() {
 			return list;
 		});
 		processList(std::move(list));
-	}).fail([=] {
-		finish({
-			.peer = _request->peer,
-			.joinAs = _request->peer->session().user(),
-		});
-	}).send();
+	}).fail(crl::guard(&_request->guard, [=](const MTP::Error &error) {
+		const auto request = base::take(_request);
+		MTP::ShowErrorFallback(request->show, error);
+	})).send();
 }
 
 void ChooseJoinAsProcess::finish(JoinInfo info) {
@@ -393,9 +426,15 @@ void ChooseJoinAsProcess::finish(JoinInfo info) {
 	const auto box = _request->box;
 	_request = nullptr;
 	done(std::move(info));
-	if (const auto strong = box.data()) {
+	if (const auto strong = box.get()) {
 		strong->closeBox();
 	}
+}
+
+void ChooseJoinAsProcess::showScheduleBox(JoinInfo info) {
+	const auto request = base::take(_request);
+	request->show->showBox(
+		Box(ScheduleGroupCallBox, std::move(info), request->done));
 }
 
 void ChooseJoinAsProcess::processList(
@@ -425,6 +464,11 @@ void ChooseJoinAsProcess::processList(
 	}();
 	info.possibleJoinAs = std::move(list);
 
+	if (_request->context == Context::CreateScheduled) {
+		showScheduleBox(std::move(info));
+		return;
+	}
+
 	const auto onlyByMe = (info.possibleJoinAs.size() == 1)
 		&& (info.possibleJoinAs.front() == self);
 
@@ -450,10 +494,10 @@ void ChooseJoinAsProcess::processList(
 				.append(tr::lng_group_call_or_schedule(
 				tr::now,
 				lt_link,
-				Ui::Text::Link((livestream
+				tr::link((livestream
 					? tr::lng_group_call_schedule_channel
 					: tr::lng_group_call_schedule)(tr::now)),
-				Ui::Text::WithEntities));
+				tr::marked));
 		}
 		const auto guard = base::make_weak(&_request->guard);
 		const auto safeFinish = crl::guard(guard, [=] { finish(info); });
@@ -475,7 +519,7 @@ void ChooseJoinAsProcess::processList(
 			.labelFilter = filter,
 		});
 		box->boxClosing(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_request = nullptr;
 		}, _request->lifetime);
 
@@ -489,7 +533,7 @@ void ChooseJoinAsProcess::processList(
 		std::move(info),
 		crl::guard(&_request->guard, [=](auto info) { finish(info); }));
 	box->boxClosing(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_request = nullptr;
 	}, _request->lifetime);
 

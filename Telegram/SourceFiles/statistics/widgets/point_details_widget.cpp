@@ -7,16 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "statistics/widgets/point_details_widget.h"
 
+#include "base/debug_log.h"
 #include "info/channel_statistics/earn/earn_format.h"
 #include "lang/lang_keys.h"
+#include "statistics/view/stack_linear_chart_common.h"
 #include "statistics/statistics_common.h"
 #include "statistics/statistics_format_values.h"
 #include "statistics/statistics_graphics.h"
-#include "statistics/view/stack_linear_chart_common.h"
-#include "ui/cached_round_corners.h"
 #include "ui/effects/ripple_animation.h"
+#include "ui/cached_round_corners.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+
 #include "styles/style_layers.h"
 #include "styles/style_statistics.h"
 
@@ -135,10 +137,19 @@ PointDetailsWidget::PointDetailsWidget(
 , _chartData(chartData)
 , _textStyle(st::statisticsDetailsPopupStyle)
 , _headerStyle(st::statisticsDetailsPopupHeaderStyle) {
+	style::PaletteChanged(
+	) | rpl::on_next([=] {
+		_valueIcon = QImage();
+		if (_xIndex >= 0) {
+			setXIndex(std::exchange(_xIndex, -1));
+			update();
+		}
+	}, lifetime());
+
 	if (zoomEnabled) {
 		rpl::single(rpl::empty_value()) | rpl::then(
 			style::PaletteChanged()
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			const auto w = st::statisticsDetailsArrowShift;
 			const auto stroke = style::ConvertScaleExact(
 				st::statisticsDetailsArrowStroke);
@@ -260,7 +271,7 @@ PointDetailsWidget::PointDetailsWidget(
 			+ _maxPercentageWidth;
 	}();
 	sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		const auto fullRect = s.isNull()
 			? Rect(Size(calculatedWidth))
 			: Rect(s);
@@ -299,10 +310,20 @@ int PointDetailsWidget::xIndex() const {
 }
 
 void PointDetailsWidget::setXIndex(int xIndex) {
-	_xIndex = xIndex;
 	if (xIndex < 0) {
+		_xIndex = -1;
 		return;
 	}
+	if (xIndex >= _chartData.x.size()) {
+		LOG((u"xIndex out of bounds: %1, max: %2"_q)
+			.arg(xIndex)
+			.arg(_chartData.x.size() - 1));
+		xIndex = _chartData.x.size() - 1;
+	}
+	if (_xIndex == xIndex) {
+		return;
+	}
+	_xIndex = xIndex;
 	{
 		constexpr auto kOneDay = 3600 * 24 * 1000;
 		const auto timestamp = _chartData.x[xIndex];
@@ -324,11 +345,11 @@ void PointDetailsWidget::setXIndex(int xIndex) {
 			nullptr,
 			{ float64(xIndex), float64(xIndex) }).parts
 		: std::vector<PiePartData::Part>();
-	const auto multiplier = float64(kOneStarInNano);
 	const auto isCredits
-		= _chartData.currency == Data::StatisticalCurrency::Credits;
+		= (_chartData.currency == Data::StatisticalCurrency::Credits);
 	for (auto i = 0; i < _chartData.lines.size(); i++) {
 		const auto &dataLine = _chartData.lines[i];
+		Assert(xIndex < dataLine.y.size());
 		auto textLine = Line();
 		textLine.id = dataLine.id;
 		if (_maxPercentageWidth) {
@@ -350,19 +371,23 @@ void PointDetailsWidget::setXIndex(int xIndex) {
 					? tr::lng_channel_earn_chart_overriden_detail_credits
 					: tr::lng_channel_earn_chart_overriden_detail_currency)(
 						tr::now));
+			const auto provided = dataLine.y[xIndex];
+			const auto value = isCredits
+				? CreditsAmount(provided, CreditsType::Stars)
+				: CreditsAmount(
+					provided / kOneStarInNano,
+					provided % kOneStarInNano,
+					CreditsType::Ton);
 			copy.value.setText(
 				_textStyle,
-				Lang::FormatExactCountDecimal(
-					dataLine.y[xIndex] / multiplier));
+				Lang::FormatCreditsAmountDecimal(value));
 			_lines.push_back(std::move(copy));
 			textLine.name.setText(
 				_textStyle,
 				tr::lng_channel_earn_chart_overriden_detail_usd(tr::now));
 			textLine.value.setText(
 				_textStyle,
-				Info::ChannelEarn::ToUsd(
-					dataLine.y[xIndex] / multiplier,
-					_chartData.currencyRate, 0));
+				Info::ChannelEarn::ToUsd(value, _chartData.currencyRate, 0));
 		}
 		_lines.push_back(std::move(textLine));
 	}

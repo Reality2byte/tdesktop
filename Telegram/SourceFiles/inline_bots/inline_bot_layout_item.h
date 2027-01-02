@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "layout/layout_item_base.h"
 #include "ui/text/text.h"
 
+class QPainter;
 class Image;
 
 namespace Ui {
@@ -32,6 +33,7 @@ public:
 	, lastRow(lastRow) {
 	}
 	bool paused, lastRow;
+	bool videoLayer = false;
 	Ui::PathShiftGradient *pathGradient = nullptr;
 
 };
@@ -54,7 +56,14 @@ public:
 	virtual void inlineItemLayoutChanged(const ItemBase *layout) = 0;
 	virtual bool inlineItemVisible(const ItemBase *item) = 0;
 	virtual void inlineItemRepaint(const ItemBase *item) = 0;
+	[[nodiscard]] virtual bool inlineVideoEnabled() {
+		return false;
+	}
+	virtual void inlineVideoFrame(const ItemBase *item, bool repaint) {
+		inlineItemRepaint(item);
+	}
 	virtual Data::FileOrigin inlineItemFileOrigin() = 0;
+
 };
 
 class ItemBase : public LayoutItemBase {
@@ -71,7 +80,10 @@ public:
 	//ItemBase(not_null<Context*> context, PhotoData *photo) : _photo(photo), _context(context) {
 	//}
 
-	virtual void paint(Painter &p, const QRect &clip, const PaintContext *context) const = 0;
+	virtual void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const = 0;
 
 	virtual bool isFullLine() const {
 		return true;
@@ -113,7 +125,8 @@ public:
 	static std::unique_ptr<ItemBase> createLayout(
 		not_null<Context*> context,
 		std::shared_ptr<Result> result,
-		bool forceThumb);
+		bool forceThumb,
+		std::optional<bool> gallery = std::nullopt);
 	static std::unique_ptr<ItemBase> createLayoutGif(
 		not_null<Context*> context,
 		not_null<DocumentData*> document);

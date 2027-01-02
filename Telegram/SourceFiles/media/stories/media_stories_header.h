@@ -19,7 +19,7 @@ class RpWidget;
 class FlatLabel;
 class IconButton;
 class AbstractButton;
-class UserpicButton;
+class Userpic;
 class ImportantTooltip;
 template <typename Widget>
 class FadeWrap;
@@ -41,7 +41,9 @@ struct HeaderData {
 	Data::StoryPrivacy privacy = {};
 	bool edited = false;
 	bool video = false;
+	bool videoStream = false;
 	bool silent = false;
+	bool preview = false;
 
 	friend inline auto operator<=>(HeaderData, HeaderData) = default;
 	friend inline bool operator==(HeaderData, HeaderData) = default;
@@ -55,7 +57,7 @@ public:
 	void updatePauseState();
 	void updateVolumeIcon();
 
-	void show(HeaderData data);
+	void show(HeaderData data, rpl::producer<int> videoStreamViewers);
 	void raise();
 
 	[[nodiscard]] bool ignoreWindowMove(QPoint position) const;
@@ -77,6 +79,7 @@ private:
 		bool horizontal);
 	void toggleTooltip(Tooltip type, bool show);
 	void updateTooltipGeometry();
+	void setVideoStreamViewers(rpl::producer<int> viewers);
 
 	const not_null<Controller*> _controller;
 
@@ -84,7 +87,7 @@ private:
 
 	std::unique_ptr<Ui::RpWidget> _widget;
 	std::unique_ptr<Ui::AbstractButton> _info;
-	std::unique_ptr<Ui::UserpicButton> _userpic;
+	std::unique_ptr<Ui::Userpic> _userpic;
 	std::unique_ptr<Ui::FlatLabel> _name;
 	std::unique_ptr<Ui::FlatLabel> _counter;
 	std::unique_ptr<Ui::FlatLabel> _repost;
@@ -104,6 +107,8 @@ private:
 	base::Timer _dateUpdateTimer;
 	bool _ignoreWindowMove = false;
 	bool _privacyBadgeOver = false;
+
+	rpl::lifetime _videoStreamViewersLifetime;
 
 };
 

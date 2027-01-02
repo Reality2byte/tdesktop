@@ -7,14 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "api/api_single_message_search.h"
 
-#include "main/main_session.h"
-#include "data/data_session.h"
+#include "apiwrap.h"
+#include "base/qthelp_url.h"
+#include "core/local_url_handlers.h"
 #include "data/data_channel.h"
 #include "data/data_search_controller.h"
-#include "core/local_url_handlers.h"
+#include "data/data_session.h"
 #include "history/history_item.h"
-#include "base/qthelp_url.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
 
 namespace Api {
 namespace {
@@ -99,7 +99,7 @@ std::optional<HistoryItem*> SingleMessageSearch::performLookupByChannel(
 		ready();
 	};
 	_requestId = _session->api().request(MTPchannels_GetMessages(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_vector<MTPInputMessage>(1, MTP_inputMessageID(MTP_int(postId)))
 	)).done([=](const MTPmessages_Messages &result) {
 		const auto received = Api::ParseSearchResult(

@@ -41,7 +41,7 @@ std::vector<ReactionId> SearchTagsFromQuery(
 }
 
 HashtagWithUsername HashtagWithUsernameFromQuery(QStringView query) {
-	const auto match = TextUtilities::RegExpHashtag(true).match(query);
+	const auto match = TextUtilities::RegExpHashtag(true).matchView(query);
 	if (match.hasMatch()) {
 		const auto username = match.capturedView(2).mid(1).toString();
 		const auto offset = int(match.capturedLength(1));
@@ -66,6 +66,16 @@ QString ReactionEntityData(const ReactionId &id) {
 		return SerializeCustomEmojiId(custom);
 	}
 	return u"default:"_q + id.emoji();
+}
+
+ReactionId ReactionFromEntityData(QStringView data) {
+	const auto prefix = u"default:"_q;
+	if (data.startsWith(prefix)) {
+		return ReactionId{ data.mid(prefix.size()).toString() };
+	} else if (const auto custom = ParseCustomEmojiData(data)) {
+		return ReactionId{ custom };
+	}
+	return {};
 }
 
 ReactionId ReactionFromMTP(const MTPReaction &reaction) {

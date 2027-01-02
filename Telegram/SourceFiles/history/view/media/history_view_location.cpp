@@ -8,21 +8,30 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_location.h"
 
 #include "base/unixtime.h"
-#include "history/history.h"
-#include "history/history_item_components.h"
-#include "history/history_item.h"
-#include "history/history_location_manager.h"
-#include "history/view/history_view_element.h"
+#include "core/application.h"
+#include "core/core_settings.h"
+#include "data/data_cloud_file.h"
+#include "data/data_file_origin.h"
+#include "data/data_session.h"
+#include "history/view/media/history_view_location_placeholder.h"
 #include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "history/view/history_view_message.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_components.h"
+#include "history/history_location_manager.h"
 #include "lang/lang_keys.h"
 #include "ui/chat/chat_style.h"
 #include "ui/image/image.h"
 #include "ui/text/text_options.h"
-#include "ui/cached_round_corners.h"
+#include "ui/widgets/shadow.h"
+#include "ui/dynamic_image.h"
+#include "ui/dynamic_thumbnails.h"
+#include "ui/effects/ttl_icon.h"
 #include "ui/painter.h"
-#include "data/data_session.h"
-#include "data/data_file_origin.h"
-#include "data/data_cloud_file.h"
+#include "ui/rect.h"
+
 #include "styles/style_chat.h"
 
 namespace HistoryView {
@@ -30,6 +39,10 @@ namespace {
 
 constexpr auto kUntilOffPeriod = std::numeric_limits<TimeId>::max();
 constexpr auto kLiveElapsedPartOpacity = 0.2;
+
+[[nodiscard]] bool IsHostedInstantViewMedia(not_null<const Element*> parent) {
+	return parent->Get<InstantViewMediaRuntime>() != nullptr;
+}
 
 [[nodiscard]] TimeId ResolveUpdateDate(not_null<Element*> view) {
 	const auto item = view->data();
@@ -87,16 +100,36 @@ struct Location::Live {
 
 Location::Location(
 	not_null<Element*> parent,
-	not_null<Data::CloudImage*> data,
+	std::shared_ptr<Data::CloudImage> data,
 	Data::LocationPoint point,
 	Element *replacing,
-	TimeId livePeriod)
+	TimeId livePeriod,
+	QSize sizeOverride)
 : Media(parent)
-, _data(data)
+, _data(std::move(data))
 , _live(CreateLiveTracker(parent, livePeriod))
 , _title(st::msgMinWidth)
 , _description(st::msgMinWidth)
-, _link(std::make_shared<LocationClickHandler>(point)) {
+, _link(std::make_shared<LocationClickHandler>(point))
+, _sizeOverride(sizeOverride)
+, _liveLocation(livePeriod > 0) {
+	if (peerIsSecretChat(parent->data()->fullId().peer)) {
+		if (!Core::App().settings().secretMapPreviews()) {
+			_placeholder = std::make_unique<LocationPlaceholder>(parent);
+		}
+		Core::App().settings().secretMapPreviewsValue(
+		) | rpl::skip(1) | rpl::on_next([=](bool enabled) {
+			if (enabled) {
+				_placeholder = nullptr;
+			} else {
+				_placeholder = std::make_unique<LocationPlaceholder>(_parent);
+				unloadHeavyPart();
+				_parent->checkHeavyPart();
+			}
+			history()->owner().requestViewResize(_parent);
+			_parent->repaint();
+		}, _previewLifetime);
+	}
 	if (_live) {
 		_title.setText(
 			st::webPageTitleStyle,
@@ -121,15 +154,11 @@ Location::Location(
 
 Location::Location(
 	not_null<Element*> parent,
-	not_null<Data::CloudImage*> data,
+	std::shared_ptr<Data::CloudImage> data,
 	Data::LocationPoint point,
 	const QString &title,
 	const QString &description)
-: Media(parent)
-, _data(data)
-, _title(st::msgMinWidth)
-, _description(st::msgMinWidth)
-, _link(std::make_shared<LocationClickHandler>(point)) {
+: Location(parent, std::move(data), point) {
 	if (!title.isEmpty()) {
 		_title.setText(
 			st::webPageTitleStyle,
@@ -160,7 +189,13 @@ void Location::checkLiveFinish() {
 	const auto item = _parent->data();
 	const auto start = item->date();
 	if (_live->period != kUntilOffPeriod && now - start >= _live->period) {
+		const auto had = hasHeavyPart();
+		_title.clear();
+		_description.clear();
 		_live = nullptr;
+		if (had && !hasHeavyPart()) {
+			_parent->checkHeavyPart();
+		}
 		item->history()->owner().requestViewResize(_parent);
 	} else {
 		_parent->repaint();
@@ -239,14 +274,28 @@ QImage Location::locationTakeImage() {
 }
 
 void Location::unloadHeavyPart() {
+	if (peerIsSecretChat(_parent->data()->fullId().peer)) {
+		if (_placeholder || _media.use_count() == 1) {
+			_data->cancel();
+		}
+		_imageCache = QImage();
+	}
 	_media = nullptr;
+	_imageCache = QImage();
+	if (_userpic) {
+		_userpic->subscribeToUpdates(nullptr);
+		_userpic = nullptr;
+	}
 	if (_live) {
 		_live->previous = QImage();
+		_live->previousCache = QImage();
 	}
 }
 
 bool Location::hasHeavyPart() const {
-	return (_media != nullptr) || (_live && !_live->previous.isNull());
+	return (_media != nullptr)
+		|| (_userpic != nullptr)
+		|| (_live && !_live->previous.isNull());
 }
 
 void Location::ensureMediaCreated() const {
@@ -258,37 +307,55 @@ void Location::ensureMediaCreated() const {
 	history()->owner().registerHeavyViewPart(_parent);
 }
 
+void Location::ensureUserpicCreated() const {
+	if (_userpic) {
+		return;
+	}
+	const auto peer = _parent->data()->from();
+	_userpic = Ui::MakeUserpicThumbnail(peer, true);
+	_userpic->subscribeToUpdates([parent = _parent] {
+		parent->repaint();
+	});
+	history()->owner().registerHeavyViewPart(_parent);
+}
+
 QSize Location::countOptimalSize() {
+	const auto hostedInstantView = IsHostedInstantViewMedia(_parent);
 	auto tw = fullWidth();
 	auto th = fullHeight();
-	if (tw > st::maxMediaSize) {
+	if (!hostedInstantView && tw > st::maxMediaSize) {
 		th = (st::maxMediaSize * th) / tw;
 		tw = st::maxMediaSize;
 	}
-	auto minWidth = std::clamp(
-		_parent->minWidthForMedia(),
-		st::minPhotoSize,
-		st::maxMediaSize);
-	auto maxWidth = qMax(tw, minWidth);
-	auto minHeight = qMax(th, st::minPhotoSize);
+	auto minWidth = hostedInstantView
+		? std::max(_parent->minWidthForMedia(), 1)
+		: std::clamp(
+			_parent->minWidthForMedia(),
+			st::minPhotoSize,
+			st::maxMediaSize);
+	auto maxWidth = std::max(tw, minWidth);
+	auto minHeight = std::max(th, st::minPhotoSize);
+	if (_placeholder) {
+		accumulate_max(minHeight, _placeholder->minHeight(hasTextForCopy()));
+	}
 
 	if (_parent->hasBubble()) {
+		const auto &padding = _parent->bubblePadding();
+		const auto textw = maxWidth - rect::m::sum::h(padding);
 		if (!_title.isEmpty()) {
-			minHeight += qMin(_title.countHeight(maxWidth - st::msgPadding.left() - st::msgPadding.right()), 2 * st::webPageTitleFont->height);
+			minHeight += std::min(
+				_title.countHeight(textw),
+				2 * st::webPageTitleFont->height);
 		}
 		if (!_description.isEmpty()) {
-			minHeight += qMin(_description.countHeight(maxWidth - st::msgPadding.left() - st::msgPadding.right()), 3 * st::webPageDescriptionFont->height);
+			minHeight += std::min(
+				_description.countHeight(textw),
+				3 * st::webPageDescriptionFont->height);
 		}
 		if (!_title.isEmpty() || !_description.isEmpty()) {
 			minHeight += st::mediaInBubbleSkip;
-			if (_live) {
-				if (isBubbleBottom()) {
-					minHeight += st::msgPadding.bottom();
-				}
-			} else {
-				if (isBubbleTop()) {
-					minHeight += st::msgPadding.top();
-				}
+			if (isBubbleBottom()) {
+				minHeight += padding.bottom();
 			}
 		}
 	}
@@ -298,9 +365,10 @@ QSize Location::countOptimalSize() {
 QSize Location::countCurrentSize(int newWidth) {
 	accumulate_min(newWidth, maxWidth());
 
+	const auto hostedInstantView = IsHostedInstantViewMedia(_parent);
 	auto tw = fullWidth();
 	auto th = fullHeight();
-	if (tw > st::maxMediaSize) {
+	if (!hostedInstantView && tw > st::maxMediaSize) {
 		th = (st::maxMediaSize * th) / tw;
 		tw = st::maxMediaSize;
 	}
@@ -310,32 +378,38 @@ QSize Location::countCurrentSize(int newWidth) {
 	} else {
 		newWidth = tw;
 	}
-	auto minWidth = std::clamp(
-		_parent->minWidthForMedia(),
-		st::minPhotoSize,
-		std::min(newWidth, st::maxMediaSize));
+	auto minWidth = hostedInstantView
+		? std::max(_parent->minWidthForMedia(), 1)
+		: std::clamp(
+			_parent->minWidthForMedia(),
+			st::minPhotoSize,
+			std::min(newWidth, st::maxMediaSize));
 	accumulate_max(newWidth, minWidth);
 	accumulate_max(newHeight, st::minPhotoSize);
+	if (_placeholder) {
+		accumulate_max(newHeight, _placeholder->minHeight(hasTextForCopy()));
+	}
+	_thumbnailHeight = newHeight;
 	if (_live) {
 		_live->thumbnailHeight = newHeight;
 	}
 	if (_parent->hasBubble()) {
+		const auto &padding = _parent->bubblePadding();
+		const auto textw = newWidth - rect::m::sum::h(padding);
 		if (!_title.isEmpty()) {
-			newHeight += qMin(_title.countHeight(newWidth - st::msgPadding.left() - st::msgPadding.right()), st::webPageTitleFont->height * 2);
+			newHeight += std::min(
+				_title.countHeight(textw),
+				st::webPageTitleFont->height * 2);
 		}
 		if (!_description.isEmpty()) {
-			newHeight += qMin(_description.countHeight(newWidth - st::msgPadding.left() - st::msgPadding.right()), st::webPageDescriptionFont->height * 3);
+			newHeight += std::min(
+				_description.countHeight(textw),
+				st::webPageDescriptionFont->height * 3);
 		}
 		if (!_title.isEmpty() || !_description.isEmpty()) {
 			newHeight += st::mediaInBubbleSkip;
-			if (_live) {
-				if (isBubbleBottom()) {
-					newHeight += st::msgPadding.bottom();
-				}
-			} else {
-				if (isBubbleTop()) {
-					newHeight += st::msgPadding.top();
-				}
+			if (isBubbleBottom()) {
+				newHeight += padding.bottom();
 			}
 		}
 	}
@@ -352,61 +426,83 @@ TextSelection Location::fromDescriptionSelection(
 	return ShiftItemSelection(selection, _title);
 }
 
-void Location::draw(Painter &p, const PaintContext &context) const {
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) {
+void Location::draw(QPainter &p, const PaintContext &context) const {
+	if (tooNarrowToPaint()) {
 		return;
 	}
 	auto paintx = 0, painty = 0, paintw = width(), painth = height();
+	const auto hostedInstantView = IsHostedInstantViewMedia(_parent);
 	bool bubble = _parent->hasBubble();
 	const auto st = context.st;
 	const auto stm = context.messageStyle();
 
 	const auto hasText = !_title.isEmpty() || !_description.isEmpty();
-	const auto rounding = adjustedBubbleRounding(_live
-		? RectPart::FullBottom
-		: hasText
-		? RectPart::FullTop
-		: RectPart());
+	const auto square = hasText ? RectPart::FullBottom : RectPart();
+	const auto rounding = adjustedBubbleRounding(square);
 	const auto paintText = [&] {
-		if (_live) {
-			painty += st::mediaInBubbleSkip;
-		} else if (!hasText) {
+		if (!hasText && !_live) {
 			return;
-		} else if (isBubbleTop()) {
-			painty += st::msgPadding.top();
 		}
+		painty += st::mediaInBubbleSkip;
 
-		auto textw = width() - st::msgPadding.left() - st::msgPadding.right();
+		const auto &padding = _parent->bubblePadding();
+		auto textw = width() - rect::m::sum::h(padding);
 
 		p.setPen(stm->historyTextFg);
 		if (!_title.isEmpty()) {
-			_title.drawLeftElided(p, paintx + st::msgPadding.left(), painty, textw, width(), 2, style::al_left, 0, -1, 0, false, context.selection);
-			painty += qMin(_title.countHeight(textw), 2 * st::webPageTitleFont->height);
+			_title.draw(
+				p,
+				{
+					.position = style::rtlpoint(
+						paintx + padding.left(),
+						painty,
+						width() - textw),
+					.availableWidth = textw,
+					.palette = context.textPalette,
+					.paused = context.paused,
+					.selection = context.selection,
+					.elisionLines = 2,
+				});
+			painty += std::min(
+				_title.countHeight(textw),
+				2 * st::webPageTitleFont->height);
 		}
 		if (!_description.isEmpty()) {
 			if (_live) {
 				p.setPen(stm->msgDateFg);
 			}
-			_description.drawLeftElided(p, paintx + st::msgPadding.left(), painty, textw, width(), 3, style::al_left, 0, -1, 0, false, toDescriptionSelection(context.selection));
-			painty += qMin(_description.countHeight(textw), 3 * st::webPageDescriptionFont->height);
-		}
-		if (!_live) {
-			painty += st::mediaInBubbleSkip;
-			painth -= painty;
+			_description.draw(
+				p,
+				{
+					.position = style::rtlpoint(
+						paintx + padding.left(),
+						painty,
+						width() - textw),
+					.availableWidth = textw,
+					.palette = context.textPalette,
+					.paused = context.paused,
+					.selection = toDescriptionSelection(context.selection),
+					.elisionLines = 3,
+				});
+			painty += std::min(
+				_description.countHeight(textw),
+				3 * st::webPageDescriptionFont->height);
 		}
 	};
-	if (!_live) {
-		paintText();
-	}
-	const auto thumbh = _live ? _live->thumbnailHeight : painth;
+	const auto thumbh = _thumbnailHeight;
 	auto rthumb = QRect(paintx, painty, paintw, thumbh);
-	if (!bubble) {
+	if (!bubble && !hostedInstantView) {
 		fillImageShadow(p, rthumb, rounding, context);
 	}
 
-	ensureMediaCreated();
-	validateImageCache(rthumb.size(), rounding);
-	const auto paintPrevious = _live && !_live->previous.isNull();
+	if (!_placeholder) {
+		ensureMediaCreated();
+		validateImageCache(rthumb.size(), rounding);
+	}
+	const auto mediaEditor = (_parent->context() == Context::MediaEditor);
+	const auto paintPrevious = !mediaEditor
+		&& _live
+		&& !_live->previous.isNull();
 	auto opacity = _imageCache.isNull() ? 0. : 1.;
 	if (paintPrevious) {
 		opacity = _live->crossfade.value(opacity);
@@ -417,7 +513,9 @@ void Location::draw(Painter &p, const PaintContext &context) const {
 			}
 		}
 	}
-	if (!_imageCache.isNull() && opacity > 0.) {
+	if (_placeholder) {
+		_placeholder->paint(p, rthumb, rounding, *st, hasText);
+	} else if (!_imageCache.isNull() && opacity > 0.) {
 		p.drawImage(rthumb.topLeft(), _imageCache);
 		if (opacity < 1.) {
 			p.setOpacity(1.);
@@ -432,28 +530,100 @@ void Location::draw(Painter &p, const PaintContext &context) const {
 				.patternViewport = context.viewport,
 				.outerWidth = width(),
 				.selected = context.selected(),
+				.shadowed = !_parent->bubbleless(),
 				.outbg = context.outbg,
 				.rounding = rounding,
 			});
 	}
-	const auto paintMarker = [&](const style::icon &icon) {
-		icon.paint(
+	if (_liveLocation) {
+		ensureUserpicCreated();
+
+		const auto pinRadius = st::historyMapPinRadius;
+		const auto userpicSize = st::historyMapPinUserpicSize;
+		const auto tailHeight = st::historyMapPinTailHeight;
+		const auto tailHalfWidth = st::historyMapPinTailHalfWidth;
+
+		const auto cx = float64(rthumb.x() + rthumb.width() / 2);
+		const auto tipY = float64(rthumb.y() + rthumb.height() / 2);
+		const auto circleY = tipY - tailHeight - pinRadius;
+
+		const auto r = float64(pinRadius);
+		const auto w = float64(tailHalfWidth);
+		const auto attachAngle = std::asin(w / r) * 180.0 / M_PI;
+
+		const auto circleRect = QRectF(cx - r, circleY - r, 2.0 * r, 2.0 * r);
+
+		auto pin = QPainterPath();
+		pin.arcMoveTo(circleRect, 270.0 - attachAngle);
+		pin.arcTo(
+			circleRect,
+			270.0 - attachAngle,
+			-(360.0 - 2.0 * attachAngle));
+		pin.lineTo(cx, tipY);
+		pin.closeSubpath();
+
+		if (!_pinShadow) {
+			_pinShadow = std::make_unique<Ui::BoxShadow>(
+				st::historyMapPinShadow);
+		}
+		_pinShadow->paint(
 			p,
-			rthumb.x() + ((rthumb.width() - icon.width()) / 2),
-			rthumb.y() + (rthumb.height() / 2) - icon.height(),
-			width());
-	};
-	paintMarker(st->historyMapPoint());
-	paintMarker(st->historyMapPointInner());
+			circleRect.toAlignedRect(),
+			pinRadius);
+
+		auto hq = PainterHighQualityEnabler(p);
+		p.setPen(Qt::NoPen);
+
+		const auto dotRadius = st::historyMapPinDotRadius;
+		const auto dotStroke = st::historyMapPinDotStroke;
+		p.setBrush(st::mapPointDot);
+		p.drawEllipse(
+			QPointF(cx, tipY + dotRadius + dotStroke),
+			dotRadius + dotStroke,
+			dotRadius + dotStroke);
+		p.setBrush(st::mapPointDrop);
+		p.drawEllipse(
+			QPointF(cx, tipY + dotRadius + dotStroke),
+			dotRadius,
+			dotRadius);
+
+		p.setBrush(st::mapPointDot);
+		p.drawPath(pin);
+
+		const auto userpicImage = _userpic->image(userpicSize);
+		p.drawImage(
+			QRectF(
+				cx - userpicSize / 2.0,
+				circleY - userpicSize / 2.0,
+				userpicSize,
+				userpicSize),
+			userpicImage);
+	} else if (!_placeholder) {
+		const auto paintMarker = [&](const style::icon &icon) {
+			icon.paint(
+				p,
+				rthumb.x() + ((rthumb.width() - icon.width()) / 2),
+				rthumb.y() + (rthumb.height() / 2) - icon.height(),
+				width());
+		};
+		paintMarker(st->historyMapPoint());
+		paintMarker(st->historyMapPointInner());
+	}
 	if (context.selected()) {
 		fillImageOverlay(p, rthumb, rounding, context);
 	}
+	painty += thumbh;
 	if (_live) {
-		painty += _live->thumbnailHeight;
-		painth -= _live->thumbnailHeight;
-		paintLiveRemaining(p, context, { paintx, painty, paintw, painth });
-		paintText();
-	} else if (_parent->media() == this) {
+		painth -= thumbh;
+		if (!mediaEditor) {
+			paintLiveRemaining(
+				p,
+				context,
+				{ paintx, painty, paintw, painth });
+		}
+	}
+	paintText();
+	if (!_live && !hasText && isBubbleBottom() && _parent->media() == this) {
 		auto fullRight = paintx + paintw;
 		auto fullBottom = height();
 		_parent->drawInfo(
@@ -479,8 +649,11 @@ void Location::paintLiveRemaining(
 		QRect bottom) const {
 	const auto size = st::liveLocationRemainingSize;
 	const auto skip = (bottom.height() - size) / 2;
+	const auto right = _parent->bubbleless()
+		? _parent->bubblePadding().right()
+		: skip;
 	const auto rect = QRect(
-		bottom.x() + bottom.width() - size - skip,
+		bottom.x() + bottom.width() - size - right,
 		bottom.y() + skip,
 		size,
 		size);
@@ -516,9 +689,12 @@ void Location::paintLiveRemaining(
 		}
 
 		p.setPen(stm->msgServiceFg);
-		p.setFont(st::semiboldFont);
-		const auto text = RemainingTimeText(_parent, _live->period);
-		p.drawText(rect, text, style::al_center);
+		const auto half = stroke / 2.;
+		Ui::PaintRingText(
+			p,
+			QRectF(rect).marginsRemoved({ half, half, half, half }),
+			RemainingTimeText(_parent, _live->period),
+			st::semiboldFont);
 		const auto each = std::clamp(_live->period / 360, 1, 86400);
 		_live->updateRemainingTimer.callOnce(each * crl::time(1000));
 	}
@@ -586,32 +762,42 @@ void Location::validateImageCache(
 	cacheRounding = rounding;
 }
 
+void Location::clickHandlerPressedChanged(
+		const ClickHandlerPtr &handler,
+		bool pressed) {
+	if (_placeholder && handler == _link) {
+		_placeholder->pressedChanged(_lastPoint, pressed);
+	}
+}
+
 TextState Location::textState(QPoint point, StateRequest request) const {
+	_lastPoint = point;
 	auto result = TextState(_parent);
 	auto symbolAdd = 0;
 
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) {
+	if (tooNarrowToPaint()) {
 		return result;
 	}
-	auto paintx = 0, painty = 0, paintw = width(), painth = height();
+	auto paintx = 0, painty = 0, paintw = width();
 	bool bubble = _parent->hasBubble();
 
+	const auto hasText = !_title.isEmpty() || !_description.isEmpty();
 	auto checkText = [&] {
-		if (_live) {
-			painty += st::mediaInBubbleSkip;
-		} else if (_title.isEmpty() && _description.isEmpty()) {
+		if (!hasText && !_live) {
 			return false;
-		} else if (isBubbleTop()) {
-			painty += st::msgPadding.top();
 		}
+		painty += st::mediaInBubbleSkip;
 
-		auto textw = width() - st::msgPadding.left() - st::msgPadding.right();
+		const auto &padding = _parent->bubblePadding();
+		auto textw = width() - rect::m::sum::h(padding);
 
 		if (!_title.isEmpty()) {
-			auto titleh = qMin(_title.countHeight(textw), 2 * st::webPageTitleFont->height);
+			auto titleh = std::min(
+				_title.countHeight(textw),
+				2 * st::webPageTitleFont->height);
 			if (point.y() >= painty && point.y() < painty + titleh) {
 				result = TextState(_parent, _title.getStateLeft(
-					point - QPoint(paintx + st::msgPadding.left(), painty),
+					point - QPoint(paintx + padding.left(), painty),
 					textw,
 					width(),
 					request.forText()));
@@ -622,10 +808,12 @@ TextState Location::textState(QPoint point, StateRequest request) const {
 			painty += titleh;
 		}
 		if (!_description.isEmpty()) {
-			auto descriptionh = qMin(_description.countHeight(textw), 3 * st::webPageDescriptionFont->height);
+			auto descriptionh = std::min(
+				_description.countHeight(textw),
+				3 * st::webPageDescriptionFont->height);
 			if (point.y() >= painty && point.y() < painty + descriptionh) {
 				result = TextState(_parent, _description.getStateLeft(
-					point - QPoint(paintx + st::msgPadding.left(), painty),
+					point - QPoint(paintx + padding.left(), painty),
 					textw,
 					width(),
 					request.forText()));
@@ -636,26 +824,19 @@ TextState Location::textState(QPoint point, StateRequest request) const {
 			}
 			painty += descriptionh;
 		}
-		if (!_title.isEmpty() || !_description.isEmpty()) {
-			painty += st::mediaInBubbleSkip;
-		}
-		painth -= painty;
 		return false;
 	};
-	if (!_live && checkText()) {
-		return result;
-	}
-	const auto thumbh = _live ? _live->thumbnailHeight : painth;
-	if (QRect(paintx, painty, paintw, thumbh).contains(point) && _data) {
+	const auto thumbh = _thumbnailHeight;
+	if (_placeholder
+		? _placeholder->buttonContains(point)
+		: QRect(paintx, painty, paintw, thumbh).contains(point)) {
 		result.link = _link;
 	}
-	if (_live) {
-		painty += _live->thumbnailHeight;
-		painth -= _live->thumbnailHeight;
-		if (checkText()) {
-			return result;
-		}
-	} else if (_parent->media() == this) {
+	painty += thumbh;
+	if (checkText()) {
+		return result;
+	}
+	if (!_live && !hasText && isBubbleBottom() && _parent->media() == this) {
 		auto fullRight = paintx + paintw;
 		auto fullBottom = height();
 		const auto bottomInfoResult = _parent->bottomInfoTextState(
@@ -707,13 +888,16 @@ TextForMimeData Location::selectedText(TextSelection selection) const {
 	return titleResult.append('\n').append(std::move(descriptionResult));
 }
 
+bool Location::hideMessageText() const {
+	return !peerIsSecretChat(_parent->data()->fullId().peer);
+}
+
 bool Location::needsBubble() const {
 	if (!_title.isEmpty() || !_description.isEmpty()) {
 		return true;
 	}
 	const auto item = _parent->data();
-	return item->repliesAreComments()
-		|| item->externalReply()
+	return _parent->hasCommentsButton()
 		|| item->viaBot()
 		|| _parent->displayReply()
 		|| _parent->displayForwardedFrom()
@@ -728,11 +912,15 @@ QPoint Location::resolveCustomInfoRightBottom() const {
 }
 
 int Location::fullWidth() const {
-	return st::locationSize.width();
+	return (_sizeOverride.width() > 0)
+		? _sizeOverride.width()
+		: st::locationSize.width();
 }
 
 int Location::fullHeight() const {
-	return st::locationSize.height();
+	return (_sizeOverride.height() > 0)
+		? _sizeOverride.height()
+		: st::locationSize.height();
 }
 
 } // namespace HistoryView

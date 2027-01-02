@@ -8,19 +8,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "history/view/media/history_view_file.h"
+#include "history/view/media/history_view_video_message_shape.h"
 #include "media/streaming/media_streaming_common.h"
 
 class Image;
 struct HistoryMessageVia;
 struct HistoryMessageReply;
 struct HistoryMessageForwarded;
-class Painter;
+class QPainter;
 class PhotoData;
+class VoiceSeekClickHandler;
 
 namespace Data {
 class DocumentMedia;
 class PhotoMedia;
 } // namespace Data
+
+namespace Media {
+struct VideoQuality;
+} // namespace Media
 
 namespace Media {
 namespace View {
@@ -30,6 +36,7 @@ class PlaybackProgress;
 
 namespace Media {
 namespace Streaming {
+class Document;
 class Instance;
 struct Update;
 struct Information;
@@ -42,6 +49,9 @@ namespace HistoryView {
 class Photo;
 class Reply;
 class TranscribeButton;
+class VideoMessageLayout;
+class VideoMessageSeek;
+struct CompactVideoStatus;
 
 using TtlRoundPaintCallback = Fn<void(
 	QPainter&,
@@ -59,12 +69,13 @@ public:
 
 	bool hideMessageText() const override;
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 
 	void clickHandlerPressedChanged(
 		const ClickHandlerPtr &p,
 		bool pressed) override;
+	void updatePressed(QPoint point) override;
 
 	bool uploading() const override;
 
@@ -76,7 +87,7 @@ public:
 	QSize sizeForGroupingOptimal(int maxWidth, bool last) const override;
 	QSize sizeForGrouping(int width) const override;
 	void drawGrouped(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &geometry,
 		RectParts sides,
@@ -94,7 +105,7 @@ public:
 	void checkAnimation() override;
 
 	void drawSpoilerTag(
-		Painter &p,
+		QPainter &p,
 		QRect rthumb,
 		const PaintContext &context,
 		Fn<QImage()> generateBackground) const override;
@@ -104,6 +115,9 @@ public:
 	void hideSpoilers() override;
 	bool needsBubble() const override;
 	bool unwrapped() const override;
+	bool drawsOwnEphemeralBadge() const override {
+		return true;
+	}
 	bool customInfoLayout() const override {
 		return true;
 	}
@@ -120,11 +134,25 @@ public:
 	bool hasHeavyPart() const override;
 	void unloadHeavyPart() override;
 	bool enforceBubbleWidth() const override;
+	int bubbleWidthLimit() const override;
 
-	[[nodiscard]] static bool CanPlayInline(not_null<DocumentData*> document);
+	[[nodiscard]] static DocumentData *ChooseInlineQuality(
+		not_null<DocumentData*> document,
+		HistoryItem *context,
+		int maxArea,
+		::Media::VideoQuality request);
 
 private:
+	enum class Action : uchar {
+		None, // Sending without upload or waiting for album.
+		Open,
+		Cancel,
+		Download,
+		Streaming, // No center icon, click opens player.
+	};
+
 	struct Streamed;
+	struct Shaped;
 
 	void validateVideoThumbnail() const;
 	[[nodiscard]] QSize countThumbSize(int &inOutWidthMax) const;
@@ -136,12 +164,16 @@ private:
 	bool dataFinished() const override;
 	bool dataLoaded() const override;
 
+	void ensureMediaForPaint() const;
 	void ensureDataMediaCreated() const;
 	void dataMediaCreated() const;
 
 	[[nodiscard]] bool autoplayEnabled() const;
+	[[nodiscard]] bool autoplayEligible(bool fullFeatured) const;
 	[[nodiscard]] bool autoplayUnderCursor() const;
-	[[nodiscard]] bool underCursor() const;
+	[[nodiscard]] bool underCursor(bool fullFeatured) const;
+	[[nodiscard]] bool canPlayInline() const;
+	[[nodiscard]] float64 revealedProgress() const;
 
 	void playAnimation(bool autoplay) override;
 	QSize countOptimalSize() override;
@@ -151,6 +183,14 @@ private:
 	Streamed *activeOwnStreamed() const;
 	::Media::Streaming::Instance *activeCurrentStreamed() const;
 	::Media::View::PlaybackProgress *videoPlayback() const;
+	[[nodiscard]] bool isRoundSeekable() const;
+	[[nodiscard]] bool roundSeekShown() const;
+	[[nodiscard]] QRect roundThumbRect() const;
+	[[nodiscard]] const RoundData *videoMessageShapes() const;
+	const RoundData *validateVideoMessageShapes() const;
+	void captureRoundSeekFrame() const;
+	void startRoundSeeking();
+	void updateRoundSeeking(QRect rthumb, QPoint point);
 
 	void createStreamedPlayer();
 	void checkStreamedIsStarted() const;
@@ -163,15 +203,21 @@ private:
 	void ensureTranscribeButton() const;
 
 	void paintTranscribe(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		bool right,
 		const PaintContext &context) const;
 	void paintTimestampMark(
-		Painter &p,
+		QPainter &p,
 		QRect rthumb,
 		std::optional<Ui::BubbleRounding> rounding) const;
+	void paintRoundPlaybackProgress(
+		QPainter &p,
+		const PaintContext &context,
+		QRect rthumb,
+		bool inTTLViewer,
+		const VideoMessageDrawn *drawn) const;
 
 	[[nodiscard]] bool needInfoDisplay() const;
 	[[nodiscard]] bool needCornerStatusDisplay() const;
@@ -180,6 +226,11 @@ private:
 		const HistoryMessageVia *via,
 		const HistoryMessageForwarded *forwarded) const;
 	[[nodiscard]] int additionalWidth() const;
+	[[nodiscard]] int surroundingHeight(
+		const Reply *reply,
+		const HistoryMessageVia *via,
+		const HistoryMessageForwarded *forwarded,
+		int rectw) const;
 	[[nodiscard]] bool isUnwrapped() const;
 
 	void validateThumbCache(
@@ -200,18 +251,21 @@ private:
 	void updateStatusText() const;
 	[[nodiscard]] QSize sizeForAspectRatio() const;
 
-	void validateRoundingMask(QSize size) const;
+	[[nodiscard]] QRect thumbRect() const;
 
 	[[nodiscard]] bool downloadInCorner() const;
+	[[nodiscard]] CompactVideoStatus compactStatus(QRect geometry) const;
 	void drawCornerStatus(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		QPoint position) const;
 	[[nodiscard]] TextState cornerStatusTextState(
 		QPoint point,
 		StateRequest request,
 		QPoint position) const;
-	[[nodiscard]] ClickHandlerPtr currentVideoLink() const;
+	[[nodiscard]] Action currentAction(bool fullFeatured) const;
+	[[nodiscard]] ClickHandlerPtr currentVideoLink(bool fullFeatured) const;
+	[[nodiscard]] bool ttlRoundDownload() const;
 
 	void togglePollingStory(bool enabled) const;
 
@@ -221,6 +275,8 @@ private:
 	PhotoData *_videoCover = nullptr;
 	const FullStoryId _storyId;
 	std::unique_ptr<Streamed> _streamed;
+	mutable std::unique_ptr<Shaped> _shaped;
+	std::shared_ptr<::Media::Streaming::Document> _failedStream;
 	const std::unique_ptr<MediaSpoiler> _spoiler;
 	mutable std::unique_ptr<MediaSpoilerTag> _spoilerTag;
 	mutable std::unique_ptr<TranscribeButton> _transcribe;
@@ -228,17 +284,33 @@ private:
 	mutable std::shared_ptr<Data::PhotoMedia> _videoCoverMedia;
 	mutable std::unique_ptr<Image> _videoThumbnailFrame;
 	QString _downloadSize;
+	struct {
+		Ui::Text::String text = { 1 };
+		bool onTop = false;
+		int topAdded = 0;
+	} _ephemeral;
 	mutable QImage _thumbCache;
-	mutable QImage _roundingMask;
+	std::unique_ptr<VideoMessageLayout> _roundLayout;
 	mutable crl::time _videoPosition = 0;
+	std::shared_ptr<VoiceSeekClickHandler> _seekl;
+	std::unique_ptr<VideoMessageSeek> _roundSeek;
+	crl::time _seekPreviewTime = 0;
+	QPoint _seekPressPoint;
+	mutable QPoint _seekStatePoint;
+	mutable QImage _seekLastFrame;
 	mutable TimeId _videoTimestamp = 0;
 	mutable std::optional<Ui::BubbleRounding> _thumbCacheRounding;
 	mutable bool _thumbCacheBlurred : 1 = false;
+	mutable bool _thumbCacheEmpty : 1 = false;
 	mutable bool _thumbIsEllipse : 1 = false;
 	mutable bool _pollingStory : 1 = false;
 	mutable bool _purchasedPriceTag : 1 = false;
+	mutable bool _seeking : 1 = false;
 	mutable bool _smallGroupPart : 1 = false;
+	bool _inlineOverCap : 1 = false;
 	const bool _sensitiveSpoiler : 1 = false;
+	const bool _ttlCover : 1 = false;
+	const bool _secretCover : 1 = false;
 	const bool _hasVideoCover : 1 = false;
 
 };

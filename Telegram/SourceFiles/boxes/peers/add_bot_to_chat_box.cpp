@@ -7,27 +7,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/add_bot_to_chat_box.h"
 
-#include "lang/lang_keys.h"
-#include "data/data_user.h"
-#include "data/data_chat.h"
-#include "data/data_channel.h"
-#include "data/data_session.h"
-#include "data/data_histories.h"
-#include "history/history.h"
-#include "main/main_session.h"
+#include "api/api_chat_participants.h"
+#include "apiwrap.h"
+#include "base/weak_ptr.h"
+#include "boxes/filters/edit_filter_chats_list.h"
 #include "boxes/peers/edit_participant_box.h"
 #include "boxes/peers/edit_participants_box.h"
-#include "boxes/filters/edit_filter_chats_list.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_histories.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/history.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/wrap/vertical_layout.h"
 #include "ui/ui_utility.h"
-#include "base/random.h"
-#include "base/weak_ptr.h"
-#include "api/api_chat_participants.h"
 #include "window/window_session_controller.h"
-#include "apiwrap.h"
-#include "styles/style_boxes.h"
 
 namespace {
 
@@ -65,7 +63,7 @@ Controller::Controller(
 , _callback(std::move(callback)) {
 	std::move(
 		add
-	) | rpl::start_with_next([=](not_null<PeerData*> peer) {
+	) | rpl::on_next([=](not_null<PeerData*> peer) {
 		if (_prepared) {
 			addRow(peer);
 		} else {
@@ -163,9 +161,10 @@ void AddBotToGroupBoxController::requestExistingRights(
 	_bot->session().api().request(_existingRightsRequestId).cancel();
 	_existingRightsRequestId = _bot->session().api().request(
 		MTPchannels_GetParticipant(
-			_existingRightsChannel->inputChannel,
-			_bot->input)
-	).done([=](const MTPchannels_ChannelParticipant &result) {
+			_existingRightsChannel->inputChannel(),
+			_bot->input())
+	).done(crl::guard(this, [=](
+			const MTPchannels_ChannelParticipant &result) {
 		result.match([&](const MTPDchannels_channelParticipant &data) {
 			channel->owner().processUsers(data.vusers());
 			const auto participant = Api::ChatParticipant(
@@ -177,13 +176,13 @@ void AddBotToGroupBoxController::requestExistingRights(
 			_promotedBy = participant.by();
 			addBotToGroup(_existingRightsChannel);
 		});
-	}).fail([=] {
+	})).fail(crl::guard(this, [=] {
 		_existingRights = ChatAdminRights();
 		_existingRank = QString();
 		_promotedSince = 0;
 		_promotedBy = 0;
 		addBotToGroup(_existingRightsChannel);
-	}).send();
+	})).send();
 }
 
 void AddBotToGroupBoxController::addBotToGroup(not_null<PeerData*> chat) {
@@ -212,12 +211,12 @@ void AddBotToGroupBoxController::addBotToGroup(not_null<PeerData*> chat) {
 	}
 	const auto bot = _bot;
 	const auto controller = _controller;
-	const auto close = [=](auto&&...) {
+	const auto close = crl::guard(controller, [=](auto&&...) {
 		using Way = Window::SectionShow::Way;
 		controller->hideLayer();
 		controller->showPeerHistory(chat, Way::ClearStack, ShowAtUnreadMsgId);
-	};
-	const auto rights = requestedAddAdmin
+	});
+	const auto rights = (requestedAddAdmin && _requestedRights != 0)
 		? _requestedRights
 		: (chat->isBroadcast()
 			&& chat->asBroadcast()->canAddAdmins())
@@ -233,8 +232,8 @@ void AddBotToGroupBoxController::addBotToGroup(not_null<PeerData*> chat) {
 		const auto token = _token;
 		const auto done = [=](
 				ChatAdminRightsInfo newRights,
-				const QString &rank) {
-			if (scope == Scope::GroupAdmin) {
+				const std::optional<QString> &rank) {
+			if (scope == Scope::GroupAdmin && !token.isEmpty()) {
 				chat->session().api().sendBotStart(show, bot, chat, token);
 			}
 			close();
@@ -359,7 +358,7 @@ object_ptr<Ui::RpWidget> AddBotToGroupBoxController::prepareAdminnedChats() {
 		delegate->setContent(content);
 		controller->setDelegate(delegate);
 
-		items.events() | rpl::take(1) | rpl::start_with_next([=] {
+		items.events() | rpl::take(1) | rpl::on_next([=] {
 			wrap->show(anim::type::instant);
 		}, inner->lifetime());
 	};
@@ -373,7 +372,7 @@ object_ptr<Ui::RpWidget> AddBotToGroupBoxController::prepareAdminnedChats() {
 	rpl::merge(
 		_groups.events(),
 		_channels.events()
-	) | rpl::take(1) | rpl::start_with_next([=] {
+	) | rpl::take(1) | rpl::on_next([=] {
 		container->add(CreatePeerListSectionSubtitle(
 			container,
 			tr::lng_bot_groups()));
@@ -403,7 +402,7 @@ void AddBotToGroupBoxController::prepareViewHook() {
 	session().data().chatsListLoadedEvents(
 	) | rpl::filter([=](Data::Folder *folder) {
 		return !folder;
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		updateLabels();
 	}, lifetime());
 }

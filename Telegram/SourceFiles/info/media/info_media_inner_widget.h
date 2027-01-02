@@ -7,11 +7,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-#include "ui/widgets/scroll_area.h"
 #include "base/unique_qptr.h"
-#include "info/media/info_media_widget.h"
 #include "info/media/info_media_list_widget.h"
+#include "info/media/info_media_widget.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/rp_widget.h"
 
 namespace Ui {
 class VerticalLayout;
@@ -49,6 +49,14 @@ public:
 	rpl::producer<SelectedItems> selectedListValue() const;
 	void selectionAction(SelectionAction action);
 
+	void jumpToMessage(MsgId msgId);
+
+	bool processZoomWheel(not_null<QWheelEvent*> e);
+	void zoomIn();
+	void zoomOut();
+	[[nodiscard]] bool canZoomIn() const;
+	[[nodiscard]] bool canZoomOut() const;
+
 	~InnerWidget();
 
 protected:
@@ -82,6 +90,9 @@ private:
 	rpl::event_stream<Ui::ScrollToRequest> _scrollToRequests;
 	rpl::event_stream<rpl::producer<SelectedItems>> _selectedLists;
 	rpl::event_stream<rpl::producer<int>> _listTops;
+
+	int _emptyHeightThreshold = 0;
+	rpl::lifetime _emptyLoadingLifetime;
 
 };
 

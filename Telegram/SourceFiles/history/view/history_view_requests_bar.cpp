@@ -7,18 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_requests_bar.h"
 
-#include "history/view/history_view_group_call_bar.h"
-#include "data/data_peer.h"
-#include "data/data_user.h"
-#include "data/data_chat.h"
-#include "data/data_channel.h"
 #include "data/data_changes.h"
-#include "data/data_session.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_peer.h"
 #include "data/data_peer_values.h"
-#include "main/main_session.h"
-#include "ui/chat/requests_bar.h"
-#include "ui/chat/group_call_userpics.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/view/history_view_group_call_bar.h"
 #include "info/profile/info_profile_values.h"
+#include "main/main_session.h"
+#include "ui/chat/group_call_userpics.h"
+#include "ui/chat/requests_bar.h"
 
 namespace HistoryView {
 
@@ -26,6 +26,8 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 		not_null<PeerData*> peer,
 		int userpicSize,
 		bool showInForum) {
+	Expects(peer->isChat() || peer->isChannel());
+
 	struct State {
 		explicit State(not_null<PeerData*> peer)
 		: peer(peer) {
@@ -54,11 +56,12 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 		}
 		for (auto b = begin(users), e = end(users), i = b; i != e; ++i) {
 			const auto user = *i;
+			const auto place = begin(state->userpics) + (i - b);
 			const auto j = ranges::find(
-				state->userpics,
+				place,
+				end(state->userpics),
 				user,
 				&UserpicInRow::peer);
-			const auto place = begin(state->userpics) + (i - b);
 			if (j == end(state->userpics)) {
 				state->userpics.insert(
 					place,
@@ -111,7 +114,7 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 		const auto pushNext = [=](bool now = false) {
 			if ((!showInForum
 				&& peer->isForum()
-				&& !peer->asChannel()->useSubsectionTabs())
+				&& !peer->useSubsectionTabs())
 				|| (std::min(state->current.count, kRecentRequestsLimit)
 					!= state->users.size())) {
 				return;
@@ -135,7 +138,7 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 				Data::PeerFlagValue(
 					channel,
 					ChannelData::Flag::Forum
-				) | rpl::start_with_next([=](bool hiddenByForum) {
+				) | rpl::on_next([=](bool hiddenByForum) {
 					if (hiddenByForum) {
 						consumer.put_next({});
 					} else {
@@ -148,7 +151,7 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 		peer->session().downloaderTaskFinished(
 		) | rpl::filter([=] {
 			return state->someUserpicsNotLoaded;
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			for (const auto &userpic : state->userpics) {
 				if (userpic.peer->userpicUniqueKey(userpic.view)
 					!= userpic.uniqueKey) {
@@ -163,7 +166,7 @@ rpl::producer<Ui::RequestsBarContent> RequestsBarContentByPeer(
 			peer
 		) | rpl::filter([=](int count) {
 			return (state->current.count != count);
-		}) | rpl::start_with_next([=](int count) {
+		}) | rpl::on_next([=](int count) {
 			const auto &requesters = peer->isChat()
 				? peer->asChat()->recentRequesters()
 				: peer->asChannel()->recentRequesters();

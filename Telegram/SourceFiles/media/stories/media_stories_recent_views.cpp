@@ -15,19 +15,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "history/history_item.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "media/stories/media_stories_controller.h"
-#include "lang/lang_keys.h"
 #include "ui/chat/group_call_userpics.h"
 #include "ui/controls/who_reacted_context_action.h"
 #include "ui/layers/box_content.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
-#include "ui/painter.h"
 #include "ui/rp_widget.h"
 #include "ui/userpic_view.h"
+
 #include "styles/style_chat_helpers.h"
 #include "styles/style_media_view.h"
+
+#include <QtGui/QPainter>
 
 namespace Media::Stories {
 namespace {
@@ -107,7 +109,7 @@ constexpr auto kLoadViewsPages = 2;
 			list.front()->session().downloaderTaskFinished(
 			) | rpl::filter([=] {
 				return state->someUserpicsNotLoaded && !state->scheduled;
-			}) | rpl::start_with_next([=] {
+			}) | rpl::on_next([=] {
 				for (const auto &userpic : state->userpics) {
 					if (userpic.peer->userpicUniqueKey(userpic.view)
 						!= userpic.uniqueKey) {
@@ -129,16 +131,20 @@ constexpr auto kLoadViewsPages = 2;
 		const QString &date,
 		not_null<Data::Story*> repost) {
 	return date + (repost->repostModified()
-		? (QString::fromUtf8(" \xE2\x80\xA2 ") + tr::lng_edited(tr::now))
+		? (' ' + Ui::kQBullet + ' ' + tr::lng_edited(tr::now))
 		: !repost->caption().empty()
-		? (QString::fromUtf8(" \xE2\x80\xA2 ") + tr::lng_commented(tr::now))
+		? (' ' + Ui::kQBullet + ' ' + tr::lng_commented(tr::now))
 		: QString());
 }
 
 } // namespace
 
-RecentViewsType RecentViewsTypeFor(not_null<PeerData*> peer) {
-	return peer->isSelf()
+RecentViewsType RecentViewsTypeFor(
+		not_null<PeerData*> peer,
+		bool videoStream) {
+	return videoStream
+		? RecentViewsType::Other
+		: peer->isSelf()
 		? RecentViewsType::Self
 		: peer->isBroadcast()
 		? RecentViewsType::Channel
@@ -158,7 +164,11 @@ RecentViews::RecentViews(not_null<Controller*> controller)
 : _controller(controller) {
 }
 
-RecentViews::~RecentViews() = default;
+RecentViews::~RecentViews() {
+	if (_menu) {
+		_menu->setDestroyedCallback(nullptr);
+	}
+}
 
 void RecentViews::show(
 		RecentViewsData data,
@@ -169,7 +179,7 @@ void RecentViews::show(
 				likedValue
 			) | rpl::map([](const Data::ReactionId &id) {
 				return !id.empty();
-			}) | rpl::start_with_next([=](bool liked) {
+			}) | rpl::on_next([=](bool liked) {
 				const auto icon = liked
 					? &st::storiesComposeControls.liked
 					: &st::storiesLikesIcon;
@@ -255,7 +265,7 @@ void RecentViews::refreshClickHandler() {
 				&& (e->type() == QEvent::MouseButtonPress)
 				&& (static_cast<QMouseEvent*>(e.get())->button()
 					== Qt::LeftButton);
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			showMenu();
 		});
 	}
@@ -267,7 +277,7 @@ void RecentViews::refreshClickHandler() {
 void RecentViews::updateUserpics() {
 	_userpicsLifetime = ContentByUsers(
 		_data.list
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			const std::vector<Ui::GroupCallUser> &list) {
 		_userpics->update(list, true);
 	});
@@ -280,7 +290,7 @@ void RecentViews::setupUserpics() {
 		rpl::single(true),
 		[=] { _widget->update(); });
 
-	_userpics->widthValue() | rpl::start_with_next([=](int width) {
+	_userpics->widthValue() | rpl::on_next([=](int width) {
 		if (_userpicsWidth != width) {
 			_userpicsWidth = width;
 			updatePartsGeometry();
@@ -294,14 +304,14 @@ void RecentViews::setupWidget() {
 	raw->show();
 
 	_controller->layoutValue(
-	) | rpl::start_with_next([=](const Layout &layout) {
+	) | rpl::on_next([=](const Layout &layout) {
 		_outer = layout.views;
 		updatePartsGeometry();
 	}, raw->lifetime());
 
 	raw->paintRequest(
-	) | rpl::start_with_next([=] {
-		auto p = Painter(raw);
+	) | rpl::on_next([=] {
+		auto p = QPainter(raw);
 		_userpics->paint(
 			p,
 			_userpicsPosition.x(),
@@ -325,7 +335,7 @@ void RecentViews::setupViewsReactions() {
 	_likeIcon->setAttribute(Qt::WA_TransparentForMouseEvents);
 
 	_controller->layoutValue(
-	) | rpl::start_with_next([=](const Layout &layout) {
+	) | rpl::on_next([=](const Layout &layout) {
 		_outer = QRect(
 			layout.content.x(),
 			layout.views.y(),
@@ -342,7 +352,7 @@ void RecentViews::setupViewsReactions() {
 	views->setAttribute(Qt::WA_TransparentForMouseEvents);
 
 	views->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		const auto left = (_data.type == RecentViewsType::Changelog)
 			? st::mediaviewCaptionPadding.left()
 			: st::storiesViewsTextPosition.x();
@@ -352,11 +362,10 @@ void RecentViews::setupViewsReactions() {
 	}, _viewsWrap->lifetime());
 	_viewsWrap->paintRequest() | rpl::filter([=] {
 		return (_data.type != RecentViewsType::Changelog);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		auto p = QPainter(_viewsWrap.get());
 		const auto &icon = st::storiesViewsIcon;
-		const auto top = (_viewsWrap->height() - icon.height()) / 2;
-		icon.paint(p, 0, top, _viewsWrap->width());
+		icon.paint(p, 0, st::storiesViewsIconTop, _viewsWrap->width());
 	}, _viewsWrap->lifetime());
 
 	_likeIcon->move(0, 0);
@@ -369,7 +378,7 @@ void RecentViews::setupViewsReactions() {
 	likes->move(st::storiesLikesTextPosition);
 
 	likes->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		width += width
 			? st::storiesLikesTextRightSkip
 			: st::storiesLikesEmptyRightSkip;
@@ -402,7 +411,7 @@ void RecentViews::updatePartsGeometry() {
 	const auto skip = st::storiesRecentViewsSkip;
 	const auto full = _userpicsWidth + skip + _text.maxWidth();
 	const auto add = (_data.type == RecentViewsType::Channel)
-		? st::storiesViewsTextPosition.y()
+		? st::storiesChannelReactionsTextTop
 		: 0;
 	const auto use = std::min(full, _outer.width());
 	const auto ux = _outer.x() + (_outer.width() - use) / 2;
@@ -476,7 +485,7 @@ void RecentViews::showMenu() {
 				< (scrollTop
 					+ st::storiesViewsMenu.maxHeight * kLoadViewsPages);
 		}) | rpl::to_empty
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		rebuildMenuTail();
 	}, _menuShortLifetime);
 
@@ -496,7 +505,7 @@ void RecentViews::showMenu() {
 	_menu->setForcedVerticalOrigin(PopupMenu::VerticalOrigin::Bottom);
 	_menu->popup(QPoint(
 		geometry.x() + (_widget->width() - size.width()) / 2,
-		geometry.y() + _widget->height()));
+		geometry.y()));
 
 	_menuEntriesCount = _menuEntriesCount.current() + added;
 }
@@ -593,7 +602,12 @@ void RecentViews::addMenuRowPlaceholder(not_null<Main::Session*> session) {
 void RecentViews::rebuildMenuTail() {
 	const auto elements = _menuEntries.size() - _menuPlaceholderCount;
 	const auto views = _controller->views(elements + kAddPerPage, false);
-	if (views.list.size() <= elements) {
+	const auto complete = (views.total <= views.list.size());
+	if (views.list.size() <= elements
+		&& (!complete || !_menuPlaceholderCount)) {
+		return;
+	} else if (views.list.empty()) {
+		_menu->hideMenu();
 		return;
 	}
 	const auto now = QDateTime::currentDateTime();
@@ -605,9 +619,18 @@ void RecentViews::rebuildMenuTail() {
 		const auto &entry = views.list[i];
 		addMenuRow(entry, now);
 	}
+	if (complete) {
+		for (auto left = base::take(_menuPlaceholderCount); left; --left) {
+			_menuEntries.pop_back();
+			_menu->removeAction(_menuEntries.size());
+		}
+	}
 	_menuEntriesCount = _menuEntriesCount.current() + added;
 	if (const auto delta = _menu->height() - height) {
 		_menu->move(_menu->x(), _menu->y() - delta);
+		if (delta < 0) {
+			_menu->refreshAnimationCache();
+		}
 	}
 }
 
@@ -626,7 +649,7 @@ void RecentViews::subscribeToMenuUserpicsLoading(
 			}
 			return true;
 		})
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_waitingUserpicsCheck = false;
 		for (auto i = begin(_waitingForUserpics)
 			; i != end(_waitingForUserpics)

@@ -9,36 +9,34 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_credits.h"
 #include "api/api_filter_updates.h"
+#include "base/invoke_queued.h"
 #include "base/unixtime.h"
 #include "core/ui_integration.h"
-#include "data/data_channel_earn.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
 #include "data/stickers/data_custom_emoji.h"
+#include "data/data_session.h"
 #include "info/bot/earn/info_bot_earn_widget.h"
 #include "info/bot/starref/info_bot_starref_common.h"
 #include "info/bot/starref/info_bot_starref_join_widget.h"
 #include "info/channel_statistics/earn/earn_format.h"
-#include "info/info_controller.h"
-#include "info/info_memento.h"
 #include "info/statistics/info_statistics_inner_widget.h" // FillLoading.
 #include "info/statistics/info_statistics_list_controllers.h"
+#include "info/info_controller.h"
+#include "info/info_memento.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
 #include "main/main_session.h"
 #include "settings/settings_credits_graphics.h"
-#include "statistics/chart_widget.h"
 #include "statistics/widgets/chart_header_widget.h"
+#include "statistics/chart_widget.h"
 #include "ui/effects/credits_graphics.h"
 #include "ui/layers/generic_box.h"
-#include "ui/rect.h"
-#include "ui/toast/toast.h"
-#include "ui/vertical_list.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/label_with_custom_emoji.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/slider_natural_width.h"
+#include "ui/widgets/sliding_tabs.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/rect.h"
+#include "ui/vertical_list.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_channel_earn.h"
 #include "styles/style_credits.h"
@@ -70,20 +68,6 @@ InnerWidget::InnerWidget(QWidget *parent, not_null<Controller*> controller)
 }
 
 void InnerWidget::load() {
-	const auto apiLifetime = lifetime().make_state<rpl::lifetime>();
-
-	const auto request = [=](Fn<void(Data::CreditsEarnStatistics)> done) {
-		const auto api = apiLifetime->make_state<Api::CreditsEarnStatistics>(
-			peer()->asUser());
-		api->request(
-		) | rpl::start_with_error_done([show = _show](const QString &error) {
-			show->showToast(error);
-		}, [=] {
-			done(api->data());
-			apiLifetime->destroy();
-		}, *apiLifetime);
-	};
-
 	Info::Statistics::FillLoading(
 		this,
 		Info::Statistics::LoadingType::Earn,
@@ -91,25 +75,38 @@ void InnerWidget::load() {
 		_showFinished.events());
 
 	_showFinished.events(
-	) | rpl::take(1) | rpl::start_with_next([=, this, peer = peer()] {
-		request([=](Data::CreditsEarnStatistics state) {
-			_state = state;
+	) | rpl::take(1) | rpl::on_next([=] {
+		requestStats([=] {
 			_loaded.fire(true);
 			fill();
+			subscribeToUpdates();
+		});
+	}, lifetime());
+}
 
-			peer->session().account().mtpUpdates(
-			) | rpl::start_with_next([=](const MTPUpdates &updates) {
-				using TL = MTPDupdateStarsRevenueStatus;
-				Api::PerformForUpdate<TL>(updates, [&](const TL &d) {
-					const auto peerId = peerFromMTP(d.vpeer());
-					if (peerId == peer->id) {
-						request([=](Data::CreditsEarnStatistics state) {
-							_state = state;
-							_stateUpdated.fire({});
-						});
-					}
+void InnerWidget::requestStats(Fn<void()> done) {
+	const auto api = _apiLifetime.make_state<Api::CreditsEarnStatistics>(
+		peer()->asUser());
+	api->request(
+	) | rpl::on_error_done([show = _show](const QString &error) {
+		show->showToast(error);
+	}, [=] {
+		_state = api->data();
+		done();
+		_apiLifetime.destroy();
+	}, _apiLifetime);
+}
+
+void InnerWidget::subscribeToUpdates() {
+	peer()->session().account().mtpUpdates(
+	) | rpl::on_next([=, peerId = peer()->id](const MTPUpdates &updates) {
+		using TL = MTPDupdateStarsRevenueStatus;
+		Api::PerformForUpdate<TL>(updates, [&](const TL &d) {
+			if (peerId == peerFromMTP(d.vpeer())) {
+				requestStats([=] {
+					_stateUpdated.fire({});
 				});
-			}, lifetime());
+			}
 		});
 	}, lifetime());
 }
@@ -155,6 +152,7 @@ void InnerWidget::fill() {
 		Ui::AddSkip(container);
 		Ui::AddDivider(container);
 		Ui::AddSkip(container);
+		Statistic::FixCacheForHighDPIChartWidget(container);
 	}
 	{
 		AddHeader(container, tr::lng_bot_earn_overview_title);
@@ -186,7 +184,7 @@ void InnerWidget::fill() {
 			rpl::combine(
 				line->widthValue(),
 				majorLabel->sizeValue()
-			) | rpl::start_with_next([=](int available, const QSize &size) {
+			) | rpl::on_next([=](int available, const QSize &size) {
 				line->resize(line->width(), size.height());
 				majorLabel->moveToLeft(
 					icon->width() + st::channelEarnOverviewMinorLabelSkip,
@@ -215,7 +213,9 @@ void InnerWidget::fill() {
 		Ui::AddSkip(container);
 		Ui::AddSkip(container);
 		addOverview(
-			rpl::single(data.currentBalance),
+			_stateUpdated.events_starting_with({}) | rpl::map([=] {
+				return _state.currentBalance;
+			}),
 			tr::lng_bot_earn_reward);
 		Ui::AddSkip(container);
 		Ui::AddSkip(container);
@@ -248,14 +248,11 @@ void InnerWidget::fill() {
 					return _state.buyAdsUrl;
 				})
 			),
-			peer()->isSelf()
-				? rpl::duplicate(overallBalanceValue) | rpl::type_erased()
-				: rpl::duplicate(availableBalanceValue),
+			rpl::duplicate(availableBalanceValue),
 			rpl::duplicate(dateValue),
 			_state.isWithdrawalEnabled,
-			(peer()->isSelf()
-				? rpl::duplicate(overallBalanceValue) | rpl::type_erased()
-				: rpl::duplicate(availableBalanceValue)
+			rpl::duplicate(
+				availableBalanceValue
 			) | rpl::map([=](CreditsAmount v) {
 				return v ? ToUsd(v, multiplier, kMinorLength) : QString();
 			}));
@@ -265,8 +262,7 @@ void InnerWidget::fill() {
 		const auto button = BotStarRef::AddViewListButton(
 			container,
 			tr::lng_credits_summary_earn_title(),
-			tr::lng_credits_summary_earn_about(),
-			true);
+			tr::lng_credits_summary_earn_about());
 		button->setClickedCallback([=] {
 			_controller->showSection(BotStarRef::Join::Make(peer()));
 		});
@@ -287,7 +283,6 @@ void InnerWidget::fillHistory() {
 	const auto sectionIndex = history->lifetime().make_state<int>(0);
 
 	const auto fill = [=, peer = peer()](
-			not_null<PeerData*> premiumBot,
 			const Data::CreditsStatusSlice &fullSlice,
 			const Data::CreditsStatusSlice &inSlice,
 			const Data::CreditsStatusSlice &outSlice) {
@@ -324,15 +319,20 @@ void InnerWidget::fillHistory() {
 			st::boxRowPadding);
 		slider->toggle(!hasOneTab, anim::type::instant);
 
+		auto tabBySection = std::vector<int>{ 0 };
 		slider->entity()->addSection(fullTabText);
 		if (hasIn) {
 			slider->entity()->addSection(inTabText);
+			tabBySection.push_back(1);
 		}
 		if (hasOut) {
 			slider->entity()->addSection(outTabText);
+			tabBySection.push_back(2);
 		}
 
-		slider->entity()->setActiveSectionFast(*sectionIndex);
+		slider->entity()->setActiveSectionFast(std::min(
+			*sectionIndex,
+			int(tabBySection.size()) - 1));
 
 		{
 			const auto &st = st::defaultTabsSlider;
@@ -343,35 +343,21 @@ void InnerWidget::fillHistory() {
 				+ rect::m::sum::h(st::boxRowPadding));
 		}
 
-		const auto fullWrap = inner->add(
-			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+		const auto tabs = inner->add(
+			object_ptr<Ui::SlidingTabs>(
 				inner,
-				object_ptr<Ui::VerticalLayout>(inner)));
-		const auto inWrap = inner->add(
-			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-				inner,
-				object_ptr<Ui::VerticalLayout>(inner)));
-		const auto outWrap = inner->add(
-			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-				inner,
-				object_ptr<Ui::VerticalLayout>(inner)));
+				3,
+				_controller->listBackground()));
+		const auto fullTab = tabs->tab(0);
+		const auto inTab = tabs->tab(1);
+		const auto outTab = tabs->tab(2);
 
-		rpl::single(slider->entity()->activeSection()) | rpl::then(
-			slider->entity()->sectionActivated()
-		) | rpl::start_with_next([=](int index) {
-			if (index == 0) {
-				fullWrap->toggle(true, anim::type::instant);
-				inWrap->toggle(false, anim::type::instant);
-				outWrap->toggle(false, anim::type::instant);
-			} else if (index == 1) {
-				inWrap->toggle(true, anim::type::instant);
-				fullWrap->toggle(false, anim::type::instant);
-				outWrap->toggle(false, anim::type::instant);
-			} else {
-				outWrap->toggle(true, anim::type::instant);
-				fullWrap->toggle(false, anim::type::instant);
-				inWrap->toggle(false, anim::type::instant);
-			}
+		tabs->showTab(
+			tabBySection[slider->entity()->activeSection()],
+			anim::type::instant);
+		slider->entity()->sectionActivated(
+		) | rpl::on_next([=](int index) {
+			tabs->showTab(tabBySection[index]);
 			*sectionIndex = index;
 		}, inner->lifetime());
 
@@ -389,7 +375,7 @@ void InnerWidget::fillHistory() {
 		Info::Statistics::AddCreditsHistoryList(
 			controller->uiShow(),
 			fullSlice,
-			fullWrap->entity(),
+			fullTab,
 			entryClicked,
 			peer,
 			true,
@@ -397,7 +383,7 @@ void InnerWidget::fillHistory() {
 		Info::Statistics::AddCreditsHistoryList(
 			controller->uiShow(),
 			inSlice,
-			inWrap->entity(),
+			inTab,
 			entryClicked,
 			peer,
 			true,
@@ -405,7 +391,7 @@ void InnerWidget::fillHistory() {
 		Info::Statistics::AddCreditsHistoryList(
 			controller->uiShow(),
 			outSlice,
-			outWrap->entity(),
+			outTab,
 			std::move(entryClicked),
 			peer,
 			false,
@@ -418,7 +404,7 @@ void InnerWidget::fillHistory() {
 	const auto apiLifetime = history->lifetime().make_state<rpl::lifetime>();
 	rpl::single(rpl::empty) | rpl::then(
 		_stateUpdated.events()
-	) | rpl::start_with_next([=, peer = peer()] {
+	) | rpl::on_next([=, peer = peer()] {
 		using Api = Api::CreditsHistory;
 		const auto apiFull = apiLifetime->make_state<Api>(peer, true, true);
 		const auto apiIn = apiLifetime->make_state<Api>(peer, true, false);
@@ -426,16 +412,12 @@ void InnerWidget::fillHistory() {
 		apiFull->request({}, [=](Data::CreditsStatusSlice fullSlice) {
 			apiIn->request({}, [=](Data::CreditsStatusSlice inSlice) {
 				apiOut->request({}, [=](Data::CreditsStatusSlice outSlice) {
-					::Api::PremiumPeerBot(
-						&_controller->session()
-					) | rpl::start_with_next([=](not_null<PeerData*> bot) {
-						fill(bot, fullSlice, inSlice, outSlice);
-						container->resizeToWidth(container->width());
-						while (history->count() > 1) {
-							delete history->widgetAt(0);
-						}
-						apiLifetime->destroy();
-					}, *apiLifetime);
+					fill(fullSlice, inSlice, outSlice);
+					container->resizeToWidth(container->width());
+					while (history->count() > 1) {
+						delete history->widgetAt(0);
+					}
+					InvokeQueued(container, [=] { apiLifetime->destroy(); });
 				});
 			});
 		});
@@ -450,6 +432,7 @@ void InnerWidget::restoreState(not_null<Memento*> memento) {
 	_state = memento->state();
 	if (_state) {
 		fill();
+		subscribeToUpdates();
 	} else {
 		load();
 	}

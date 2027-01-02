@@ -8,11 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/bot/starref/info_bot_starref_join_widget.h"
 
 #include "apiwrap.h"
-#include "base/timer_rpl.h"
-#include "base/unixtime.h"
 #include "base/weak_ptr.h"
 #include "boxes/peer_list_box.h"
-#include "core/click_handler_types.h"
 #include "data/data_channel.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
@@ -28,12 +25,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/boxes/confirm_box.h"
 #include "ui/effects/premium_top_bar.h"
 #include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
 #include "ui/widgets/buttons.h"
-#include "ui/widgets/continuous_sliders.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/fade_wrap.h"
@@ -43,6 +38,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
+
+#include "styles/style_boxes.h"
+#include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_media_player.h"
@@ -138,7 +136,7 @@ public:
 		QImage *link = nullptr);
 
 	void paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -168,7 +166,7 @@ Row::Row(
 }
 
 void Row::paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -202,7 +200,7 @@ PaintRoundImageCallback Row::generatePaintUserpicCallback(
 		return PeerListRow::generatePaintUserpicCallback(forceRound);
 	}
 	return [=](
-			Painter &p,
+			QPainter &p,
 			int x,
 			int y,
 			int outerWidth,
@@ -217,7 +215,7 @@ PaintRoundImageCallback Row::generatePaintUserpicCallback(
 		}
 		_userpic.fill(Qt::transparent);
 
-		auto q = Painter(&_userpic);
+		auto q = QPainter(&_userpic);
 		auto hq = PainterHighQualityEnabler(q);
 		auto paint = PeerListRow::generatePaintUserpicCallback(forceRound);
 		paint(q, 0, 0, size, size);
@@ -270,8 +268,8 @@ void Resolve(
 		not_null<UserData*> bot,
 		Fn<void(std::optional<ConnectedBotState>)> done) {
 	peer->session().api().request(MTPpayments_GetConnectedStarRefBot(
-		peer->input,
-		bot->inputUser
+		peer->input(),
+		bot->inputUser()
 	)).done([=](const MTPpayments_ConnectedStarRefBots &result) {
 		const auto parsed = Parse(&peer->session(), result);
 		if (parsed.empty()) {
@@ -296,7 +294,7 @@ ListController::ListController(
 
 	if (_type == JoinType::Joined) {
 		setupLinkBadge();
-		style::PaletteChanged() | rpl::start_with_next([=] {
+		style::PaletteChanged() | rpl::on_next([=] {
 			setupLinkBadge();
 		}, lifetime());
 	}
@@ -358,7 +356,7 @@ void ListController::loadMoreRows() {
 				MTP_flags(Flag()
 					| (_offsetDate ? Flag::f_offset_date : Flag())
 					| (_offsetThing.isEmpty() ? Flag() : Flag::f_offset_link)),
-				_peer->input,
+				_peer->input(),
 				MTP_int(_offsetDate),
 				MTP_string(_offsetThing),
 				MTP_int(kPerPage))
@@ -390,7 +388,7 @@ void ListController::loadMoreRows() {
 					: (_sort == SuggestedSort::Date)
 					? Flag::f_order_by_date
 					: Flag()),
-				_peer->input,
+				_peer->input(),
 				MTP_string(_offsetThing),
 				MTP_int(kPerPage))
 		).done([=](const MTPpayments_SuggestedStarRefBots &result) {
@@ -454,7 +452,7 @@ void ListController::setupAddForBot() {
 		st::starrefAddForBotIcon,
 		QPoint());
 	button->entity()->heightValue(
-	) | rpl::start_with_next([=](int height) {
+	) | rpl::on_next([=](int height) {
 		icon->moveToLeft(
 			st::starrefAddForBotIconPosition.x(),
 			(height - st::starrefAddForBotIcon.height()) / 2);
@@ -466,7 +464,7 @@ void ListController::setupAddForBot() {
 	button->entity()->events(
 	) | rpl::filter([=](not_null<QEvent*> e) {
 		return (e->type() == QEvent::Enter);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		delegate()->peerListMouseLeftGeometry();
 	}, button->lifetime());
 	delegate()->peerListSetAboveWidget(std::move(button));
@@ -589,22 +587,22 @@ void ListController::requestRecipients() {
 }
 
 void RevokeLink(
-		not_null<Window::SessionController*> controller,
+		std::shared_ptr<Ui::Show> show,
 		not_null<PeerData*> peer,
 		const QString &link,
 		Fn<void()> revoked) {
 	peer->session().api().request(MTPpayments_EditConnectedStarRefBot(
 		MTP_flags(MTPpayments_EditConnectedStarRefBot::Flag::f_revoked),
-		peer->input,
+		peer->input(),
 		MTP_string(link)
 	)).done([=] {
-		controller->showToast({
+		show->showToast({
 			.title = tr::lng_star_ref_revoked_title(tr::now),
 			.text = { tr::lng_star_ref_revoked_text(tr::now) },
 		});
 		revoked();
 	}).fail([=](const MTP::Error &error) {
-		controller->showToast(u"Failed: "_q + error.type());
+		show->showToast(u"Failed: "_q + error.type());
 	}).send();
 }
 
@@ -634,19 +632,25 @@ base::unique_qptr<Ui::PopupMenu> ListController::rowContextMenu(
 	if (!state.link.isEmpty()) {
 		addAction(tr::lng_star_ref_list_my_copy(tr::now), [=] {
 			QApplication::clipboard()->setText(state.link);
-			_controller->showToast(tr::lng_username_copied(tr::now));
+			_controller->showToast({
+				.text = { tr::lng_username_copied(tr::now) },
+				.iconLottie = u"toast/voip_invite"_q,
+				.iconLottieSize = st::toastLottieIconSize,
+			});
 		}, &st::menuIconLinks);
+		const auto show = _controller->uiShow();
+		const auto peer = _peer;
 		const auto revoke = [=] {
 			const auto link = state.link;
 			const auto sure = [=](Fn<void()> close) {
-				RevokeLink(_controller, _peer, link, revoked);
+				RevokeLink(show, peer, link, revoked);
 				close();
 			};
-			_controller->show(Ui::MakeConfirmBox({
+			show->show(Ui::MakeConfirmBox({
 				.text = tr::lng_star_ref_revoke_text(
 					lt_bot,
-					rpl::single(Ui::Text::Bold(bot->name())),
-					Ui::Text::RichLangValue),
+					rpl::single(tr::bold(bot->name())),
+					tr::rich),
 				.confirmed = sure,
 				.title = tr::lng_star_ref_revoke_title(),
 			}));
@@ -682,11 +686,6 @@ private:
 	not_null<ListController*> setupSuggested();
 	void setupSort(not_null<Ui::RpWidget*> label);
 
-	[[nodiscard]] object_ptr<Ui::RpWidget> infoRow(
-		rpl::producer<QString> title,
-		rpl::producer<QString> text,
-		not_null<const style::icon*> icon);
-
 	const not_null<Controller*> _controller;
 	const not_null<Ui::VerticalLayout*> _container;
 	rpl::variable<SuggestedSort> _sort = SuggestedSort::Profitability;
@@ -715,17 +714,20 @@ void InnerWidget::prepare() {
 void InnerWidget::setupInfo() {
 	AddSkip(_container, st::defaultVerticalListSkip * 2);
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_reliable_title(),
 		tr::lng_star_ref_reliable_about(),
 		&st::menuIconAntispam));
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_transparent_title(),
 		tr::lng_star_ref_transparent_about(),
 		&st::menuIconTransparent));
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_simple_title(),
 		tr::lng_star_ref_simple_about(),
 		&st::menuIconLike));
@@ -762,7 +764,7 @@ not_null<ListController*> InnerWidget::setupMy() {
 	) | rpl::map(rpl::mappers::_1 > 0));
 
 	controller->revoked(
-	) | rpl::start_with_next([=](ConnectedBot row) {
+	) | rpl::on_next([=](ConnectedBot row) {
 		_suggested->process(row);
 	}, content->lifetime());
 
@@ -771,24 +773,22 @@ not_null<ListController*> InnerWidget::setupMy() {
 
 void InnerWidget::setupSort(not_null<Ui::RpWidget*> label) {
 	constexpr auto phrase = [](SuggestedSort sort) {
-		return (sort == SuggestedSort::Profitability)
-			? tr::lng_star_ref_sort_profitability(tr::now)
+		return ((sort == SuggestedSort::Profitability)
+			? tr::lng_star_ref_sort_profitability
 			: (sort == SuggestedSort::Revenue)
-			? tr::lng_star_ref_sort_revenue(tr::now)
-			: tr::lng_star_ref_sort_date(tr::now);
+			? tr::lng_star_ref_sort_revenue
+			: tr::lng_star_ref_sort_date)(tr::now, tr::link);
 	};
 	const auto sort = Ui::CreateChild<Ui::FlatLabel>(
 		label->parentWidget(),
-		tr::lng_star_ref_sort_text(
-			lt_sort,
-			_sort.value() | rpl::map(phrase) | Ui::Text::ToLink(),
-		Ui::Text::WithEntities),
+		tr::lng_star_ref_sort_text(lt_sort, _sort.value() | rpl::map(phrase),
+		tr::marked),
 		st::defaultFlatLabel);
 	rpl::combine(
 		label->geometryValue(),
 		widthValue(),
 		sort->widthValue()
-	) | rpl::start_with_next([=](QRect geometry, int outer, int sortWidth) {
+	) | rpl::on_next([=](QRect geometry, int outer, int sortWidth) {
 		const auto skip = st::boxRowPadding.right();
 		const auto top = geometry.y()
 			+ st::defaultSubsectionTitle.style.font->ascent
@@ -806,7 +806,9 @@ void InnerWidget::setupSort(not_null<Ui::RpWidget*> label) {
 		};
 		for (const auto order : orders) {
 			const auto chosen = (order == _sort.current());
-			menu->addAction(phrase(order), crl::guard(this, [=] {
+			const auto text = phrase(order).text;
+			const auto item = text.left(1).toUpper() + text.mid(1);
+			menu->addAction(item, crl::guard(this, [=] {
 				_sort = order;
 			}), chosen ? &st::mediaPlayerMenuCheck : nullptr);
 		}
@@ -846,42 +848,15 @@ not_null<ListController*> InnerWidget::setupSuggested() {
 	) | rpl::map(rpl::mappers::_1 > 0));
 
 	controller->connected(
-	) | rpl::start_with_next([=](ConnectedBot row) {
+	) | rpl::on_next([=](ConnectedBot row) {
 		_my->process(row);
 	}, content->lifetime());
 
-	_sort.value() | rpl::start_with_next([=](SuggestedSort sort) {
+	_sort.value() | rpl::on_next([=](SuggestedSort sort) {
 		controller->setSort(sort);
 	}, content->lifetime());
 
 	return controller;
-}
-
-object_ptr<Ui::RpWidget> InnerWidget::infoRow(
-		rpl::producer<QString> title,
-		rpl::producer<QString> text,
-		not_null<const style::icon*> icon) {
-	auto result = object_ptr<Ui::VerticalLayout>(_container);
-	const auto raw = result.data();
-
-	raw->add(
-		object_ptr<Ui::FlatLabel>(
-			raw,
-			std::move(title) | Ui::Text::ToBold(),
-			st::defaultFlatLabel),
-		st::settingsPremiumRowTitlePadding);
-	raw->add(
-		object_ptr<Ui::FlatLabel>(
-			raw,
-			std::move(text),
-			st::boxDividerLabel),
-		st::settingsPremiumRowAboutPadding);
-	object_ptr<Info::Profile::FloatingIcon>(
-		raw,
-		*icon,
-		st::starrefInfoIconPosition);
-
-	return result;
 }
 
 not_null<PeerData*> InnerWidget::peer() const {
@@ -989,46 +964,22 @@ void Widget::restoreState(not_null<Memento*> memento) {
 
 std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 	auto title = tr::lng_star_ref_list_title();
-	auto about = tr::lng_star_ref_list_about_channel()
-		| Ui::Text::ToWithEntities();
 
 	const auto controller = this->controller();
-	const auto weak = base::make_weak(controller->parentController());
-	const auto clickContextOther = [=] {
-		return QVariant::fromValue(ClickHandlerContext{
-			.sessionWindow = weak,
-			.botStartAutoSubmit = true,
-		});
+	const auto updateTopSkip = [=](int height) {
+		setPaintPadding({ 0, height, 0, 0 });
+		setScrollTopSkip(height);
 	};
-	auto result = std::make_unique<Ui::Premium::TopBar>(
+	auto result = MakeTopBar(
 		this,
-		st::starrefCover,
-		Ui::Premium::TopBarDescriptor{
-			.clickContextOther = clickContextOther,
-			.logo = u"affiliate"_q,
-			.title = std::move(title),
-			.about = std::move(about),
-			.light = true,
-		});
+		controller,
+		std::move(title),
+		tr::lng_star_ref_list_about_channel(tr::marked),
+		updateTopSkip);
 	const auto raw = result.get();
 
 	controller->wrapValue(
-	) | rpl::start_with_next([=](Info::Wrap wrap) {
-		raw->setRoundEdges(wrap == Info::Wrap::Layer);
-	}, raw->lifetime());
-
-	const auto baseHeight = st::starrefCoverHeight;
-	raw->resize(width(), baseHeight);
-
-	raw->additionalHeight(
-	) | rpl::start_with_next([=](int additionalHeight) {
-		raw->setMaximumHeight(baseHeight + additionalHeight);
-		raw->setMinimumHeight(baseHeight + additionalHeight);
-		setPaintPadding({ 0, raw->height(), 0, 0 });
-	}, raw->lifetime());
-
-	controller->wrapValue(
-	) | rpl::start_with_next([=](Info::Wrap wrap) {
+	) | rpl::on_next([=](Info::Wrap wrap) {
 		const auto isLayer = (wrap == Info::Wrap::Layer);
 		_back = base::make_unique_q<Ui::FadeWrap<Ui::IconButton>>(
 			raw,
@@ -1040,7 +991,7 @@ std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 			st::infoTopBarScale);
 		_back->setDuration(0);
 		_back->toggleOn(isLayer
-			? _backEnabled.value() | rpl::type_erased()
+			? _backEnabled.value() | rpl::type_erased
 			: rpl::single(true));
 		_back->entity()->addClickHandler([=] {
 			controller->showBackFromStack();
@@ -1048,7 +999,7 @@ std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 		_back->entity()->setRippleColorOverride(
 			&st::universalRippleAnimation.color);
 		_back->toggledValue(
-		) | rpl::start_with_next([=](bool toggled) {
+		) | rpl::on_next([=](bool toggled) {
 			const auto &st = isLayer ? st::infoLayerTopBar : st::infoTopBar;
 			raw->setTextPosition(
 				toggled ? st.back.width : st.titlePosition.x(),
@@ -1068,16 +1019,16 @@ std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 			_close->setRippleColorOverride(
 				&st::universalRippleAnimation.color);
 			raw->widthValue(
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				_close->moveToRight(0, 0);
 			}, _close->lifetime());
 		}
 	}, raw->lifetime());
 
 	raw->move(0, 0);
-	widthValue() | rpl::start_with_next([=](int width) {
+	widthValue() | rpl::on_next([=](int width) {
 		raw->resizeToWidth(width);
-		setScrollTopSkip(raw->height());
+		updateTopSkip(raw->height());
 	}, raw->lifetime());
 
 	return result;
@@ -1105,7 +1056,7 @@ std::shared_ptr<Info::Memento> Make(not_null<PeerData*> peer) {
 object_ptr<Ui::BoxContent> ProgramsListBox(
 		not_null<Window::SessionController*> window,
 		not_null<PeerData*> peer) {
-	const auto weak = std::make_shared<QPointer<PeerListBox>>();
+	const auto weak = std::make_shared<base::weak_qptr<PeerListBox>>();
 	const auto initBox = [=](not_null<PeerListBox*> box) {
 		*weak = box;
 		box->addButton(tr::lng_close(), [=] {
@@ -1117,8 +1068,8 @@ object_ptr<Ui::BoxContent> ProgramsListBox(
 		window,
 		peer,
 		JoinType::Existing);
-	controller->addForBotRequests() | rpl::start_with_next([=] {
-		if (const auto strong = weak->data()) {
+	controller->addForBotRequests() | rpl::on_next([=] {
+		if (const auto strong = weak->get()) {
 			strong->closeBox();
 		}
 	}, controller->lifetime());

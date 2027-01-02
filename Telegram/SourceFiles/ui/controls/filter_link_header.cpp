@@ -10,15 +10,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "ui/image/image_prepare.h"
 #include "ui/text/text_utilities.h"
-#include "ui/painter.h"
-#include "ui/rp_widget.h"
-#include "ui/ui_utility.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/chat_filters_tabs_slider.h"
 #include "ui/widgets/labels.h"
+#include "ui/painter.h"
+#include "ui/rp_widget.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_chat_helpers.h" // defaultEmojiSuggestions
 #include "styles/style_dialogs.h" // dialogsSearchTabs
 #include "styles/style_filter_icons.h"
+#include "styles/style_filter_link_header.h"
 #include "styles/style_layers.h"
 #include "styles/style_settings.h"
 #include "styles/style_window.h"
@@ -146,7 +148,7 @@ private:
 	raw->hide();
 
 	style::PaletteChanged(
-	) | rpl::start_with_next(repaint, preview.lifetime);
+	) | rpl::on_next(repaint, preview.lifetime);
 
 	return preview;
 }
@@ -213,12 +215,17 @@ private:
 			.outerWidth = available,
 			.availableWidth = available,
 			.align = style::al_left,
+			.spoiler = Text::DefaultSpoilerCache(),
+			.pausedSpoiler = true,
 			.elisionLines = 1,
 		});
 	};
 	p.setFont(st.style.font);
 	p.setPen(st.textFg);
-	fillName({ tr::lng_filters_all(tr::now) });
+	fillName(tr::lng_filters_all(tr::now, tr::marked));
+	if (state->string.maxWidth() > available) {
+		fillName(tr::lng_filters_all_short(tr::now, tr::marked));
+	}
 	paintName(p, st::filterLinkPreviewAllTop);
 	fillName(title);
 
@@ -314,7 +321,7 @@ Widget::Widget(
 	refreshTitleText();
 	setTitlePosition(st::boxTitlePosition.x(), st::boxTitlePosition.y());
 
-	_badge.changes() | rpl::start_with_next([this] {
+	_badge.changes() | rpl::on_next([this] {
 		_preview = PreviewState();
 		update();
 	}, lifetime());
@@ -446,7 +453,7 @@ void Widget::paintEvent(QPaintEvent *e) {
 	const auto titlePathRect = _titlePath.boundingRect();
 
 	// Title.
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	p.setOpacity(1.);
 	p.setFont(_titleFont);
 	p.setPen(st::boxTitleFg);
@@ -495,6 +502,7 @@ object_ptr<RoundButton> FilterLinkProcessButton(
 	const auto st = &st::filterInviteBox.button;
 	const auto badgeSt = &st::filterInviteButtonBadgeStyle;
 	auto result = object_ptr<RoundButton>(parent, rpl::single(u""_q), *st);
+	result->setTextTransform(RoundButtonTextTransform::ToUpper);
 
 	struct Data {
 		TextWithEntities text;
@@ -513,33 +521,33 @@ object_ptr<RoundButton> FilterLinkProcessButton(
 		case FilterLinkHeaderType::AddingFilter:
 			return badge.isEmpty()
 				? tr::lng_filters_by_link_add_no(
-					Ui::Text::WithEntities
+					tr::marked
 				) | with(QString())
 				: tr::lng_filters_by_link_add_button(
 					lt_folder,
 					rpl::single(title),
-					Ui::Text::WithEntities
+					tr::marked
 				) | with(badge);
 		case FilterLinkHeaderType::AddingChats:
 			return badge.isEmpty()
 				? tr::lng_filters_by_link_join_no(
-					Ui::Text::WithEntities
+					tr::marked
 				) | with(QString())
 				: tr::lng_filters_by_link_and_join_button(
 					lt_count,
 					rpl::single(float64(count)),
-					Ui::Text::WithEntities) | with(badge);
+					tr::marked) | with(badge);
 		case FilterLinkHeaderType::AllAdded:
-			return tr::lng_box_ok(Ui::Text::WithEntities) | with(QString());
+			return tr::lng_box_ok(tr::marked) | with(QString());
 		case FilterLinkHeaderType::Removing:
 			return badge.isEmpty()
 				? tr::lng_filters_by_link_remove_button(
-					Ui::Text::WithEntities
+					tr::marked
 				) | with(QString())
 				: tr::lng_filters_by_link_and_quit_button(
 					lt_count,
 					rpl::single(float64(count)),
-					Ui::Text::WithEntities) | with(badge);
+					tr::marked) | with(badge);
 		}
 		Unexpected("Type in FilterLinkProcessButton.");
 	}) | rpl::flatten_latest();
@@ -552,15 +560,15 @@ object_ptr<RoundButton> FilterLinkProcessButton(
 	};
 	const auto label = result->lifetime().make_state<Label>(result.data());
 	label->setAttribute(Qt::WA_TransparentForMouseEvents);
-	result->sizeValue() | rpl::start_with_next([=](QSize size) {
+	result->sizeValue() | rpl::on_next([=](QSize size) {
 		const auto xskip = st->style.font->spacew;
 		const auto yskip = xskip / 2;
 		label->setGeometry(QRect(QPoint(), size).marginsRemoved(
 			{ xskip, yskip, xskip, yskip }));
 	}, label->lifetime());
 	label->paintRequest(
-	) | rpl::start_with_next([=] {
-		auto p = Painter(label);
+	) | rpl::on_next([=] {
+		auto p = QPainter(label);
 		const auto width = label->width();
 		const auto hasBadge = !label->badge.isEmpty();
 		const auto &badgePadding = st::filterInviteButtonBadgePadding;
@@ -580,8 +588,18 @@ object_ptr<RoundButton> FilterLinkProcessButton(
 		const auto top = st->textTop - label->y();
 		const auto available = use - badgeWithSkip;
 
+		auto palette = st::defaultTextPalette;
+		palette.spoilerFg = st->textFg;
 		p.setPen(st->textFg);
-		label->text.drawLeftElided(p, left, top, available + skip, width);
+		label->text.draw(p, {
+			.position = { left, top },
+			.outerWidth = width,
+			.availableWidth = available + skip,
+			.palette = &palette,
+			.spoiler = Text::DefaultSpoilerCache(),
+			.pausedSpoiler = true,
+			.elisionLines = 1,
+		});
 		if (hasBadge) {
 			p.setPen(Qt::NoPen);
 			p.setBrush(st->textFg);
@@ -605,7 +623,7 @@ object_ptr<RoundButton> FilterLinkProcessButton(
 	}, label->lifetime());
 
 	context.repaint = [=] { label->update(); };
-	std::move(data) | rpl::start_with_next([=](Data data) {
+	std::move(data) | rpl::on_next([=](Data data) {
 		label->text.setMarkedText(
 			st::filterInviteButtonStyle,
 			data.text,

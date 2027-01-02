@@ -10,8 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "data/components/promo_suggestions.h"
 #include "data/data_user.h"
-#include "main/main_session.h"
 #include "main/main_app_config.h"
+#include "main/main_session.h"
 
 namespace Api {
 
@@ -68,7 +68,7 @@ void GlobalPrivacy::reload(Fn<void()> callback) {
 	}).send();
 
 	_session->appConfig().value(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_showArchiveAndMute = _session->appConfig().get<bool>(
 			u"autoarchive_setting_available"_q,
 			false);
@@ -193,10 +193,6 @@ PeerId GlobalPrivacy::paidReactionShownPeerCurrent() const {
 	return _paidReactionShownPeer.current();
 }
 
-rpl::producer<PeerId> GlobalPrivacy::paidReactionShownPeer() const {
-	return _paidReactionShownPeer.value();
-}
-
 void GlobalPrivacy::updateArchiveAndMute(bool value) {
 	update(
 		value,
@@ -262,6 +258,9 @@ void GlobalPrivacy::update(
 			: DisallowedFlag())
 		| ((disallowedGiftTypes & DisallowedGiftType::Unique)
 			? DisallowedFlag::f_disallow_unique_stargifts
+			: DisallowedFlag())
+		| ((disallowedGiftTypes & DisallowedGiftType::FromChannels)
+			? DisallowedFlag::f_disallow_stargifts_from_channels
 			: DisallowedFlag());
 	const auto typesWas = _disallowedGiftTypes.current();
 	const auto typesChanged = (typesWas != disallowedGiftTypes);
@@ -321,6 +320,9 @@ void GlobalPrivacy::apply(const MTPGlobalPrivacySettings &settings) {
 				: DisallowedGiftType())
 			| (disallow.is_disallow_premium_gifts()
 				? DisallowedGiftType::Premium
+				: DisallowedGiftType())
+			| (disallow.is_disallow_stargifts_from_channels()
+				? DisallowedGiftType::FromChannels
 				: DisallowedGiftType())
 			| (data.is_display_gifts_button()
 				? DisallowedGiftType::SendHide

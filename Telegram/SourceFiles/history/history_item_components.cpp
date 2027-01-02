@@ -7,63 +7,66 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history_item_components.h"
 
+#include "api/api_bot.h"
 #include "api/api_text_entities.h"
 #include "base/qt/qt_key_modifiers.h"
+#include "base/algorithm.h"
 #include "base/options.h"
-#include "lang/lang_keys.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/effects/spoiler_mess.h"
-#include "ui/image/image.h"
-#include "ui/toast/toast.h"
-#include "ui/text/format_values.h"
-#include "ui/text/text_options.h"
-#include "ui/text/text_utilities.h"
-#include "ui/chat/chat_style.h"
-#include "ui/chat/chat_theme.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/power_saving.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "history/history_item_helpers.h"
-#include "history/view/history_view_message.h" // FromNameFg.
-#include "history/view/history_view_service_message.h"
-#include "history/view/media/history_view_document.h"
 #include "core/click_handler_types.h"
+#include "core/local_url_handlers.h"
 #include "core/ui_integration.h"
-#include "layout/layout_position.h"
-#include "mainwindow.h"
-#include "media/audio/media_audio.h"
-#include "media/player/media_player_instance.h"
 #include "data/business/data_shortcut_messages.h"
 #include "data/components/scheduled_messages.h"
 #include "data/stickers/data_custom_emoji.h"
-#include "data/data_channel.h"
-#include "data/data_media_types.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
-#include "data/data_file_origin.h"
 #include "data/data_document.h"
-#include "data/data_web_page.h"
 #include "data/data_file_click_handler.h"
+#include "data/data_media_types.h"
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "data/data_todo_list.h"
+#include "data/data_user.h"
+#include "data/data_web_page.h"
+#include "history/view/media/history_view_document.h"
+#include "history/view/history_view_message.h" // FromNameFg.
+#include "history/view/history_view_service_message.h"
+#include "history/view/history_view_transcribe_button.h"
+#include "history/view/history_view_visit_actions.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_helpers.h"
+#include "iv/iv_rich_page.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "window/window_session_controller.h"
-#include "api/api_bot.h"
+#include "media/player/media_player_float.h"
+#include "media/player/media_player_instance.h"
 #include "support/support_helper.h"
-#include "styles/style_boxes.h"
+#include "ui/chat/chat_style.h"
+#include "ui/chat/chat_theme.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/effects/voice_once_particles.h"
+#include "ui/paint/blobs.h"
+#include "ui/text/format_values.h"
+#include "ui/text/text_options.h"
+#include "ui/text/text_utilities.h"
+#include "ui/power_saving.h"
+#include "ui/rect.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_credits.h"
 #include "styles/style_dialogs.h" // dialogsMiniReplyStory.
-#include "styles/style_settings.h"
 #include "styles/style_widgets.h"
 
+#include <QtGui/QPainter>
 #include <QtGui/QGuiApplication>
 
 namespace {
 
 const auto kPsaForwardedPrefix = "cloud_lng_forwarded_psa_";
+
+[[nodiscard]] bool IsForwardedFromChannel(const PeerData *sender) {
+	return sender && sender->isChannel() && !sender->isMegagroup();
+}
 
 base::options::toggle FastButtonsModeOption({
 	.id = kOptionFastButtonsMode,
@@ -80,7 +83,7 @@ base::options::toggle FastButtonsModeOption({
 			tr::now,
 			lt_count,
 			fullCount,
-			Ui::Text::WithEntities);
+			tr::marked);
 	} else if (count == 1) {
 		return names.front();
 	}
@@ -92,7 +95,7 @@ base::options::toggle FastButtonsModeOption({
 			full,
 			lt_task,
 			names[i],
-			Ui::Text::WithEntities);
+			tr::marked);
 	}
 	return tr::lng_action_todo_tasks_and_last(
 		tr::now,
@@ -100,7 +103,17 @@ base::options::toggle FastButtonsModeOption({
 		full,
 		lt_task,
 		names.back(),
-		Ui::Text::WithEntities);
+		tr::marked);
+}
+
+[[nodiscard]] std::shared_ptr<const Iv::RichQuote> RichQuoteFromMTP(
+		not_null<Main::Session*> session,
+		const MTPVector<MTPRichText> &fragments,
+		tl::conditional<MTPint> offset) {
+	return Iv::ParseRichQuote(
+		session,
+		fragments,
+		offset ? std::make_optional(offset->v) : std::nullopt);
 }
 
 } // namespace
@@ -144,6 +157,16 @@ void HistoryMessageVia::create(
 	});
 }
 
+void HistoryMessageVia::create(const QString &botUsername) {
+	username = botUsername;
+	maxWidth = st::msgServiceNameFont->width(
+		tr::lng_inline_bot_via(
+			tr::now,
+			lt_inline_bot,
+			'@' + username));
+	link = std::make_shared<MentionClickHandler>('@' + username);
+}
+
 void HistoryMessageVia::resize(int32 availw) const {
 	if (availw < 0) {
 		text = QString();
@@ -152,7 +175,44 @@ void HistoryMessageVia::resize(int32 availw) const {
 		text = tr::lng_inline_bot_via(
 			tr::now,
 			lt_inline_bot,
-			'@' + bot->username());
+			'@' + (bot ? bot->username() : username));
+		maxWidth = st::msgServiceNameFont->width(text);
+		if (availw < maxWidth) {
+			text = st::msgServiceNameFont->elided(text, availw);
+			width = st::msgServiceNameFont->width(text);
+		} else if (width < maxWidth) {
+			width = maxWidth;
+		}
+	}
+}
+
+void HistoryMessageGuestChat::create(
+		not_null<Data::Session*> owner,
+		PeerId visitorId) {
+	visitor = owner->peer(visitorId);
+	const auto firstName = visitor->isUser()
+		? visitor->asUser()->firstName
+		: visitor->name();
+	maxWidth = st::msgServiceNameFont->width(
+		tr::lng_guest_chat_for(tr::now, lt_user, firstName));
+	link = std::make_shared<LambdaClickHandler>([peer = this->visitor](
+			ClickContext context) {
+		const auto my = context.other.value<ClickHandlerContext>();
+		if (const auto controller = my.sessionWindow.get()) {
+			controller->showPeerInfo(peer);
+		}
+	});
+}
+
+void HistoryMessageGuestChat::resize(int32 availw) const {
+	if (availw < 0) {
+		text = QString();
+		width = 0;
+	} else {
+		const auto firstName = visitor->isUser()
+			? visitor->asUser()->firstName
+			: visitor->name();
+		text = tr::lng_guest_chat_for(tr::now, lt_user, firstName);
 		if (availw < maxWidth) {
 			text = st::msgServiceNameFont->elided(text, availw);
 			width = st::msgServiceNameFont->width(text);
@@ -177,6 +237,9 @@ HiddenSenderInfo::HiddenSenderInfo(
 	Expects(!name.isEmpty());
 
 	const auto parts = name.trimmed().split(' ', Qt::SkipEmptyParts);
+	if (parts.isEmpty()) {
+		return;
+	}
 	firstName = parts[0];
 	for (const auto &part : parts.mid(1)) {
 		if (!lastName.isEmpty()) {
@@ -197,16 +260,21 @@ ClickHandlerPtr HiddenSenderInfo::ForwardClickHandler() {
 	static const auto hidden = std::make_shared<LambdaClickHandler>([](
 			ClickContext context) {
 		const auto my = context.other.value<ClickHandlerContext>();
-		const auto weak = my.sessionWindow;
-		if (const auto strong = weak.get()) {
-			strong->showToast(tr::lng_forwarded_hidden(tr::now));
+		auto text = tr::lng_forwarded_hidden(tr::now, Ui::Text::WithEntities);
+		const auto delegate = my.elementDelegate
+			? my.elementDelegate()
+			: nullptr;
+		if (delegate) {
+			delegate->elementShowHiddenSenderTooltip(my.itemId, text);
+		} else if (const auto strong = my.sessionWindow.get()) {
+			strong->showToast(std::move(text));
 		}
 	});
 	return hidden;
 }
 
 bool HiddenSenderInfo::paintCustomUserpic(
-		Painter &p,
+		QPainter &p,
 		Ui::PeerUserpicView &view,
 		int x,
 		int y,
@@ -234,21 +302,99 @@ bool HiddenSenderInfo::paintCustomUserpic(
 	return valid;
 }
 
-void HistoryMessageForwarded::create(
+TextWithEntities HistoryMessageForwarded::phrase(
 		const HistoryMessageVia *via,
-		not_null<const HistoryItem*> item) const {
-	auto phrase = TextWithEntities();
-	auto context = Core::TextContext({
-		.session = &item->history()->session(),
-	});
-	const auto fromChannel = originalSender
-		&& originalSender->isChannel()
-		&& !originalSender->isMegagroup();
+		TextWithEntities userpic) const {
+	const auto fromChannel = IsForwardedFromChannel(originalSender);
 	const auto name = TextWithEntities{
 		.text = (originalSender
 			? originalSender->name()
 			: originalHiddenSenderInfo->name)
 	};
+	auto result = std::move(userpic);
+	if (!originalPostAuthor.isEmpty()) {
+		result.append(
+			tr::lng_forwarded_signed(
+				tr::now,
+				lt_channel,
+				name,
+				lt_user,
+				{ .text = originalPostAuthor },
+				tr::marked));
+	} else {
+		result.append(name);
+	}
+	if (story) {
+		result = tr::lng_forwarded_story(
+			tr::now,
+			lt_user,
+			Ui::Text::Wrapped(result, EntityType::CustomUrl, QString()), // Link 1.
+			tr::marked);
+	} else if (via && psaType.isEmpty()) {
+		const auto linkData = tr::link(
+			QString(),
+			1).entities.front().data(); // Link 1.
+		if (fromChannel) {
+			result = tr::lng_forwarded_channel_via(
+				tr::now,
+				lt_channel,
+				Ui::Text::Wrapped(result, EntityType::CustomUrl, linkData), // Link 1.
+				lt_inline_bot,
+				tr::link('@' + via->bot->username(), 2), // Link 2.
+				tr::marked);
+		} else {
+			result = tr::lng_forwarded_via(
+				tr::now,
+				lt_user,
+				Ui::Text::Wrapped(result, EntityType::CustomUrl, linkData), // Link 1.
+				lt_inline_bot,
+				tr::link('@' + via->bot->username(), 2), // Link 2.
+				tr::marked);
+		}
+	} else {
+		if (fromChannel || !psaType.isEmpty()) {
+			auto custom = psaType.isEmpty()
+				? QString()
+				: Lang::GetNonDefaultValue(
+					kPsaForwardedPrefix + psaType.toUtf8());
+			if (!custom.isEmpty()) {
+				custom = custom.replace("{channel}", result.text);
+				const auto index = int(custom.indexOf(result.text));
+				const auto size = int(result.text.size());
+				result = TextWithEntities{
+					.text = custom,
+					.entities = {{ EntityType::CustomUrl, index, size, {} }},
+				};
+			} else {
+				result = (psaType.isEmpty()
+					? tr::lng_forwarded_channel
+					: tr::lng_forwarded_psa_default)(
+						tr::now,
+						lt_channel,
+						Ui::Text::Wrapped(
+							result,
+							EntityType::CustomUrl,
+							QString()), // Link 1.
+						tr::marked);
+			}
+		} else {
+			result = tr::lng_forwarded(
+				tr::now,
+				lt_user,
+				Ui::Text::Wrapped(result, EntityType::CustomUrl, QString()), // Link 1.
+				tr::marked);
+		}
+	}
+	return result;
+}
+
+void HistoryMessageForwarded::create(
+		const HistoryMessageVia *via,
+		not_null<const HistoryItem*> item) const {
+	auto context = Core::TextContext({
+		.session = &item->history()->session(),
+	});
+	auto userpic = tr::marked();
 	if (const auto copy = originalSender) {
 		context.repaint = [=] {
 			// It is important to capture here originalSender by value,
@@ -258,99 +404,36 @@ void HistoryMessageForwarded::create(
 			// pointer may become invalid, resulting in a crash.
 			copy->owner().requestItemRepaint(item);
 		};
-		phrase = Ui::Text::SingleCustomEmoji(
+		userpic = Ui::Text::SingleCustomEmoji(
 			copy->owner().customEmojiManager().peerUserpicEmojiData(
 				copy,
 				st::fwdTextUserpicPadding));
 	}
-	if (!originalPostAuthor.isEmpty()) {
-		phrase.append(
-			tr::lng_forwarded_signed(
-				tr::now,
-				lt_channel,
-				name,
-				lt_user,
-				{ .text = originalPostAuthor },
-				Ui::Text::WithEntities));
-	} else {
-		phrase.append(name);
-	}
-	if (story) {
-		phrase = tr::lng_forwarded_story(
-			tr::now,
-			lt_user,
-			Ui::Text::Wrapped(phrase, EntityType::CustomUrl, QString()), // Link 1.
-			Ui::Text::WithEntities);
-	} else if (via && psaType.isEmpty()) {
-		const auto linkData = Ui::Text::Link(
-			QString(),
-			1).entities.front().data(); // Link 1.
-		if (fromChannel) {
-			phrase = tr::lng_forwarded_channel_via(
-				tr::now,
-				lt_channel,
-				Ui::Text::Wrapped(phrase, EntityType::CustomUrl, linkData), // Link 1.
-				lt_inline_bot,
-				Ui::Text::Link('@' + via->bot->username(), 2), // Link 2.
-				Ui::Text::WithEntities);
-		} else {
-			phrase = tr::lng_forwarded_via(
-				tr::now,
-				lt_user,
-				Ui::Text::Wrapped(phrase, EntityType::CustomUrl, linkData), // Link 1.
-				lt_inline_bot,
-				Ui::Text::Link('@' + via->bot->username(), 2), // Link 2.
-				Ui::Text::WithEntities);
-		}
-	} else {
-		if (fromChannel || !psaType.isEmpty()) {
-			auto custom = psaType.isEmpty()
-				? QString()
-				: Lang::GetNonDefaultValue(
-					kPsaForwardedPrefix + psaType.toUtf8());
-			if (!custom.isEmpty()) {
-				custom = custom.replace("{channel}", phrase.text);
-				const auto index = int(custom.indexOf(phrase.text));
-				const auto size = int(phrase.text.size());
-				phrase = TextWithEntities{
-					.text = custom,
-					.entities = {{ EntityType::CustomUrl, index, size, {} }},
-				};
-			} else {
-				phrase = (psaType.isEmpty()
-					? tr::lng_forwarded_channel
-					: tr::lng_forwarded_psa_default)(
-						tr::now,
-						lt_channel,
-						Ui::Text::Wrapped(
-							phrase,
-							EntityType::CustomUrl,
-							QString()), // Link 1.
-						Ui::Text::WithEntities);
-			}
-		} else {
-			phrase = tr::lng_forwarded(
-				tr::now,
-				lt_user,
-				Ui::Text::Wrapped(phrase, EntityType::CustomUrl, QString()), // Link 1.
-				Ui::Text::WithEntities);
-		}
-	}
-	text.setMarkedText(st::fwdTextStyle, phrase, kMarkupTextOptions, context);
+	text.setMarkedText(
+		st::fwdTextStyle,
+		phrase(via, std::move(userpic)),
+		kMarkupTextOptions,
+		context);
 
-	text.setLink(1, fromChannel
-		? JumpToMessageClickHandler(originalSender, originalId)
-		: originalSender
-		? originalSender->openLink()
-		: HiddenSenderInfo::ForwardClickHandler());
+	text.setLink(1, sourceLink());
 	if (via) {
 		text.setLink(2, via->link);
 	}
 }
 
+ClickHandlerPtr HistoryMessageForwarded::sourceLink() const {
+	return IsForwardedFromChannel(originalSender)
+		? HistoryView::VisitForwardHeaderLink(
+			JumpToMessageClickHandler(originalSender, originalId))
+		: originalSender
+		? originalSender->openLink()
+		: HiddenSenderInfo::ForwardClickHandler();
+}
+
 ReplyFields ReplyFields::clone(not_null<HistoryItem*> parent) const {
 	return {
 		.quote = quote,
+		.richQuote = richQuote,
 		.externalMedia = (externalMedia
 			? externalMedia->clone(parent)
 			: nullptr),
@@ -361,9 +444,26 @@ ReplyFields ReplyFields::clone(not_null<HistoryItem*> parent) const {
 		.messageId = messageId,
 		.topMessageId = topMessageId,
 		.storyId = storyId,
+		.todoItemId = todoItemId,
+		.pollOption = pollOption,
 		.quoteOffset = quoteOffset,
 		.manualQuote = manualQuote,
 		.topicPost = topicPost,
+		.preferExternalSender = preferExternalSender,
+	};
+}
+
+const TextWithEntities &ReplyFields::displayQuote() const {
+	return richQuote ? richQuote->text : quote;
+}
+
+MessageHighlightId ReplyFields::highlight() const {
+	return {
+		.quote = manualQuote ? quote : TextWithEntities(),
+		.quoteOffset = int(quoteOffset),
+		.todoItemId = todoItemId,
+		.pollOption = pollOption,
+		.richQuote = manualQuote ? richQuote : nullptr,
 	};
 }
 
@@ -374,6 +474,8 @@ ReplyFields ReplyFieldsFromMTP(
 		auto result = ReplyFields();
 		if (const auto peer = data.vreply_to_peer_id()) {
 			result.externalPeerId = peerFromMTP(*peer);
+		} else if (item->isAdminLogEntry()) {
+			result.externalPeerId = item->history()->peer->id;
 		}
 		const auto owner = &item->history()->owner();
 		if (const auto id = data.vreply_to_msg_id().value_or_empty()) {
@@ -386,26 +488,49 @@ ReplyFields ReplyFieldsFromMTP(
 				= data.vreply_to_top_id().value_or(result.messageId.bare);
 			result.topicPost = data.is_forum_topic() ? 1 : 0;
 		}
+		result.todoItemId = data.vtodo_item_id().value_or_empty();
+		result.pollOption = data.vpoll_option().value_or_empty();
+		const auto hasQuoteText = data.vquote_text().has_value();
 		if (const auto header = data.vreply_from()) {
 			const auto &data = header->data();
 			result.externalPostAuthor
 				= qs(data.vpost_author().value_or_empty());
 			result.externalSenderId = data.vfrom_id()
 				? peerFromMTP(*data.vfrom_id())
+				: (hasQuoteText && data.vsaved_from_peer())
+				? peerFromMTP(*data.vsaved_from_peer())
 				: PeerId();
 			result.externalSenderName
 				= qs(data.vfrom_name().value_or_empty());
 		}
+		if (hasQuoteText) {
+			if (result.externalPeerId
+				&& peerIsUser(result.externalPeerId)
+				&& result.externalPeerId != item->history()->peer->id) {
+				result.externalSenderId = result.externalPeerId;
+			}
+			result.preferExternalSender = result.externalSenderId
+				|| !result.externalSenderName.isEmpty();
+		}
 		if (const auto media = data.vreply_media()) {
 			result.externalMedia = HistoryItem::CreateMedia(item, *media);
 		}
-		result.quote = TextWithEntities{
-			qs(data.vquote_text().value_or_empty()),
-			Api::EntitiesFromMTP(
+		// WHY: the server rejects a flat copy of a rich quote, so the flat
+		// fields stay empty and replyTo() resends it only as richQuote.
+		if (const auto rich = data.vquote_rich()) {
+			result.richQuote = RichQuoteFromMTP(
 				&owner->session(),
-				data.vquote_entities().value_or_empty()),
-		};
-		result.quoteOffset = data.vquote_offset().value_or_empty();
+				*rich,
+				data.vquote_offset());
+		} else {
+			result.quote = TextWithEntities{
+				qs(data.vquote_text().value_or_empty()),
+				Api::EntitiesFromMTP(
+					&owner->session(),
+					data.vquote_entities().value_or_empty()),
+			};
+			result.quoteOffset = data.vquote_offset().value_or_empty();
+		}
 		result.manualQuote = data.is_quote() ? 1 : 0;
 		return result;
 	}, [&](const MTPDmessageReplyStoryHeader &data) {
@@ -433,13 +558,24 @@ FullReplyTo ReplyToFromMTP(
 			result.messageId.peer = parsed->id;
 		}
 		result.topicRootId = data.vtop_msg_id().value_or_empty();
-		result.quote = TextWithEntities{
-			qs(data.vquote_text().value_or_empty()),
-			Api::EntitiesFromMTP(
-				&history->session(),
-				data.vquote_entities().value_or_empty()),
-		};
-		result.quoteOffset = data.vquote_offset().value_or_empty();
+		if (const auto rich = data.vquote_rich()) {
+			if (!rich->v.isEmpty()) {
+				result.richQuote = RichQuoteFromMTP(
+					&history->session(),
+					*rich,
+					data.vquote_offset());
+			}
+		} else {
+			result.quote = TextWithEntities{
+				qs(data.vquote_text().value_or_empty()),
+				Api::EntitiesFromMTP(
+					&history->session(),
+					data.vquote_entities().value_or_empty()),
+			};
+			result.quoteOffset = data.vquote_offset().value_or_empty();
+		}
+		result.todoItemId = data.vtodo_item_id().value_or_empty();
+		result.pollOption = data.vpoll_option().value_or_empty();
 		return result;
 	}, [&](const MTPDinputReplyToStory &data) {
 		if (const auto parsed = Data::PeerFromInputMTP(
@@ -457,6 +593,8 @@ FullReplyTo ReplyToFromMTP(
 		return FullReplyTo{
 			.monoforumPeerId = parsed ? parsed->id : PeerId(),
 		};
+	}, [&](const MTPDinputReplyToEphemeralMessage &) {
+		return FullReplyTo();
 	});
 }
 
@@ -516,7 +654,7 @@ void HistoryMessageReply::updateData(
 	}
 
 	const auto asExternal = displayAsExternal(holder);
-	const auto nonEmptyQuote = !_fields.quote.empty()
+	const auto nonEmptyQuote = !_fields.displayQuote().empty()
 		&& (asExternal || _fields.manualQuote);
 	_multiline = !_fields.storyId && (asExternal || nonEmptyQuote);
 
@@ -546,6 +684,23 @@ void HistoryMessageReply::updateData(
 		_pendingResolve = 1;
 		_requestedResolve = 0;
 	}
+}
+
+void HistoryMessageReply::setInLogReplyTo(
+		not_null<HistoryItem*> holder,
+		not_null<HistoryItem*> message) {
+	if (resolvedMessage.get() == message) {
+		return;
+	} else if (resolvedMessage) {
+		holder->history()->owner().unregisterDependentMessage(
+			holder,
+			resolvedMessage.get());
+		resolvedMessage = nullptr;
+	}
+	_fields.externalPeerId = PeerId();
+	_fields.messageId = message->id;
+	_unavailable = 0;
+	updateData(holder, true);
 }
 
 void HistoryMessageReply::set(ReplyFields fields) {
@@ -639,7 +794,9 @@ void HistoryMessageReply::storyRemoved(
 void HistoryMessageReply::refreshReplyToMedia() {
 	replyToDocumentId = 0;
 	replyToWebPageId = 0;
-	if (const auto media = resolvedMessage ? resolvedMessage->media() : nullptr) {
+	if (const auto media = resolvedMessage
+			? resolvedMessage->media()
+			: nullptr) {
 		if (const auto document = media->document()) {
 			replyToDocumentId = document->id;
 		} else if (const auto webpage = media->webpage()) {
@@ -657,6 +814,11 @@ ReplyMarkupClickHandler::ReplyMarkupClickHandler(
 , _itemId(context)
 , _row(row)
 , _column(column) {
+}
+
+QString ReplyMarkupClickHandler::dragText() const {
+	const auto button = getUrlButton();
+	return button ? QString::fromUtf8(button->data) : QString();
 }
 
 // Copy to clipboard support.
@@ -737,20 +899,13 @@ ReplyKeyboard::ReplyKeyboard(
 	not_null<const HistoryItem*> item,
 	std::unique_ptr<Style> &&s)
 : _item(item)
-, _selectedAnimation([=](crl::time now) {
-	return selectedAnimationCallback(now);
-})
 , _st(std::move(s)) {
 	if (const auto markup = _item->Get<HistoryMessageReplyMarkup>()) {
 		const auto owner = &_item->history()->owner();
+		const auto session = &owner->session();
 		const auto context = _item->fullId();
 		const auto rowCount = int(markup->data.rows.size());
 		_rows.reserve(rowCount);
-		const auto buttonEmoji = Ui::Text::SingleCustomEmoji(
-			owner->customEmojiManager().registerInternalEmoji(
-				st::settingsPremiumIconStar,
-				QMargins(0, -st::moderateBoxExpandInnerSkip, 0, 0),
-				true));
 		for (auto i = 0; i != rowCount; ++i) {
 			const auto &row = markup->data.rows[i];
 			const auto rowSize = int(row.size());
@@ -768,7 +923,9 @@ ReplyKeyboard::ReplyKeyboard(
 						RegExp,
 						QChar(0x2B50))
 					: row[j].text;
+				auto prependsIcon = false;
 				const auto withEmoji = [&](const style::IconEmoji &icon) {
+					prependsIcon = true;
 					return Ui::Text::IconEmoji(&icon).append(text);
 				};
 				const auto textWithEntities = [&] {
@@ -778,23 +935,37 @@ ReplyKeyboard::ReplyKeyboard(
 						return withEmoji(st::chatSuggestDeclineIcon);
 					} else if (type == Type::SuggestChange) {
 						return withEmoji(st::chatSuggestChangeIcon);
-					} else if (type != Type::Buy) {
-						return TextWithEntities();
 					}
 					auto result = TextWithEntities();
-					auto firstPart = true;
-					for (const auto &part : text.split(QChar(0x2B50))) {
-						if (!firstPart) {
-							result.append(buttonEmoji);
+					if (const auto iconId = row[j].visual.iconId) {
+						using namespace Data;
+						result.append(SingleCustomEmoji(iconId));
+						if (!text.isEmpty()) {
+							result.append(' ');
 						}
-						result.append(part);
-						firstPart = false;
+					}
+					if (type == Type::Buy) {
+						auto firstPart = true;
+						for (const auto &part : text.split(QChar(0x2B50))) {
+							if (!firstPart) {
+								result.append(Ui::Text::IconEmoji(
+									&st::starIconEmojiLarge));
+							}
+							result.append(part);
+							firstPart = false;
+						}
+					} else if (!result.entities.empty()) {
+						result.append(text);
 					}
 					return result.entities.empty()
 						? TextWithEntities()
 						: result;
 				}();
 				button.type = type;
+				button.iconType = (type == Type::Url
+					&& Core::IsMiniAppUrl(QString::fromUtf8(row[j].data)))
+					? Type::WebView
+					: type;
 				button.link = std::make_shared<ReplyMarkupClickHandler>(
 					owner,
 					i,
@@ -806,9 +977,15 @@ ReplyKeyboard::ReplyKeyboard(
 						TextUtilities::SingleLine(textWithEntities),
 						kMarkupTextOptions,
 						Core::TextContext({
-							.session = &item->history()->owner().session(),
-							.repaint = [=] { _st->repaint(item); },
+							.session = session,
+							.repaint = [=] { _st->repaint(_item); },
 						}));
+					if (prependsIcon) {
+						button.textWithoutIcon.setText(
+							_st->textStyle(),
+							TextUtilities::SingleLine(text),
+							kPlainTextOptions);
+					}
 				} else {
 					button.text.setText(
 						_st->textStyle(),
@@ -816,6 +993,7 @@ ReplyKeyboard::ReplyKeyboard(
 						kPlainTextOptions);
 				}
 				button.characters = text.isEmpty() ? 1 : text.size();
+				button.color = row[j].visual.color;
 				newRow.push_back(std::move(button));
 			}
 			_rows.push_back(std::move(newRow));
@@ -830,7 +1008,6 @@ void ReplyKeyboard::updateMessageId() {
 			button.link->setMessageId(msgId);
 		}
 	}
-
 }
 
 void ReplyKeyboard::resize(int width, int height) {
@@ -841,25 +1018,26 @@ void ReplyKeyboard::resize(int width, int height) {
 		? float64(_st->buttonHeight())
 		: (float64(height + _st->buttonSkip()) / _rows.size());
 	for (auto &row : _rows) {
-		int s = row.size();
+		auto s = int(row.size());
 
-		int widthForButtons = _width - ((s - 1) * _st->buttonSkip());
-		int widthForText = widthForButtons;
-		int widthOfText = 0;
-		int maxMinButtonWidth = 0;
+		auto widthForButtons = _width - ((s - 1) * _st->buttonSkip());
+		auto widthForText = widthForButtons;
+		auto widthOfText = 0;
+		auto maxMinButtonWidth = 0;
 		for (const auto &button : row) {
-			widthOfText += qMax(button.text.maxWidth(), 1);
-			int minButtonWidth = _st->minButtonWidth(button.type);
+			widthOfText += std::max(button.text.maxWidth(), 1);
+			int minButtonWidth = _st->minButtonWidth(button.iconType);
 			widthForText -= minButtonWidth;
 			accumulate_max(maxMinButtonWidth, minButtonWidth);
 		}
-		bool exact = (widthForText == widthOfText);
-		bool enough = (widthForButtons - s * maxMinButtonWidth) >= widthOfText;
+		const auto exact = (widthForText == widthOfText);
+		const auto enough
+			= (widthForButtons - s * maxMinButtonWidth) >= widthOfText;
 
-		float64 x = 0;
+		auto x = 0.;
 		for (auto &button : row) {
-			int buttonw = qMax(button.text.maxWidth(), 1);
-			float64 textw = buttonw, minw = _st->minButtonWidth(button.type);
+			int buttonw = std::max(button.text.maxWidth(), 1);
+			float64 textw = buttonw, minw = _st->minButtonWidth(button.iconType);
 			float64 w = textw;
 			if (exact) {
 				w += minw;
@@ -872,24 +1050,39 @@ void ReplyKeyboard::resize(int width, int height) {
 				accumulate_max(w, 2 * float64(_st->buttonPadding()));
 			}
 
-			int rectx = static_cast<int>(std::floor(x));
-			int rectw = static_cast<int>(std::floor(x + w)) - rectx;
-			button.rect = QRect(rectx, qRound(y), rectw, qRound(buttonHeight - _st->buttonSkip()));
-			if (rtl()) button.rect.setX(_width - button.rect.x() - button.rect.width());
+			const auto rectx = static_cast<int>(std::floor(x));
+			const auto rectw = static_cast<int>(std::floor(x + w)) - rectx;
+			button.rect = QRect(
+				rectx,
+				int(base::SafeRound(y)),
+				rectw,
+				int(base::SafeRound(buttonHeight - _st->buttonSkip())));
+			if (rtl()) {
+				button.rect.setX(
+					_width - button.rect.x() - button.rect.width());
+			}
 			x += w + _st->buttonSkip();
 
-			button.link->setFullDisplayed(textw >= buttonw);
+			button.fullDisplayed = (textw >= buttonw);
 		}
 		y += buttonHeight;
 	}
 }
 
-bool ReplyKeyboard::isEnoughSpace(int width, const style::BotKeyboardButton &st) const {
+void ReplyKeyboard::resizeToWidth(int width) {
+	if (_width != width) {
+		resize(width, naturalHeight());
+	}
+}
+
+bool ReplyKeyboard::isEnoughSpace(
+		int width,
+		const style::BotKeyboardButton &st) const {
 	for (const auto &row : _rows) {
-		int s = row.size();
-		int widthLeft = width - ((s - 1) * st.margin + s * 2 * st.padding);
+		auto s = int(row.size());
+		auto widthLeft = width - ((s - 1) * st.margin + s * 2 * st.padding);
 		for (const auto &button : row) {
-			widthLeft -= qMax(button.text.maxWidth(), 1);
+			widthLeft -= std::max(button.text.maxWidth(), 1);
 			if (widthLeft < 0) {
 				if (row.size() > 3) {
 					return false;
@@ -913,13 +1106,13 @@ int ReplyKeyboard::naturalWidth() const {
 		for (const auto &button : row) {
 			accumulate_max(
 				maxMinButtonWidth,
-				_st->minButtonWidth(button.type));
+				_st->minButtonWidth(button.iconType));
 		}
 		auto rowMaxButtonWidth = 0;
 		for (const auto &button : row) {
 			accumulate_max(
 				rowMaxButtonWidth,
-				qMax(button.text.maxWidth(), 1) + maxMinButtonWidth);
+				std::max(button.text.maxWidth(), 1) + maxMinButtonWidth);
 		}
 
 		const auto rowSize = int(row.size());
@@ -931,19 +1124,20 @@ int ReplyKeyboard::naturalWidth() const {
 }
 
 int ReplyKeyboard::naturalHeight() const {
-	return (_rows.size() - 1) * _st->buttonSkip() + _rows.size() * _st->buttonHeight();
+	return (_rows.size() - 1) * _st->buttonSkip()
+		+ _rows.size() * _st->buttonHeight();
 }
 
 void ReplyKeyboard::paint(
-		Painter &p,
+		QPainter &p,
 		const Ui::ChatStyle *st,
 		Ui::BubbleRounding rounding,
 		int outerWidth,
-		const QRect &clip) const {
+		const QRect &clip,
+		bool paused) const {
 	Assert(_st != nullptr);
 	Assert(_width > 0);
 
-	_st->startPaint(p, st);
 	auto number = hasFastButtonMode() ? 1 : 0;
 	for (auto y = 0, rowsCount = int(_rows.size()); y != rowsCount; ++y) {
 		for (auto x = 0, count = int(_rows[y].size()); x != count; ++x) {
@@ -957,11 +1151,22 @@ void ReplyKeyboard::paint(
 			}
 
 			// just ignore the buttons that didn't layout well
-			if (rect.x() + rect.width() > _width) break;
+			if (rect.x() + rect.width() > _width) {
+				break;
+			}
 
 			auto buttonRounding = Ui::BubbleRounding();
 			using Corner = Ui::BubbleCornerRounding;
-			buttonRounding.topLeft = buttonRounding.topRight = Corner::Small;
+			buttonRounding.topLeft = ((!y)
+				&& !x
+				&& (rounding.topLeft == Corner::Large))
+				? Corner::Large
+				: Corner::Small;
+			buttonRounding.topRight = ((!y)
+				&& (x + 1 == count)
+				&& (rounding.topRight == Corner::Large))
+				? Corner::Large
+				: Corner::Small;
 			buttonRounding.bottomLeft = ((y + 1 == rowsCount)
 				&& !x
 				&& (rounding.bottomLeft == Corner::Large))
@@ -972,7 +1177,13 @@ void ReplyKeyboard::paint(
 				&& (rounding.bottomRight == Corner::Large))
 				? Corner::Large
 				: Corner::Small;
-			_st->paintButton(p, st, outerWidth, button, buttonRounding);
+			_st->paintButton(
+				p,
+				st,
+				outerWidth,
+				button,
+				buttonRounding,
+				paused);
 
 			if (number) {
 				p.setFont(st::dialogsUnreadFont);
@@ -1002,10 +1213,18 @@ ClickHandlerPtr ReplyKeyboard::getLink(QPoint point) const {
 			QRect rect(button.rect);
 
 			// just ignore the buttons that didn't layout well
-			if (rect.x() + rect.width() > _width) break;
+			if (rect.x() + rect.width() > _width) {
+				break;
+			}
 
 			if (rect.contains(point)) {
+				if (_item->isAdminLogEntry()
+					&& button.type != HistoryMessageMarkupButton::Type::Url
+					&& button.type != HistoryMessageMarkupButton::Type::Callback) {
+					return ClickHandlerPtr();
+				}
 				_savedCoords = point;
+				button.link->setFullDisplayed(button.fullDisplayed);
 				return button.link;
 			}
 		}
@@ -1026,19 +1245,25 @@ ClickHandlerPtr ReplyKeyboard::getLinkByIndex(int index) const {
 	return ClickHandlerPtr();
 }
 
-void ReplyKeyboard::clickHandlerActiveChanged(const ClickHandlerPtr &p, bool active) {
-	if (!p) return;
+void ReplyKeyboard::clickHandlerActiveChanged(
+		const ClickHandlerPtr &p,
+		bool active) {
+	if (!p) {
+		return;
+	}
 
 	_savedActive = active ? p : ClickHandlerPtr();
 	auto coords = findButtonCoordsByClickHandler(p);
 	if (coords.i >= 0 && _savedPressed != p) {
-		startAnimation(coords.i, coords.j, active ? 1 : -1);
+		_rows[coords.i][coords.j].howMuchOver = active ? 1. : 0.;
+		_st->repaint(_item);
 	}
 }
 
-ReplyKeyboard::ButtonCoords ReplyKeyboard::findButtonCoordsByClickHandler(const ClickHandlerPtr &p) {
+ReplyKeyboard::ButtonCoords ReplyKeyboard::findButtonCoordsByClickHandler(
+		const ClickHandlerPtr &p) {
 	for (int i = 0, rows = _rows.size(); i != rows; ++i) {
-		auto &row = _rows[i];
+		const auto &row = _rows[i];
 		for (int j = 0, cols = row.size(); j != cols; ++j) {
 			if (row[j].link == p) {
 				return { i, j };
@@ -1052,14 +1277,17 @@ void ReplyKeyboard::clickHandlerPressedChanged(
 		const ClickHandlerPtr &handler,
 		bool pressed,
 		Ui::BubbleRounding rounding) {
-	if (!handler) return;
+	if (!handler) {
+		return;
+	}
 
 	_savedPressed = pressed ? handler : ClickHandlerPtr();
 	auto coords = findButtonCoordsByClickHandler(handler);
 	if (coords.i >= 0) {
 		auto &button = _rows[coords.i][coords.j];
 		if (pressed) {
-			if (!button.ripple) {
+			if (!button.ripple
+				|| button.rippleSize != button.rect.size()) {
 				const auto sides = RectPart()
 					| (!coords.i ? RectPart::Top : RectPart())
 					| (!coords.j ? RectPart::Left : RectPart())
@@ -1076,6 +1304,7 @@ void ReplyKeyboard::clickHandlerPressedChanged(
 					_st->_st->ripple,
 					std::move(mask),
 					[=] { _st->repaint(_item); });
+				button.rippleSize = button.rect.size();
 			}
 			button.ripple->add(_savedCoords - button.rect.topLeft());
 		} else {
@@ -1083,55 +1312,19 @@ void ReplyKeyboard::clickHandlerPressedChanged(
 				button.ripple->lastStop();
 			}
 			if (_savedActive != handler) {
-				startAnimation(coords.i, coords.j, -1);
+				button.howMuchOver = 0.;
+				_st->repaint(_item);
 			}
 		}
 	}
 }
 
-void ReplyKeyboard::startAnimation(int i, int j, int direction) {
-	auto notStarted = _animations.empty();
-
-	int indexForAnimation = Layout::PositionToIndex(i, j + 1) * direction;
-
-	_animations.remove(-indexForAnimation);
-	if (!_animations.contains(indexForAnimation)) {
-		_animations.emplace(indexForAnimation, crl::now());
-	}
-
-	if (notStarted && !_selectedAnimation.animating()) {
-		_selectedAnimation.start();
-	}
-}
-
-bool ReplyKeyboard::selectedAnimationCallback(crl::time now) {
-	if (anim::Disabled()) {
-		now += st::botKbDuration;
-	}
-	for (auto i = _animations.begin(); i != _animations.end();) {
-		const auto index = std::abs(i->first) - 1;
-		const auto &[row, col] = Layout::IndexToPosition(index);
-		const auto dt = float64(now - i->second) / st::botKbDuration;
-		if (dt >= 1) {
-			_rows[row][col].howMuchOver = (i->first > 0) ? 1 : 0;
-			i = _animations.erase(i);
-		} else {
-			_rows[row][col].howMuchOver = (i->first > 0) ? dt : (1 - dt);
-			++i;
+void ReplyKeyboard::clearSelection() {
+	for (auto &row : _rows) {
+		for (auto &button : row) {
+			button.howMuchOver = 0.;
 		}
 	}
-	_st->repaint(_item);
-	return !_animations.empty();
-}
-
-void ReplyKeyboard::clearSelection() {
-	for (const auto &[relativeIndex, time] : _animations) {
-		const auto index = std::abs(relativeIndex) - 1;
-		const auto &[row, col] = Layout::IndexToPosition(index);
-		_rows[row][col].howMuchOver = 0;
-	}
-	_animations.clear();
-	_selectedAnimation.stop();
 }
 
 int ReplyKeyboard::Style::buttonSkip() const {
@@ -1147,27 +1340,36 @@ int ReplyKeyboard::Style::buttonHeight() const {
 }
 
 void ReplyKeyboard::Style::paintButton(
-		Painter &p,
+		QPainter &p,
 		const Ui::ChatStyle *st,
 		int outerWidth,
 		const ReplyKeyboard::Button &button,
-		Ui::BubbleRounding rounding) const {
-	const QRect &rect = button.rect;
-	paintButtonBg(p, st, rect, rounding, button.howMuchOver);
-	if (button.ripple) {
-		const auto color = st ? &st->msgBotKbRippleBg()->c : nullptr;
+		Ui::BubbleRounding rounding,
+		bool paused) const {
+	const auto &rect = button.rect;
+	paintButtonBg(p, st, rect, button.color, rounding, button.howMuchOver);
+	if (button.ripple && button.rippleSize == rect.size()) {
+		const auto color = st
+			? &st->msgBotKbRippleBg()->c
+			: (button.color != HistoryMessageMarkupButton::Color::Normal)
+			? &st::shadowFg->c
+			: nullptr;
 		button.ripple->paint(p, rect.x(), rect.y(), outerWidth, color);
 		if (button.ripple->empty()) {
 			button.ripple.reset();
 		}
 	}
-	paintButtonIcon(p, st, rect, outerWidth, button.type);
-	if (button.type == HistoryMessageMarkupButton::Type::CallbackWithPassword
-		|| button.type == HistoryMessageMarkupButton::Type::Callback
-		|| button.type == HistoryMessageMarkupButton::Type::Game) {
+	paintButtonIcon(p, st, rect, outerWidth, button.iconType);
+	if (HistoryMessageMarkupButton::LoadsOnActivate(button.type)) {
 		if (const auto data = button.link->getButton()) {
 			if (data->requestId) {
-				paintButtonLoading(p, st, rect, outerWidth, rounding);
+				paintButtonLoading(
+					p,
+					st,
+					rect,
+					button.color,
+					outerWidth,
+					rounding);
 			}
 		}
 	}
@@ -1180,13 +1382,21 @@ void ReplyKeyboard::Style::paintButton(
 		tx += (tw - st::botKbStyle.font->elidew) / 2;
 		tw = st::botKbStyle.font->elidew;
 	}
-	button.text.drawElided(
-		p,
-		tx,
-		rect.y() + _st->textTop + ((rect.height() - _st->height) / 2),
-		tw,
-		1,
-		style::al_top);
+	paintButtonStart(p, st, button.color);
+	const auto &text = (!button.textWithoutIcon.isEmpty()
+		&& button.text.maxWidth() > tw)
+		? button.textWithoutIcon
+		: button.text;
+	text.draw(p, {
+		.position = {
+			tx,
+			rect.y() + _st->textTop + ((rect.height() - _st->height) / 2),
+		},
+		.availableWidth = tw,
+		.align = style::al_top,
+		.paused = paused || On(PowerSaving::kEmojiChat),
+		.elisionLines = 1,
+	});
 	if (button.type == HistoryMessageMarkupButton::Type::SimpleWebView) {
 		const auto &icon = st::markupWebview;
 		st::markupWebview.paint(
@@ -1225,7 +1435,9 @@ bool HistoryMessageReplyMarkup::hiddenBy(Data::Media *media) const {
 
 void HistoryMessageReplyMarkup::updateSuggestControls(
 		SuggestionActions actions) {
-	if (actions == SuggestionActions::AcceptAndDecline) {
+	if (actions == SuggestionActions::AcceptAndDecline
+		|| actions == SuggestionActions::GiftOfferActions
+		|| actions == SuggestionActions::NoForwardsRequest) {
 		data.flags |= ReplyMarkupFlag::SuggestionAccept;
 	} else {
 		data.flags &= ~ReplyMarkupFlag::SuggestionAccept;
@@ -1237,6 +1449,7 @@ void HistoryMessageReplyMarkup::updateSuggestControls(
 			| ReplyMarkupFlag::SuggestionDecline;
 	}
 	using Type = HistoryMessageMarkupButton::Type;
+	using Visual = HistoryMessageMarkupButton::Visual;
 	const auto has = [&](Type type) {
 		return !data.rows.empty()
 			&& ranges::contains(
@@ -1244,7 +1457,36 @@ void HistoryMessageReplyMarkup::updateSuggestControls(
 				type,
 				&HistoryMessageMarkupButton::type);
 	};
-	if (actions == SuggestionActions::AcceptAndDecline) {
+	if (actions == SuggestionActions::GiftOfferActions) {
+		if (has(Type::SuggestAccept)) {
+			// Nothing changed.
+		}
+		data.rows.push_back({
+			{
+				Type::SuggestDecline,
+				tr::lng_action_gift_offer_decline(tr::now),
+				Visual(),
+			},
+			{
+				Type::SuggestAccept,
+				tr::lng_action_gift_offer_accept(tr::now),
+				Visual(),
+			},
+		});
+	} else if (actions == SuggestionActions::NoForwardsRequest) {
+		data.rows.push_back({
+			{
+				Type::SuggestDecline,
+				tr::lng_action_no_forwards_reject(tr::now),
+				Visual(),
+			},
+			{
+				Type::SuggestAccept,
+				tr::lng_action_no_forwards_accept(tr::now),
+				Visual(),
+			},
+		});
+	} else if (actions == SuggestionActions::AcceptAndDecline) {
 		//     ... rows ...
 		// [decline] | [accept]
 		//   [suggestchanges]
@@ -1258,15 +1500,18 @@ void HistoryMessageReplyMarkup::updateSuggestControls(
 				{
 					Type::SuggestDecline,
 					tr::lng_suggest_action_decline(tr::now),
+					Visual(),
 				},
 				{
 					Type::SuggestAccept,
 					tr::lng_suggest_action_accept(tr::now),
+					Visual(),
 				},
 			});
 			data.rows.push_back({ {
 				Type::SuggestChange,
 				tr::lng_suggest_action_change(tr::now),
+				Visual(),
 			} });
 			data.flags |= ReplyMarkupFlag::SuggestionAccept
 				| ReplyMarkupFlag::SuggestionDecline;
@@ -1298,6 +1543,7 @@ void HistoryMessageReplyMarkup::updateSuggestControls(
 				data.rows.push_back({ {
 					Type::SuggestDecline,
 					tr::lng_suggest_action_decline(tr::now),
+					Visual(),
 				} });
 				data.flags |= ReplyMarkupFlag::SuggestionDecline;
 			}
@@ -1342,11 +1588,7 @@ MessageFactcheck FromMTP(
 	}
 	const auto &data = factcheck->data();
 	if (const auto text = data.vtext()) {
-		const auto &data = text->data();
-		result.text = {
-			qs(data.vtext()),
-			Api::EntitiesFromMTP(session, data.ventities().v),
-		};
+		result.text = Api::ParseTextWithEntities(session, *text);
 	}
 	if (const auto country = data.vcountry()) {
 		result.country = qs(country->v);
@@ -1370,8 +1612,11 @@ TextWithEntities ComposeTodoTasksList(
 				names.clear();
 				break;
 			}
-			names.push_back(
-				TextWithEntities().append('"').append(i->text).append('"'));
+			names.push_back(tr::lng_action_todo_task_quote(
+				tr::now,
+				lt_task,
+				i->text,
+				tr::marked));
 		}
 	}
 	return ComposeTodoTasksList(ids.size(), names);
@@ -1382,14 +1627,23 @@ TextWithEntities ComposeTodoTasksList(
 	auto names = std::vector<TextWithEntities>();
 	names.reserve(append->list.size());
 	for (const auto &task : append->list) {
-		names.push_back(
-			TextWithEntities().append('"').append(task.text).append('"'));
+		names.push_back(tr::lng_action_todo_task_quote(
+			tr::now,
+			lt_task,
+			task.text,
+			tr::marked));
 	}
 	return ComposeTodoTasksList(names.size(), names);
 }
 
+QString HistoryServiceGramTransfer::commentText() const {
+	return commentEncrypted
+		? tr::lng_action_gram_transfer_encrypted_comment(tr::now)
+		: TextUtilities::SingleLine(comment);
+}
+
 HistoryDocumentCaptioned::HistoryDocumentCaptioned()
-: caption(st::msgFileMinWidth - st::msgPadding.left() - st::msgPadding.right()) {
+: caption(st::msgFileMinWidth - rect::m::sum::h(st::msgPadding)) {
 }
 
 HistoryDocumentVoicePlayback::HistoryDocumentVoicePlayback(
@@ -1399,6 +1653,42 @@ HistoryDocumentVoicePlayback::HistoryDocumentVoicePlayback(
 	const auto nonconst = const_cast<HistoryView::Document*>(that);
 	return nonconst->voiceProgressAnimationCallback(now);
 }) {
+}
+
+HistoryDocumentVoicePlayback::~HistoryDocumentVoicePlayback() = default;
+
+HistoryDocumentVoice &HistoryDocumentVoice::operator=(
+		HistoryDocumentVoice &&other) {
+	if (this == &other) {
+		return *this;
+	}
+	if (_seeking) {
+		stopSeeking();
+	}
+	playback = std::move(other.playback);
+	seekl = std::move(other.seekl);
+	lastDurationMs = base::take(other.lastDurationMs);
+	transcribe = std::move(other.transcribe);
+	transcribeText = std::move(other.transcribeText);
+	transcribeCollapsed = base::take(other.transcribeCollapsed);
+	transcribeLayoutWidth = base::take(other.transcribeLayoutWidth);
+	transcribeHeight = base::take(other.transcribeHeight);
+	transcribeShowMoreWidth = base::take(other.transcribeShowMoreWidth);
+	transcribeQuery = base::take(other.transcribeQuery);
+	transcribeExcerpt = std::move(other.transcribeExcerpt);
+	transcribeExcerptFrom = base::take(other.transcribeExcerptFrom);
+	round = std::move(other.round);
+	once = std::move(other.once);
+	_seeking = base::take(other._seeking);
+	_seekingStart = base::take(other._seekingStart);
+	_seekingCurrent = base::take(other._seekingCurrent);
+	return *this;
+}
+
+HistoryDocumentVoice::~HistoryDocumentVoice() {
+	if (_seeking) {
+		stopSeeking();
+	}
 }
 
 void HistoryDocumentVoice::ensurePlayback(
@@ -1434,7 +1724,8 @@ float64 HistoryDocumentVoice::seekingStart() const {
 }
 
 void HistoryDocumentVoice::setSeekingStart(float64 seekingStart) const {
-	_seekingStart = qRound(seekingStart * kFloatToIntMultiplier);
+	const auto value = seekingStart * kFloatToIntMultiplier;
+	_seekingStart = int(base::SafeRound(value));
 }
 
 float64 HistoryDocumentVoice::seekingCurrent() const {
@@ -1442,5 +1733,6 @@ float64 HistoryDocumentVoice::seekingCurrent() const {
 }
 
 void HistoryDocumentVoice::setSeekingCurrent(float64 seekingCurrent) {
-	_seekingCurrent = qRound(seekingCurrent * kFloatToIntMultiplier);
+	const auto value = seekingCurrent * kFloatToIntMultiplier;
+	_seekingCurrent = int(base::SafeRound(value));
 }

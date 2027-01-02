@@ -8,29 +8,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/object_ptr.h"
+#include "calls/group/ui/desktop_capture_choose_source.h"
+#include "calls/group/calls_choose_join_as.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
-#include "calls/group/calls_choose_join_as.h"
-#include "calls/group/ui/desktop_capture_choose_source.h"
 #include "ui/effects/animations.h"
 
 class Image;
+
+namespace ChatHelpers {
+class Show;
+} // namespace ChatHelpers
 
 namespace Data {
 class PhotoMedia;
 class GroupCall;
 } // namespace Data
 
-namespace Main {
-class SessionShow;
-} // namespace Main
-
 namespace Ui {
 class Show;
 class BoxContent;
-class LayerWidget;
-enum class LayerOption;
-using LayerOptions = base::flags<LayerOption>;
 class AbstractButton;
 class ImportantTooltip;
 class DropdownMenu;
@@ -47,6 +44,7 @@ class PaddingWrap;
 class ScrollArea;
 class GenericBox;
 class GroupCallScheduledLeft;
+struct CallButtonColors;
 } // namespace Ui
 
 namespace Ui::Toast {
@@ -73,6 +71,8 @@ class Viewport;
 enum class PanelMode;
 enum class StickedTooltip;
 class MicLevelTester;
+class MessageField;
+class MessagesUi;
 
 class Panel final
 	: public base::has_weak_ptr
@@ -97,9 +97,8 @@ public:
 	void showAndActivate();
 	void closeBeforeDestroy();
 
-	[[nodiscard]] std::shared_ptr<Main::SessionShow> sessionShow();
-	[[nodiscard]] std::shared_ptr<Ui::Show> uiShow();
-
+	[[nodiscard]] std::shared_ptr<ChatHelpers::Show> uiShow();
+	[[nodiscard]] not_null<Window*> callWindow() const;
 	[[nodiscard]] not_null<Ui::RpWindow*> window() const;
 
 	rpl::lifetime &lifetime();
@@ -153,6 +152,8 @@ private:
 	bool updateMode();
 	void updateControlsGeometry();
 	void updateButtonsGeometry();
+	void trackSideButton(not_null<Ui::CallButton*> button);
+	[[nodiscard]] int sideButtonsLabelsExtra() const;
 	void updateTooltipGeometry();
 	void updateButtonsStyles();
 	void updateMembersGeometry();
@@ -161,16 +162,29 @@ private:
 	void setupControlsBackgroundWide();
 	void setupControlsBackgroundNarrow();
 	void showControls();
+	void createMessageButton();
 	void refreshLeftButton();
 	void refreshVideoButtons(
 		std::optional<bool> overrideWideMode = std::nullopt);
 	void refreshTopButton();
 	void createPinOnTop();
+	void createTitleMenu();
+	void createTitleColumn();
+	void toggleMembersColumn();
+	[[nodiscard]] int membersColumnReserve() const;
+	[[nodiscard]] std::vector<not_null<Ui::IconButton*>> titleButtons() const;
+	[[nodiscard]] QRect titleButtonRect(
+		not_null<Ui::IconButton*> button) const;
+	void setupFullScreenBehavior();
 	void setupEmptyRtmp();
 	void toggleWideControls(bool shown);
 	void updateWideControlsVisibility();
 	[[nodiscard]] bool videoButtonInNarrowMode() const;
 	[[nodiscard]] Fn<void()> shareConferenceLinkCallback();
+	void shareConferenceLink();
+	void toggleMessageTyping();
+	[[nodiscard]] rpl::producer<Ui::CallButtonColors> toggleableOverrides(
+		rpl::producer<bool> active);
 
 	void endCall();
 
@@ -220,9 +234,11 @@ private:
 	object_ptr<Ui::AbstractButton> _recordingMark = { nullptr };
 	object_ptr<Ui::IconButton> _menuToggle = { nullptr };
 	object_ptr<Ui::IconButton> _pinOnTop = { nullptr };
+	object_ptr<Ui::IconButton> _titleColumn = { nullptr };
+	object_ptr<Ui::IconButton> _titleMenu = { nullptr };
 	object_ptr<Ui::DropdownMenu> _menu = { nullptr };
 	rpl::variable<bool> _wideMenuShown = false;
-	object_ptr<Ui::AbstractButton> _joinAsToggle = { nullptr };
+	rpl::variable<bool> _messageTyping = false;
 	object_ptr<Members> _members = { nullptr };
 	std::unique_ptr<Viewport> _viewport;
 	rpl::lifetime _trackControlsOverStateLifetime;
@@ -239,7 +255,9 @@ private:
 	bool _showWideControls = false;
 	bool _trackControls = false;
 	bool _wideControlsShown = false;
+	bool _membersColumnShown = true;
 	Ui::Animations::Simple _wideControlsAnimation;
+	Ui::Animations::Simple _membersColumnAnimation;
 
 	object_ptr<Ui::RpWidget> _controlsBackgroundWide = { nullptr };
 	std::unique_ptr<ControlsBackgroundNarrow> _controlsBackgroundNarrow;
@@ -248,13 +266,19 @@ private:
 	object_ptr<Ui::CallButton> _callShare = { nullptr };
 	object_ptr<Ui::CallButton> _video = { nullptr };
 	object_ptr<Ui::CallButton> _screenShare = { nullptr };
+	object_ptr<Ui::CallButton> _message = { nullptr };
 	std::unique_ptr<Ui::CallMuteButton> _mute;
 	object_ptr<Ui::CallButton> _hangup;
+	int _sideButtonsLabelsExtra = 0;
 	object_ptr<Ui::ImportantTooltip> _niceTooltip = { nullptr };
 	QPointer<Ui::IconButton> _stickedTooltipClose;
 	QPointer<Ui::RpWidget> _niceTooltipControl;
 	StickedTooltips _stickedTooltipsShown;
 	Fn<void()> _callShareLinkCallback;
+
+	std::shared_ptr<ChatHelpers::Show> _cachedShow;
+	std::unique_ptr<MessageField> _messageField;
+	std::unique_ptr<MessagesUi> _messages;
 
 	const std::unique_ptr<Toasts> _toasts;
 

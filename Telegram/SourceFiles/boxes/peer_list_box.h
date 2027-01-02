@@ -7,12 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
+#include "base/timer.h"
+#include "ui/layers/box_content.h"
 #include "ui/empty_userpic.h"
+#include "ui/rows_scroll_cache.h"
+#include "ui/rp_widget.h"
 #include "ui/unread_badge.h"
 #include "ui/userpic_view.h"
-#include "ui/layers/box_content.h"
-#include "base/timer.h"
+
+class QPainter;
 
 namespace style {
 struct PeerList;
@@ -37,8 +40,11 @@ class PopupMenu;
 struct OutlineSegment;
 } // namespace Ui
 
+class PeerListSectionHeaders;
+class PeerListSectionIndex;
+
 using PaintRoundImageCallback = Fn<void(
-	Painter &p,
+	QPainter &p,
 	int x,
 	int y,
 	int outerWidth,
@@ -96,7 +102,7 @@ public:
 	[[nodiscard]] virtual auto generatePaintUserpicCallback(
 		bool forceRound) -> PaintRoundImageCallback;
 	virtual void paintUserpicOverlay(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -117,7 +123,7 @@ public:
 
 	// Box interface.
 	virtual int paintNameIconGetWidth(
-		Painter &p,
+		QPainter &p,
 		Fn<void()> repaint,
 		crl::time now,
 		int nameLeft,
@@ -126,6 +132,23 @@ public:
 		int availableWidth,
 		int outerWidth,
 		bool selected);
+
+	virtual int paintNameIconGetLeadingWidth(
+		QPainter &p,
+		Fn<void()> repaint,
+		crl::time now,
+		int nameLeft,
+		int nameTop,
+		int outerWidth,
+		bool selected);
+
+	[[nodiscard]] QRect statusIconRect() const {
+		return _statusIconRect;
+	}
+	void paintStatusIcon(QPainter &p, crl::time now, bool paused);
+
+	void rememberUserpicKey();
+	[[nodiscard]] bool userpicKeyChanged();
 
 	virtual QSize rightActionSize() const {
 		return QSize();
@@ -137,7 +160,7 @@ public:
 		return false;
 	}
 	virtual void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -165,10 +188,13 @@ public:
 		Fn<void()> updateCallback);
 	virtual void elementsStopLastRipple();
 	virtual void elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement);
+	[[nodiscard]] virtual bool elementsAnimating() const {
+		return false;
+	}
 
 	virtual void refreshName(const style::PeerListItem &st);
 	const Ui::Text::String &name() const {
@@ -176,6 +202,7 @@ public:
 	}
 
 	virtual bool useForumLikeUserpic() const;
+	[[nodiscard]] virtual bool paintCommunityUserpicEffect() const;
 
 	enum class StatusType {
 		Online,
@@ -223,7 +250,8 @@ public:
 		setCheckedInternal(checked, animated);
 	}
 	void setCustomizedCheckSegments(
-		std::vector<Ui::OutlineSegment> segments);
+		std::vector<Ui::OutlineSegment> segments,
+		bool liveBadge);
 	void setHidden(bool hidden) {
 		_hidden = hidden;
 	}
@@ -241,13 +269,13 @@ public:
 		UpdateCallback &&updateCallback);
 	void stopLastRipple();
 	void paintRipple(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
 		int outerWidth);
 	void paintUserpic(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -265,9 +293,16 @@ public:
 		_skipPeerBadge = skip;
 	}
 
+	void setSection(const QString &section) {
+		_section = section;
+	}
+	[[nodiscard]] const QString &section() const {
+		return _section;
+	}
+
 	virtual void lazyInitialize(const style::PeerListItem &st);
 	virtual void paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -282,13 +317,20 @@ protected:
 
 	explicit PeerListRow(PeerListRowId id);
 
+	[[nodiscard]] const Ui::Text::String &statusText() const {
+		return _status;
+	}
+	[[nodiscard]] const style::color &statusFg(
+		const style::PeerListItem &st,
+		bool selected) const;
+
 private:
 	void createCheckbox(
 		const style::RoundImageCheckbox &st,
 		Fn<void()> updateCallback);
 	void setCheckedInternal(bool checked, anim::type animated);
 	void paintDisabledCheckUserpic(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -298,15 +340,19 @@ private:
 	PeerListRowId _id = 0;
 	PeerData *_peer = nullptr;
 	mutable Ui::PeerUserpicView _userpic;
+	std::pair<uint64, uint64> _userpicKey;
 	std::unique_ptr<Ui::RippleAnimation> _ripple;
 	std::unique_ptr<Ui::RoundImageCheckbox> _checkbox;
+	std::unique_ptr<Ui::CommunityUserpicEffect> _communityUserpicEffect;
 	Ui::Text::String _name;
 	Ui::Text::String _status;
 	Ui::PeerBadge _badge;
+	QRect _statusIconRect;
 	StatusType _statusType = StatusType::Online;
 	crl::time _statusValidTill = 0;
 	base::flat_set<QChar> _nameFirstLetters;
 	QString _savedMessagesStatus;
+	QString _section;
 	int _absoluteIndex = -1;
 	State _disabledState = State::Active;
 	bool _hidden : 1 = false;
@@ -337,6 +383,8 @@ public:
 	virtual void peerListSetBelowWidget(object_ptr<Ui::RpWidget> belowWidget) = 0;
 	virtual void peerListMouseLeftGeometry() = 0;
 	virtual void peerListSetSearchMode(PeerListSearchMode mode) = 0;
+	virtual void peerListSetShowSectionHeaders(bool shown) {
+	}
 	virtual void peerListAppendRow(std::unique_ptr<PeerListRow> row) = 0;
 	virtual void peerListAppendSearchRow(std::unique_ptr<PeerListRow> row) = 0;
 	virtual void peerListAppendFoundRow(not_null<PeerListRow*> row) = 0;
@@ -371,7 +419,7 @@ public:
 
 	template <typename PeerDataRange>
 	void peerListAddSelectedPeers(PeerDataRange &&range) {
-		for (const auto peer : range) {
+		for (const auto &peer : range) {
 			peerListAddSelectedPeerInBunch(peer);
 		}
 		peerListFinishSelectedRowsBunch();
@@ -479,14 +527,13 @@ public:
 		return _selectSt;
 	}
 	const style::PeerList &computeListSt() const;
-	const style::MultiSelect &computeSelectSt() const;
 
 	virtual Main::Session &session() const = 0;
 
 	virtual void prepare() = 0;
 
-	virtual void showFinished() {
-	}
+	virtual void showFinished();
+	void setShowFinishedCallback(Fn<void()> callback);
 
 	virtual void rowClicked(not_null<PeerListRow*> row) = 0;
 	virtual void rowMiddleClicked(not_null<PeerListRow*> row) {
@@ -500,6 +547,11 @@ public:
 			rowRightActionClicked(row);
 		}
 	}
+	virtual void rowElementHovered(
+		not_null<PeerListRow*> row,
+		int element,
+		QRect elementRect) {
+	}
 
 	virtual bool rowTrackPress(not_null<PeerListRow*> row) {
 		return false;
@@ -508,6 +560,15 @@ public:
 	}
 	virtual bool rowTrackPressSkipMouseSelection() {
 		return false;
+	}
+
+	virtual bool rowDragSelectStart(not_null<PeerListRow*> row) {
+		return false;
+	}
+	virtual void rowDragSelectUpdate(
+			const std::vector<not_null<PeerListRow*>> &rows) {
+	}
+	virtual void rowDragSelectFinish() {
 	}
 
 	virtual void loadMoreRows() {
@@ -564,11 +625,14 @@ public:
 	[[nodiscard]] virtual QString savedMessagesChatStatus() const {
 		return QString();
 	}
+	[[nodiscard]] virtual rpl::producer<QString> searchPlaceholder() const {
+		return nullptr;
+	}
 	[[nodiscard]] virtual int customRowHeight() {
 		Unexpected("PeerListController::customRowHeight.");
 	}
 	virtual void customRowPaint(
-			Painter &p,
+			QPainter &p,
 			crl::time now,
 			not_null<PeerListRow*> row,
 			bool selected) {
@@ -583,6 +647,10 @@ public:
 	[[nodiscard]] virtual Fn<QImage()> customRowRippleMaskGenerator() {
 		Unexpected("PeerListController::customRowRippleMaskGenerator.");
 	}
+	virtual void customRowAddRipple(
+		not_null<PeerListRow*> row,
+		QPoint point,
+		Fn<void()> updateCallback);
 
 	virtual bool overrideKeyboardNavigation(
 			int direction,
@@ -619,6 +687,8 @@ private:
 
 	const style::PeerList *_listSt = nullptr;
 	const style::MultiSelect *_selectSt = nullptr;
+
+	Fn<void()> _showFinished;
 
 	rpl::lifetime _lifetime;
 
@@ -667,7 +737,14 @@ public:
 	PeerListRowId updateFromParentDrag(QPoint globalPosition);
 	void dragLeft();
 
-	void setIgnoreHiddenRowsOnSearch(bool value);
+	void setShowSectionHeaders(bool shown);
+
+	struct SectionLetter {
+		QString letter;
+		int contentTop = 0;
+	};
+	[[nodiscard]] std::vector<SectionLetter> sectionLetters() const;
+	[[nodiscard]] base::flat_set<QString> visibleSectionLetters() const;
 
 	// Interface for the controller.
 	void appendRow(std::unique_ptr<PeerListRow> row);
@@ -677,10 +754,12 @@ public:
 	void prependRowFromSearchResult(not_null<PeerListRow*> row);
 	PeerListRow *findRow(PeerListRowId id);
 	std::optional<QPoint> lastRowMousePosition() const;
+	[[nodiscard]] QRegion changedUserpicRows(QRect clip);
 	void updateRow(not_null<PeerListRow*> row) {
 		updateRow(row, RowIndex());
 	}
 	void removeRow(not_null<PeerListRow*> row);
+	void clearRows();
 	void convertRowToSearchResult(not_null<PeerListRow*> row);
 	int fullRowsCount() const;
 	not_null<PeerListRow*> rowAt(int index) const;
@@ -812,10 +891,12 @@ private:
 
 	void selectByMouse(QPoint globalPosition);
 	void loadProfilePhotos();
+	void invalidateLoadedUserpics();
 	void checkScrollForPreload();
 
 	void updateRow(not_null<PeerListRow*> row, RowIndex hint);
 	void updateRow(RowIndex row);
+	void updateRowStatus(not_null<PeerListRow*> row);
 	int getRowTop(RowIndex row) const;
 	PeerListRow *getRow(RowIndex element);
 	RowIndex findRowIndex(
@@ -833,7 +914,17 @@ private:
 		bool highlightRow,
 		Fn<void(not_null<Ui::PopupMenu*>)> destroyed = nullptr);
 
-	crl::time paintRow(Painter &p, crl::time now, RowIndex index);
+	crl::time paintRow(QPainter &p, crl::time now, RowIndex index);
+	void paintRowContent(
+		QPainter &p,
+		crl::time now,
+		RowIndex index,
+		bool selected,
+		int activeElement);
+
+	[[nodiscard]] bool sectionsShown() const;
+	void refreshSectionHeaders();
+	[[nodiscard]] int sectionsFullHeight() const;
 
 	void addRowEntry(not_null<PeerListRow*> row);
 	void addToSearchIndex(not_null<PeerListRow*> row);
@@ -858,6 +949,10 @@ private:
 	void clearAllContent();
 	void handleMouseMove(QPoint globalPosition);
 	void mousePressReleased(Qt::MouseButton button);
+	void updateDragSelect(QPoint globalPosition);
+	void finishDragSelect();
+	[[nodiscard]] int dragSelectIndexAt(QPoint globalPosition) const;
+	[[nodiscard]] int dragSelectScrollDelta(QPoint globalPosition) const;
 	void initDecorateWidget(Ui::RpWidget *widget);
 
 	const style::PeerList &_st;
@@ -877,6 +972,7 @@ private:
 	std::optional<QPoint> _lastMousePosition;
 	Qt::MouseButton _pressButton = Qt::LeftButton;
 	std::optional<QPoint> _trackPressStart;
+	std::optional<PeerListRowId> _dragSelectFrom;
 
 	rpl::event_stream<Ui::ScrollToRequest> _scrollToRequests;
 
@@ -891,10 +987,11 @@ private:
 	std::vector<not_null<PeerListRow*>> _filterResults;
 	base::flat_set<not_null<PeerListRow*>> _hiddenRows;
 
+	std::unique_ptr<PeerListSectionHeaders> _sections;
+
 	int _aboveHeight = 0;
 	int _belowHeight = 0;
 	bool _hideEmpty = false;
-	bool _ignoreHiddenRowsOnSearch = false;
 	object_ptr<Ui::RpWidget> _aboveWidget = { nullptr };
 	object_ptr<Ui::RpWidget> _aboveSearchWidget = { nullptr };
 	object_ptr<Ui::RpWidget> _belowWidget = { nullptr };
@@ -908,6 +1005,8 @@ private:
 	std::vector<std::unique_ptr<PeerListRow>> _searchRows;
 	base::Timer _repaintByStatus;
 	base::unique_qptr<Ui::PopupMenu> _contextMenu;
+
+	Ui::RowsScrollCache _rowsScrollCache;
 
 };
 
@@ -1003,6 +1102,9 @@ public:
 	}
 	void peerListSetSearchMode(PeerListSearchMode mode) override {
 		_content->setSearchMode(mode);
+	}
+	void peerListSetShowSectionHeaders(bool shown) override {
+		_content->setShowSectionHeaders(shown);
 	}
 	void peerListMouseLeftGeometry() override {
 		_content->mouseLeftGeometry();
@@ -1130,6 +1232,7 @@ public:
 		setAdditionalTitle(std::move(title));
 	}
 	void peerListSetSearchMode(PeerListSearchMode mode) override;
+	void peerListSetShowSectionHeaders(bool shown) override;
 	void peerListSetRowChecked(
 		not_null<PeerListRow*> row,
 		bool checked) override;
@@ -1182,8 +1285,11 @@ private:
 	[[nodiscard]] int topSelectSkip() const;
 	void updateScrollSkips();
 	void searchQueryChanged(const QString &query);
+	void refreshSectionIndex();
+	void updateSectionIndexGeometry();
 
 	object_ptr<Ui::SlideWrap<Ui::MultiSelect>> _select = { nullptr };
+	object_ptr<PeerListSectionIndex> _sectionIndex = { nullptr };
 
 	const std::shared_ptr<Main::SessionShow> _show;
 	Fn<void(QString)> _customQueryChangedCallback;

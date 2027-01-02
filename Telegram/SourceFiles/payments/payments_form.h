@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "payments/ui/payments_panel_data.h"
 #include "base/weak_ptr.h"
 #include "mtproto/sender.h"
+#include "payments/ui/payments_panel_data.h"
 
 class Image;
 class QJsonObject;
@@ -171,6 +171,7 @@ struct InvoiceCredits {
 	bool extended = false;
 	PeerId giftPeerId = PeerId(0);
 	int subscriptionPeriod = 0;
+	PeerId spendPurposePeerId = PeerId(0);
 };
 
 struct InvoiceStarGift {
@@ -179,6 +180,7 @@ struct InvoiceStarGift {
 	TextWithEntities message;
 	not_null<PeerData*> recipient;
 	int limitedCount = 0;
+	int perUserLimit = 0;
 	bool anonymous = false;
 	bool upgraded = false;
 };
@@ -202,6 +204,7 @@ struct CreditsFormData {
 	InvoiceCredits invoice;
 	MTPInputInvoice inputInvoice;
 	int starGiftLimitedCount = 0;
+	int starGiftPerUserLimit = 0;
 	bool starGiftForm = false;
 };
 
@@ -310,6 +313,9 @@ public:
 		return _shippingOptions;
 	}
 	[[nodiscard]] bool hasChanges() const;
+	[[nodiscard]] bool paymentSent() const {
+		return _paymentSent;
+	}
 
 	[[nodiscard]] rpl::producer<FormUpdate> updates() const {
 		return _updates.events();
@@ -396,6 +402,7 @@ private:
 
 	MTP::Sender _api;
 	bool _receiptMode = false;
+	bool _paymentSent = false;
 
 	Ui::Invoice _invoice;
 	std::unique_ptr<ThumbnailLoadProcess> _thumbnailLoadProcess;

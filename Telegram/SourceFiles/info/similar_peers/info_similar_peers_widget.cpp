@@ -14,19 +14,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer_values.h"
 #include "data/data_premium_limits.h"
 #include "data/data_session.h"
-#include "data/data_user.h"
 #include "info/info_controller.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/text/text_utilities.h"
+#include "settings/sections/settings_premium.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/widgets/tooltip.h"
 #include "ui/ui_utility.h"
-#include "lang/lang_keys.h"
-#include "settings/settings_premium.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_info.h"
-#include "styles/style_widgets.h"
 
 namespace Info::SimilarPeers {
 namespace {
@@ -34,7 +32,7 @@ namespace {
 class ListController final : public PeerListController {
 public:
 	ListController(
-		not_null<Controller*> controller,
+		not_null<AbstractController*> controller,
 		not_null<PeerData*> peer);
 
 	Main::Session &session() const override;
@@ -60,7 +58,7 @@ private:
 
 	struct SavedState : SavedStateBase {
 	};
-	const not_null<Controller*> _controller;
+	const not_null<AbstractController*> _controller;
 	const not_null<PeerData*> _peer;
 	Ui::RpWidget *_content = nullptr;
 	Ui::RpWidget *_unlock = nullptr;
@@ -69,7 +67,7 @@ private:
 };
 
 ListController::ListController(
-	not_null<Controller*> controller,
+	not_null<AbstractController*> controller,
 	not_null<PeerData*> peer)
 : PeerListController()
 , _controller(controller)
@@ -104,7 +102,7 @@ void ListController::prepare() {
 
 	Data::AmPremiumValue(
 		&_peer->session()
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		participants->loadSimilarPeers(_peer);
 		rebuild();
 	}, lifetime());
@@ -112,7 +110,7 @@ void ListController::prepare() {
 	participants->similarLoaded(
 	) | rpl::filter(
 		rpl::mappers::_1 == _peer
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		rebuild();
 	}, lifetime());
 }
@@ -128,7 +126,7 @@ rpl::producer<int> ListController::unlockHeightValue() const {
 void ListController::rebuild() {
 	const auto participants = &_peer->session().api().chatParticipants();
 	const auto &list = participants->similar(_peer);
-	for (const auto peer : list.list) {
+	for (const auto &peer : list.list) {
 		if (!delegate()->peerListFindRow(peer->id.value)) {
 			delegate()->peerListAppendRow(createRow(peer));
 		}
@@ -157,6 +155,7 @@ void ListController::setupUnlock() {
 			: tr::lng_similar_bots_show_more()),
 		st::similarChannelsLock,
 		rpl::single(true));
+	button->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 	button->setClickedCallback([=] {
 		const auto window = _controller->parentController();
 		::Settings::ShowPremium(window, u"similar_channels"_q);
@@ -173,8 +172,9 @@ void ListController::setupUnlock() {
 				rpl::single(upto * 1.),
 				lt_link,
 				tr::lng_similar_channels_premium_all_link(
-				) | Ui::Text::ToBold() | Ui::Text::ToLink(),
-				Ui::Text::RichLangValue),
+					tr::bold
+				) | rpl::map(tr::link),
+				tr::rich),
 		st::similarChannelsLockAbout);
 	about->setClickHandlerFilter([=](const auto &...) {
 		const auto window = _controller->parentController();
@@ -187,7 +187,7 @@ void ListController::setupUnlock() {
 		(_peer->isBroadcast()
 			? tr::lng_similar_channels_show_more()
 			: tr::lng_similar_bots_show_more())
-	) | rpl::start_with_next([=](QSize size, const auto &) {
+	) | rpl::on_next([=](QSize size, const auto &) {
 		auto top = st::similarChannelsLockFade
 			+ st::similarChannelsLockPadding.top();
 		button->setGeometry(
@@ -223,7 +223,7 @@ void ListController::setupUnlock() {
 	_unlockHeight = _unlock->heightValue();
 
 	_unlock->paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto p = QPainter(_unlock);
 		const auto width = _unlock->width();
 		const auto fade = st::similarChannelsLockFade;
@@ -271,7 +271,7 @@ class InnerWidget final
 public:
 	InnerWidget(
 		QWidget *parent,
-		not_null<Controller*> controller,
+		not_null<AbstractController*> controller,
 		not_null<PeerData*> peer);
 
 	[[nodiscard]] not_null<PeerData*> peer() const {
@@ -313,7 +313,7 @@ private:
 		not_null<ListController*> controller);
 
 	const std::shared_ptr<Main::SessionShow> _show;
-	not_null<Controller*> _controller;
+	not_null<AbstractController*> _controller;
 	const not_null<PeerData*> _peer;
 	std::unique_ptr<ListController> _listController;
 	object_ptr<ListWidget> _list;
@@ -324,7 +324,7 @@ private:
 
 InnerWidget::InnerWidget(
 	QWidget *parent,
-	not_null<Controller*> controller,
+	not_null<AbstractController*> controller,
 	not_null<PeerData*> peer)
 : RpWidget(parent)
 , _show(controller->uiShow())
@@ -357,7 +357,7 @@ rpl::producer<Ui::ScrollToRequest> InnerWidget::scrollToRequests() const {
 int InnerWidget::desiredHeight() const {
 	auto desired = 0;
 	desired += _list->fullRowsCount() * st::infoMembersList.item.height;
-	return qMax(height(), desired);
+	return std::max(height(), desired);
 }
 
 object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
@@ -369,7 +369,7 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 		controller);
 	controller->setContentWidget(this);
 	result->scrollToRequests(
-	) | rpl::start_with_next([this](Ui::ScrollToRequest request) {
+	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		auto addmin = (request.ymin < 0)
 			? 0
 			: st::infoCommonGroupsMargin.top();
@@ -382,13 +382,13 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 	}, result->lifetime());
 	result->moveToLeft(0, st::infoCommonGroupsMargin.top());
 	parent->widthValue(
-	) | rpl::start_with_next([list = result.data()](int newWidth) {
+	) | rpl::on_next([list = result.data()](int newWidth) {
 		list->resizeToWidth(newWidth);
 	}, result->lifetime());
 	rpl::combine(
 		result->heightValue(),
 		controller->unlockHeightValue()
-	) | rpl::start_with_next([=](int listHeight, int unlockHeight) {
+	) | rpl::on_next([=](int listHeight, int unlockHeight) {
 		auto newHeight = st::infoCommonGroupsMargin.top()
 			+ listHeight
 			+ (unlockHeight
@@ -435,6 +435,13 @@ void InnerWidget::peerListSetDescription(
 
 std::shared_ptr<Main::SessionShow> InnerWidget::peerListUiShow() {
 	return _show;
+}
+
+object_ptr<Ui::RpWidget> MakeSimilarPeersInner(
+		QWidget *parent,
+		not_null<AbstractController*> controller,
+		not_null<PeerData*> peer) {
+	return object_ptr<InnerWidget>(parent, controller, peer);
 }
 
 Memento::Memento(not_null<PeerData*> peer)

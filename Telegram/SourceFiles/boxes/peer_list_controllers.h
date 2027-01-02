@@ -7,12 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "boxes/peer_list_box.h"
 #include "base/flat_set.h"
-#include "base/weak_ptr.h"
 #include "base/timer.h"
+#include "base/weak_ptr.h"
+#include "boxes/peer_list_box.h"
 #include "mtproto/sender.h"
 
+class QPainter;
 class History;
 
 namespace style {
@@ -25,6 +26,7 @@ struct MessageMoneyRestriction;
 
 namespace Data {
 class Thread;
+class CommunityInfo;
 class Forum;
 class ForumTopic;
 class SavedSublist;
@@ -39,12 +41,19 @@ namespace Window {
 class SessionController;
 } // namespace Window
 
-[[nodiscard]] object_ptr<Ui::BoxContent> PrepareContactsBox(
-	not_null<Window::SessionController*> sessionController);
 [[nodiscard]] QBrush PeerListStoriesGradient(const style::PeerList &st);
+
+struct PeerListStoriesCounts {
+	int count = 0;
+	int unread = 0;
+	bool videoStream = false;
+
+	friend inline bool operator==(
+		const PeerListStoriesCounts &a,
+		const PeerListStoriesCounts &b) = default;
+};
 [[nodiscard]] std::vector<Ui::OutlineSegment> PeerListStoriesSegments(
-	int count,
-	int unread,
+	PeerListStoriesCounts counts,
 	const QBrush &unreadBrush);
 
 class PeerListRowWithLink : public PeerListRow {
@@ -59,7 +68,7 @@ protected:
 	QSize rightActionSize() const override;
 	QMargins rightActionMargins() const override;
 	void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -71,6 +80,31 @@ private:
 
 	QString _action;
 	int _actionWidth = 0;
+
+};
+
+class PeerListRowWithMenu : public PeerListRow {
+public:
+	PeerListRowWithMenu(not_null<PeerData*> peer, int itemHeight);
+	~PeerListRowWithMenu();
+
+	QSize rightActionSize() const override;
+	QMargins rightActionMargins() const override;
+	void rightActionPaint(
+		QPainter &p,
+		int x,
+		int y,
+		int outerWidth,
+		bool selected,
+		bool actionSelected) override;
+	void rightActionAddRipple(
+		QPoint point,
+		Fn<void()> updateCallback) override;
+	void rightActionStopLastRipple() override;
+
+private:
+	std::unique_ptr<Ui::RippleAnimation> _actionRipple;
+	int _itemHeight = 0;
 
 };
 
@@ -112,7 +146,7 @@ struct RestrictionBadgeCache {
 	QImage badge;
 };
 void PaintRestrictionBadge(
-	Painter &p,
+	QPainter &p,
 	not_null<const style::PeerListItem*> st,
 	int stars,
 	RestrictionBadgeCache &cache,
@@ -139,7 +173,7 @@ public:
 		return _maybeHistory;
 	}
 	void paintUserpicOverlay(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -211,17 +245,13 @@ public:
 	bool handleClick(not_null<PeerData*> peer);
 
 private:
-	struct Counts {
-		int count = 0;
-		int unread = 0;
-	};
+	using Counts = PeerListStoriesCounts;
 
 	void updateColors();
-	void updateFor(uint64 id, int count, int unread);
+	void updateFor(uint64 id, Counts counts);
 	void applyForRow(
 		not_null<PeerListRow*> row,
-		int count,
-		int unread,
+		Counts counts,
 		bool force = false);
 
 	const not_null<PeerListController*> _controller;
@@ -255,6 +285,7 @@ public:
 		Online,
 	};
 	void setSortMode(SortMode mode);
+	void setSectionHeadersShown(bool shown);
 	void setStoriesShown(bool shown);
 
 protected:
@@ -264,15 +295,19 @@ protected:
 	virtual void updateRowHook(not_null<PeerListRow*> row) {
 	}
 
+	void refreshContactRows();
+	bool appendRow(not_null<UserData*> user);
+
 private:
+	void rebuildRows();
 	void sort();
 	void sortByOnline();
-	void rebuildRows();
+	void applySectionHeaders();
 	void checkForEmptyRows();
-	bool appendRow(not_null<UserData*> user);
 
 	const not_null<Main::Session*> _session;
 	SortMode _sortMode = SortMode::Alphabet;
+	bool _sectionHeadersShown = false;
 	base::Timer _sortByOnlineTimer;
 	rpl::lifetime _sortByOnlineLifetime;
 
@@ -287,6 +322,7 @@ struct ChooseRecipientArgs {
 
 	using MoneyRestrictionError = RecipientMoneyRestrictionError;
 	Fn<MoneyRestrictionError(not_null<UserData*>)> moneyRestrictionError;
+	Fn<bool(not_null<PeerData*>)> secretChatFilter;
 };
 
 class ChooseRecipientBoxController
@@ -316,10 +352,13 @@ private:
 	Fn<bool(not_null<Data::Thread*>)> _filter;
 	Fn<RecipientMoneyRestrictionError(
 		not_null<UserData*>)> _moneyRestrictionError;
+	Fn<bool(not_null<PeerData*>)> _secretChatFilter;
 
 };
 
-class ChooseTopicSearchController : public PeerListSearchController {
+class ChooseTopicSearchController
+	: public PeerListSearchController
+	, public base::has_weak_ptr {
 public:
 	explicit ChooseTopicSearchController(not_null<Data::Forum*> forum);
 
@@ -349,8 +388,8 @@ class ChooseTopicBoxController final
 public:
 	ChooseTopicBoxController(
 		not_null<Data::Forum*> forum,
-		FnMut<void(not_null<Data::ForumTopic*>)> callback,
-		Fn<bool(not_null<Data::ForumTopic*>)> filter = nullptr);
+		FnMut<void(not_null<Data::Thread*>)> callback,
+		Fn<bool(not_null<Data::Thread*>)> filter = nullptr);
 
 	Main::Session &session() const override;
 	void rowClicked(not_null<PeerListRow*> row) override;
@@ -386,13 +425,36 @@ private:
 
 	};
 
+	class AllMessagesRow final : public PeerListRow {
+	public:
+		explicit AllMessagesRow(bool userCreatesTopics);
+
+		QString generateName() override;
+		QString generateShortName() override;
+		PaintRoundImageCallback generatePaintUserpicCallback(
+			bool forceRound) override;
+
+		auto generateNameFirstLetters() const
+			-> const base::flat_set<QChar> & override;
+		auto generateNameWords() const
+			-> const base::flat_set<QString> & override;
+
+	private:
+		[[nodiscard]] QString name() const;
+
+		base::flat_set<QChar> _nameFirstLetters;
+		base::flat_set<QString> _nameWords;
+		bool _userCreatesTopics = false;
+
+	};
+
 	void refreshRows(bool initial = false);
 	[[nodiscard]] std::unique_ptr<Row> createRow(
 		not_null<Data::ForumTopic*> topic);
 
 	const not_null<Data::Forum*> _forum;
-	FnMut<void(not_null<Data::ForumTopic*>)> _callback;
-	Fn<bool(not_null<Data::ForumTopic*>)> _filter;
+	FnMut<void(not_null<Data::Thread*>)> _callback;
+	Fn<bool(not_null<Data::Thread*>)> _filter;
 
 };
 
@@ -420,5 +482,34 @@ private:
 	const not_null<Data::SavedMessages*> _monoforum;
 	FnMut<void(not_null<Data::SavedSublist*>)> _callback;
 	Fn<bool(not_null<Data::SavedSublist*>)> _filter;
+
+};
+
+[[nodiscard]] Data::CommunityInfo *JoinedCommunityChats(
+	not_null<PeerData*> peer);
+
+class ChooseCommunityChatBoxController final
+	: public PeerListController
+	, public base::has_weak_ptr {
+public:
+	ChooseCommunityChatBoxController(
+		not_null<Data::CommunityInfo*> community,
+		FnMut<void(not_null<Data::Thread*>)> callback,
+		Fn<bool(not_null<Data::Thread*>)> filter = nullptr);
+
+	Main::Session &session() const override;
+	void rowClicked(not_null<PeerListRow*> row) override;
+
+	void prepare() override;
+	std::unique_ptr<PeerListRow> createSearchRow(PeerListRowId id) override;
+
+private:
+	void refreshRows(bool initial = false);
+	[[nodiscard]] std::unique_ptr<PeerListRow> createRow(
+		not_null<History*> history);
+
+	const not_null<Data::CommunityInfo*> _community;
+	FnMut<void(not_null<Data::Thread*>)> _callback;
+	Fn<bool(not_null<Data::Thread*>)> _filter;
 
 };

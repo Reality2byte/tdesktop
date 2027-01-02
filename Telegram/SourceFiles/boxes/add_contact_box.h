@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/layers/box_content.h"
 #include "base/timer.h"
 #include "mtproto/sender.h"
+#include "ui/layers/box_content.h"
 
 class PeerListBox;
 struct RequestPeerQuery;
@@ -118,7 +118,8 @@ public:
 		not_null<Window::SessionNavigation*> navigation,
 		not_null<UserData*> bot,
 		RequestPeerQuery query,
-		Fn<void(not_null<PeerData*>)> done);
+		Fn<void(not_null<PeerData*>)> done,
+		Fn<void(QString, Fn<void()>)> creationConfirm);
 
 protected:
 	void prepare() override;
@@ -129,11 +130,12 @@ protected:
 private:
 	void createChannel(const QString &title, const QString &description);
 	void createGroup(
-		QPointer<Ui::BoxContent> selectUsersBox,
+		base::weak_qptr<Ui::BoxContent> selectUsersBox,
 		const QString &title,
 		const std::vector<not_null<PeerData*>> &users);
 	void submitName();
 	void submit();
+	void performCreate(const QString &title, const QString &description);
 	void checkInviteLink();
 	void channelReady();
 
@@ -150,6 +152,7 @@ private:
 	bool _mustBePublic = false;
 	UserData *_canAddBot = nullptr;
 	Fn<void(not_null<PeerData*>)> _done;
+	Fn<void(QString, Fn<void()>)> _creationConfirm;
 
 	object_ptr<Ui::UserpicButton> _photo = { nullptr };
 	object_ptr<Ui::InputField> _title = { nullptr };
@@ -227,7 +230,7 @@ private:
 	std::shared_ptr<Ui::RadioenumGroup<Privacy>> _privacyGroup;
 	object_ptr<Ui::Radioenum<Privacy>> _public;
 	object_ptr<Ui::Radioenum<Privacy>> _private;
-	int32 _aboutPublicWidth, _aboutPublicHeight;
+	int32 _aboutPublicWidth, _aboutPublicHeight = 0;
 	Ui::Text::String _aboutPublic, _aboutPrivate;
 
 	object_ptr<Ui::UsernameInput> _link;
@@ -246,7 +249,14 @@ private:
 
 class EditNameBox : public Ui::BoxContent {
 public:
-	EditNameBox(QWidget*, not_null<UserData*> user);
+	enum class Focus {
+		FirstName,
+		LastName,
+	};
+	EditNameBox(
+		QWidget*,
+		not_null<UserData*> user,
+		Focus focus = Focus::FirstName);
 
 protected:
 	void setInnerFocus() override;
@@ -266,6 +276,7 @@ private:
 	object_ptr<Ui::InputField> _last;
 
 	bool _invertOrder = false;
+	Focus _focus = Focus::FirstName;
 
 	mtpRequestId _requestId = 0;
 	QString _sentName;

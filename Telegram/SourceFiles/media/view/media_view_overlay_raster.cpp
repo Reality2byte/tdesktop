@@ -7,13 +7,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_overlay_raster.h"
 
-#include "ui/painter.h"
-#include "media/stories/media_stories_view.h"
 #include "media/view/media_view_pip.h"
+#include "media/view/media_view_video_stream.h"
 #include "platform/platform_overlay_widget.h"
+#include "ui/painter.h"
+
 #include "styles/style_media_view.h"
 
 namespace Media::View {
+namespace {
+
+[[nodiscard]] QRectF StoryCropRect(QSizeF imageSize, QSizeF targetSize) {
+	if (imageSize.isEmpty() || targetSize.isEmpty()) {
+		return QRectF();
+	}
+	const auto targetAspect = targetSize.width() / targetSize.height();
+	const auto imageAspect = imageSize.width() / imageSize.height();
+	if (imageAspect > targetAspect) {
+		const auto cropW = imageSize.height() * targetAspect;
+		return QRectF(
+			(imageSize.width() - cropW) / 2.,
+			0.,
+			cropW,
+			imageSize.height());
+	} else if (imageAspect < targetAspect) {
+		const auto cropH = imageSize.width() / targetAspect;
+		return QRectF(
+			0.,
+			(imageSize.height() - cropH) / 2.,
+			imageSize.width(),
+			cropH);
+	}
+	return QRectF();
+}
+
+} // namespace
 
 OverlayWidget::RendererSW::RendererSW(not_null<OverlayWidget*> owner)
 : _owner(owner)
@@ -27,13 +55,16 @@ bool OverlayWidget::RendererSW::handleHideWorkaround() {
 }
 
 void OverlayWidget::RendererSW::paintFallback(
-		Painter &&p,
+		QPainter &p,
 		const QRegion &clip,
 		Ui::GL::Backend backend) {
 	if (handleHideWorkaround()) {
 		p.setCompositionMode(QPainter::CompositionMode_Source);
 		p.fillRect(clip.boundingRect(), Qt::transparent);
 		return;
+	}
+	if (const auto stream = _owner->_videoStream.get()) {
+		stream->ensureBorrowedRenderer();
 	}
 	_p = &p;
 	_clip = &clip;
@@ -65,6 +96,10 @@ void OverlayWidget::RendererSW::paintBackground() {
 	_p->setCompositionMode(m);
 }
 
+void OverlayWidget::RendererSW::paintVideoStream() {
+	_owner->_videoStream->borrowedPaint(*_p, *_clip);
+}
+
 QRect OverlayWidget::RendererSW::TransformRect(
 		QRectF geometry,
 		int rotation) {
@@ -92,7 +127,11 @@ void OverlayWidget::RendererSW::paintTransformedVideoFrame(
 	if (!rect.intersects(_clipOuter)) {
 		return;
 	}
-	paintTransformedImage(_owner->videoFrame(), rect, rotation);
+	const auto image = _owner->videoFrame();
+	const auto sourceRect = _owner->_stories
+		? StoryCropRect(QSizeF(image.size()), geometry.rect.size())
+		: QRectF();
+	paintTransformedImage(image, rect, rotation, sourceRect);
 	paintControlsFade(rect, geometry);
 }
 
@@ -112,9 +151,39 @@ void OverlayWidget::RendererSW::paintTransformedStaticContent(
 		_p->fillRect(rect, _transparentBrush);
 	}
 	if (!image.isNull()) {
-		paintTransformedImage(image, rect, rotation);
+		const auto sourceRect = _owner->_stories
+			? StoryCropRect(QSizeF(image.size()), geometry.rect.size())
+			: QRectF();
+		paintTransformedImage(
+			scaledStaticContent(image, geometry.rect.size()),
+			rect,
+			rotation,
+			sourceRect);
 	}
 	paintControlsFade(rect, geometry);
+}
+
+const QImage &OverlayWidget::RendererSW::scaledStaticContent(
+		const QImage &image,
+		QSizeF size) {
+	const auto ratio = _owner->widget()->devicePixelRatioF();
+	const auto target = (size * ratio).toSize();
+	if (_owner->_stories
+		|| target.isEmpty()
+		|| target.width() >= image.width()
+		|| target.height() >= image.height()) {
+		return image;
+	}
+	if (_staticContentScaledKey != image.cacheKey()
+		|| _staticContentScaled.size() != target) {
+		// QPainter samples 2x2 pixels and aliases when downscaling over 2x
+		_staticContentScaled = image.scaled(
+			target,
+			Qt::IgnoreAspectRatio,
+			Qt::SmoothTransformation);
+		_staticContentScaledKey = image.cacheKey();
+	}
+	return _staticContentScaled;
 }
 
 void OverlayWidget::RendererSW::paintControlsFade(
@@ -151,7 +220,7 @@ void OverlayWidget::RendererSW::paintControlsFade(
 					|| _topShadowColor != st::windowShadowFg->c) {
 					_topShadowColor = st::windowShadowFg->c;
 					_topShadowCache = top.instance(
-						_topShadowColor).mirrored(true, false);
+						_topShadowColor).flipped(Qt::Horizontal);
 				}
 				_p->drawImage(0, 0, _topShadowCache);
 			} else {
@@ -184,14 +253,19 @@ void OverlayWidget::RendererSW::paintControlsFade(
 void OverlayWidget::RendererSW::paintTransformedImage(
 		const QImage &image,
 		QRect rect,
-		int rotation) {
-	PainterHighQualityEnabler hq(*_p);
+		int rotation,
+		const QRectF &sourceRect) {
+	auto hq = PainterHighQualityEnabler(*_p);
 	if (UsePainterRotation(rotation)) {
 		if (rotation) {
 			_p->save();
 			_p->rotate(rotation);
 		}
-		_p->drawImage(RotatedRect(rect, rotation), image);
+		if (sourceRect.isValid()) {
+			_p->drawImage(QRectF(RotatedRect(rect, rotation)), image, sourceRect);
+		} else {
+			_p->drawImage(RotatedRect(rect, rotation), image);
+		}
 		if (rotation) {
 			_p->restore();
 		}
@@ -225,6 +299,18 @@ void OverlayWidget::RendererSW::paintDocumentBubble(
 void OverlayWidget::RendererSW::paintSaveMsg(QRect outer) {
 	if (outer.intersects(_clipOuter)) {
 		_owner->paintSaveMsgContent(*_p, outer, _clipOuter);
+	}
+}
+
+void OverlayWidget::RendererSW::paintChapter(QRect outer) {
+	if (outer.intersects(_clipOuter)) {
+		_owner->paintChapterContent(*_p, outer, _clipOuter);
+	}
+}
+
+void OverlayWidget::RendererSW::paintSpeedBoost(QRect outer) {
+	if (outer.intersects(_clipOuter)) {
+		_owner->paintSpeedBoostContent(*_p, outer, _clipOuter);
 	}
 }
 
@@ -302,8 +388,8 @@ void OverlayWidget::RendererSW::validateOverControlImage() {
 	_overControlImage.setDevicePixelRatio(style::DevicePixelRatio());
 	_overControlImage.fill(Qt::transparent);
 
-	Painter p(&_overControlImage);
-	PainterHighQualityEnabler hq(p);
+	auto p = QPainter(&_overControlImage);
+	auto hq = PainterHighQualityEnabler(p);
 	p.setPen(Qt::NoPen);
 	auto color = OverBackgroundColor();
 	color.setAlpha(alpha);

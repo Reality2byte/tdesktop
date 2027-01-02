@@ -7,16 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/group/calls_group_viewport_opengl.h"
 
-#include "calls/group/calls_group_viewport_tile.h"
-#include "webrtc/webrtc_video_track.h"
-#include "media/view/media_view_pip.h"
-#include "media/streaming/media_streaming_utility.h"
 #include "calls/group/calls_group_members_row.h"
+#include "calls/group/calls_group_viewport_tile.h"
+#include "data/data_peer.h"
 #include "lang/lang_keys.h"
+#include "media/streaming/media_streaming_utility.h"
+#include "media/view/media_view_pip.h"
 #include "ui/gl/gl_shader.h"
 #include "ui/painter.h"
-#include "data/data_peer.h"
+#include "webrtc/webrtc_video_track.h"
+
 #include "styles/style_calls.h"
+#include "styles/style_media_view.h"
 
 #include <QOpenGLShader>
 
@@ -224,16 +226,18 @@ vec4 background() {
 	};
 }
 
-[[nodiscard]] bool UseExpandForCamera(QSize original, QSize viewport) {
-	using namespace ::Media::Streaming;
-	return DecideFrameResize(viewport, original).expanding;
-}
-
 [[nodiscard]] QSize NonEmpty(QSize size) {
 	return QSize(std::max(size.width(), 1), std::max(size.height(), 1));
 }
 
-[[nodiscard]] QSize CountBlurredSize(
+} // namespace
+
+bool UseExpandForCamera(QSize original, QSize viewport) {
+	using namespace ::Media::Streaming;
+	return DecideFrameResize(viewport, original).expanding;
+}
+
+QSize CountBlurredSize(
 		QSize unscaled,
 		QSize outer,
 		float factor) {
@@ -246,7 +250,7 @@ vec4 background() {
 		: NonEmpty(scaled);
 }
 
-[[nodiscard]] QSize InterpolateScaledSize(
+QSize InterpolateScaledSize(
 		QSize unscaled,
 		QSize size,
 		float64 ratio) {
@@ -269,6 +273,8 @@ vec4 background() {
 		anim::interpolate(notExpanded.width(), expanded.width(), ratio),
 		anim::interpolate(notExpanded.height(), expanded.height(), ratio));
 }
+
+namespace {
 
 [[nodiscard]] std::array<std::array<GLfloat, 2>, 4> CountTexCoords(
 		QSize unscaled,
@@ -307,14 +313,12 @@ Viewport::RendererGL::RendererGL(not_null<Viewport*> owner)
 	st::radialBg) {
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_buttons.invalidate();
 	}, _lifetime);
 }
 
-void Viewport::RendererGL::init(
-		not_null<QOpenGLWidget*> widget,
-		QOpenGLFunctions &f) {
+void Viewport::RendererGL::init(QOpenGLFunctions &f) {
 	_frameBuffer.emplace();
 	_frameBuffer->setUsagePattern(QOpenGLBuffer::DynamicDraw);
 	_frameBuffer->create();
@@ -389,9 +393,7 @@ void Viewport::RendererGL::ensureARGB32Program() {
 		}));
 }
 
-void Viewport::RendererGL::deinit(
-		not_null<QOpenGLWidget*> widget,
-		QOpenGLFunctions *f) {
+void Viewport::RendererGL::deinit(QOpenGLFunctions *f) {
 	_frameBuffer = std::nullopt;
 	_frameVertexShader = nullptr;
 	_imageProgram = std::nullopt;
@@ -404,10 +406,12 @@ void Viewport::RendererGL::deinit(
 	_noiseFramebuffer.destroy(f);
 	for (auto &data : _tileData) {
 		data.textures.destroy(f);
+		data.framebuffers.destroy(f);
 	}
 	_tileData.clear();
 	_tileDataIndices.clear();
 	_buttons.destroy(f);
+	_names.destroy(f);
 }
 
 void Viewport::RendererGL::setDefaultViewport(QOpenGLFunctions &f) {
@@ -447,7 +451,7 @@ void Viewport::RendererGL::paint(
 }
 
 std::optional<QColor> Viewport::RendererGL::clearColor() {
-	return st::groupCallBg->c;
+	return _owner->videoStream() ? st::mediaviewBg->c : st::groupCallBg->c;
 }
 
 void Viewport::RendererGL::validateUserpicFrame(
@@ -461,7 +465,7 @@ void Viewport::RendererGL::validateUserpicFrame(
 	}
 	const auto size = tile->trackOrUserpicSize();
 	tileData.userpicFrame = PeerData::GenerateUserpicImage(
-		tile->row()->peer(),
+		tile->peer(),
 		tile->row()->ensureUserpicView(),
 		size.width(),
 		0);
@@ -489,7 +493,8 @@ void Viewport::RendererGL::paintTile(
 
 	_rgbaFrame = (data.format == Webrtc::FrameFormat::ARGB32)
 		|| _userpicFrame;
-	const auto geometry = tile->geometry();
+	const auto geometry = tile->geometry().translated(
+		_owner->borrowedOrigin());
 	const auto x = geometry.x();
 	const auto y = geometry.y();
 	const auto width = geometry.width();
@@ -565,7 +570,7 @@ void Viewport::RendererGL::paintTile(
 	const auto pauseIconTop = !_owner->wide()
 		? (y + (height - st::groupCallPaused.height()) / 2)
 		: (pausedSpace < 3 * st::semiboldFont->height)
-		? (pausedSpace / 3)
+		? (y + (pausedSpace / 3))
 		: std::min(
 			y + (height / 2) - pauseIconSkip,
 			(nameTop
@@ -788,12 +793,15 @@ void Viewport::RendererGL::paintTile(
 	program->setUniformValue("viewport", uniformViewport);
 	program->setUniformValue(
 		"frameBg",
-		fullscreen ? QColor(0, 0, 0) : st::groupCallBg->c);
+		fullscreen ? QColor(0, 0, 0) : *clearColor());
+	const auto radius = _owner->videoStream()
+		? st::storiesRadius
+		: st::roundRadiusLarge;
 	program->setUniformValue("radiusOutline", QVector2D(
-		GLfloat(st::roundRadiusLarge * _factor * (fullscreen ? 0. : 1.)),
+		GLfloat(radius * _factor * (fullscreen ? 0. : 1.)),
 		(outline > 0) ? (st::groupCallOutline * _factor) : 0.f));
 	program->setUniformValue("roundRect", Uniform(rect));
-	program->setUniformValue("roundBg", st::groupCallBg->c);
+	program->setUniformValue("roundBg", *clearColor());
 	program->setUniformValue("outlineFg", QVector4D(
 		st::groupCallMemberActiveIcon->c.redF(),
 		st::groupCallMemberActiveIcon->c.greenF(),
@@ -976,8 +984,8 @@ void Viewport::RendererGL::bindFrame(
 			const auto data = image.constBits();
 			uploadTexture(
 				f,
-				Ui::GL::kFormatRGBA,
-				Ui::GL::kFormatRGBA,
+				GL_RGBA,
+				GL_RGBA,
 				image.size(),
 				tileData.rgbaSize,
 				stride,
@@ -1141,7 +1149,7 @@ void Viewport::RendererGL::ensureButtonsImage() {
 	image.fill(Qt::transparent);
 	image.setDevicePixelRatio(_ifactor);
 	{
-		auto p = Painter(&image);
+		auto p = QPainter(&image);
 		auto hq = PainterHighQualityEnabler(p);
 
 		_pinOn = QRect(QPoint(), pinOnSize * _ifactor);
@@ -1236,7 +1244,7 @@ void Viewport::RendererGL::validateDatas() {
 			j->stale = false;
 			const auto index = (j - begin(_tileData));
 			_tileDataIndices[i] = index;
-			const auto peer = tiles[i]->row()->peer();
+			const auto peer = tiles[i]->peer();
 			if ((j->peer != peer)
 				|| (j->nameVersion != peer->nameVersion())
 				|| (j->nameRect.width() != width)) {
@@ -1260,7 +1268,7 @@ void Viewport::RendererGL::validateDatas() {
 			continue;
 		}
 		const auto id = quintptr(tiles[i]->track().get());
-		const auto peer = tiles[i]->row()->peer();
+		const auto peer = tiles[i]->peer();
 		const auto paused = (tiles[i]->track()->state()
 			== Webrtc::VideoState::Paused);
 		auto index = int(_tileData.size());
@@ -1307,7 +1315,7 @@ void Viewport::RendererGL::validateDatas() {
 		paintToImage.fill(Qt::transparent);
 	}
 	{
-		auto p = Painter(&paintToImage);
+		auto p = QPainter(&paintToImage);
 		p.setPen(st::groupCallVideoTextFg);
 		if (!image.isNull()) {
 			p.setCompositionMode(QPainter::CompositionMode_Source);

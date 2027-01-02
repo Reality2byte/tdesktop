@@ -11,32 +11,40 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/peers/replace_boost_box.h" // CreateUserpicsTransfer.
 #include "boxes/send_credits_box.h" // Ui::CreditsEmoji.
 #include "chat_helpers/stickers_lottie.h"
+#include "core/click_handler_types.h"
 #include "core/ui_integration.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "data/data_channel.h"
 #include "data/data_document.h"
+#include "data/data_peer_values.h"
 #include "data/data_session.h"
 #include "history/view/media/history_view_sticker.h"
 #include "history/view/media/history_view_sticker_player.h"
+#include "info/profile/info_profile_icon.h"
+#include "info/info_controller.h"
+#include "info/info_wrap_widget.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "settings/settings_common.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/controls/userpic_button.h"
+#include "ui/controls/userpic.h"
 #include "ui/controls/who_reacted_context_action.h"
-#include "ui/dynamic_image.h"
-#include "ui/dynamic_thumbnails.h"
+#include "ui/effects/premium_top_bar.h"
 #include "ui/layers/generic_box.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/table_layout.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/text/text_utilities.h"
+#include "ui/dynamic_image.h"
+#include "ui/dynamic_thumbnails.h"
 #include "ui/new_badges.h"
 #include "ui/painter.h"
 #include "ui/vertical_list.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
@@ -57,8 +65,8 @@ void ConnectStarRef(
 		Fn<void(ConnectedBot)> done,
 		Fn<void(const QString &)> fail) {
 	bot->session().api().request(MTPpayments_ConnectStarRefBot(
-		peer->input,
-		bot->inputUser
+		peer->input(),
+		bot->inputUser()
 	)).done([=](const MTPpayments_ConnectedStarRefBots &result) {
 		const auto parsed = Parse(&bot->session(), result);
 		if (parsed.empty()) {
@@ -93,9 +101,9 @@ void ConnectStarRef(
 	const auto state = raw->lifetime().make_state<State>(State{
 		.icon = ChatHelpers::GenerateLocalTgsSticker(
 			session,
-			u"starref_link"_q),
+			u"starref_link"_q,
+			true),
 	});
-	state->icon->overrideEmojiUsesTextColor(true);
 	state->media = state->icon->createMediaView();
 	state->player = std::make_unique<HistoryView::LottiePlayer>(
 		ChatHelpers::LottiePlayerFromDocument(
@@ -119,7 +127,7 @@ void ConnectStarRef(
 		st::starrefLinkCountFont->height);
 	const auto badgeRect = badge.marginsAdded(st::starrefLinkCountPadding);
 
-	raw->paintRequest() | rpl::start_with_next([=] {
+	raw->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(raw);
 		p.setPen(Qt::NoPen);
 		p.setBrush(st::windowBgActive);
@@ -178,7 +186,7 @@ void ChooseRecipient(
 		not_null<Ui::WhoReactedEntryAction*> action;
 		std::shared_ptr<Ui::DynamicImage> userpic;
 	};
-	auto actions = std::make_shared<std::vector<Entry>>();
+	const auto actions = menu->lifetime().make_state<std::vector<Entry>>();
 	actions->reserve(list.size());
 	for (const auto &peer : list) {
 		auto view = peer->createUserpicView();
@@ -190,14 +198,15 @@ void ChooseRecipient(
 		const auto index = int(actions->size());
 		actions->push_back({ action.get(), Ui::MakeUserpicThumbnail(peer) });
 
+		const auto user = peer->asUser();
 		const auto updateUserpic = [=] {
 			const auto size = st::defaultWhoRead.photoSize;
 			actions->at(index).action->setData({
 				.text = peer->name(),
 				.date = (peer->isSelf()
 					? tr::lng_group_call_join_as_personal(tr::now)
-					: peer->isUser()
-					? tr::lng_status_bot(tr::now)
+					: user
+					? Data::BotStatusText(user)
 					: peer->isBroadcast()
 					? tr::lng_channel_status(tr::now)
 					: tr::lng_group_status(tr::now)),
@@ -234,16 +243,16 @@ QString FormatProgramDuration(int durationMonths) {
 rpl::producer<TextWithEntities> FormatForProgramDuration(
 		int durationMonths) {
 	return !durationMonths
-		? tr::lng_star_ref_one_about_for_forever(Ui::Text::RichLangValue)
+		? tr::lng_star_ref_one_about_for_forever(tr::rich)
 		: (durationMonths < 12)
 		? tr::lng_star_ref_one_about_for_months(
 			lt_count,
 			rpl::single(durationMonths * 1.),
-			Ui::Text::RichLangValue)
+			tr::rich)
 		: tr::lng_star_ref_one_about_for_years(
 			lt_count,
 			rpl::single((durationMonths / 12) * 1.),
-			Ui::Text::RichLangValue);
+			tr::rich);
 }
 
 not_null<Ui::AbstractButton*> AddViewListButton(
@@ -264,7 +273,7 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 	const auto label = parent->add(
 		object_ptr<Ui::FlatLabel>(
 			parent,
-			std::move(title) | Ui::Text::ToBold(),
+			std::move(title) | rpl::map(tr::bold),
 			stLabel),
 		titlePadding);
 	label->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -285,12 +294,12 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 	dummy->show();
 
 	parent->sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		dummy->resize(s.width(), iconSize.height());
 	}, dummy->lifetime());
 
 	button->geometryValue(
-	) | rpl::start_with_next([=](const QRect &r) {
+	) | rpl::on_next([=](const QRect &r) {
 		dummy->moveToLeft(0, r.y() + (r.height() - iconSize.height()) / 2);
 	}, dummy->lifetime());
 
@@ -303,7 +312,7 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 		parent->widthValue(),
 		label->heightValue(),
 		description->heightValue()
-	) | rpl::start_with_next([=,
+	) | rpl::on_next([=,
 		topPadding = titlePadding,
 		bottomPadding = descriptionPadding](
 			int width,
@@ -319,7 +328,7 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 			+ bottomPadding.bottom());
 	}, button->lifetime());
 	label->topValue(
-	) | rpl::start_with_next([=, padding = titlePadding.top()](int top) {
+	) | rpl::on_next([=, padding = titlePadding.top()](int top) {
 		button->moveToLeft(0, top - padding);
 	}, button->lifetime());
 	const auto arrow = Ui::CreateChild<Ui::IconButton>(
@@ -330,7 +339,7 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 		&st::settingsPremiumArrowOver);
 	arrow->setAttribute(Qt::WA_TransparentForMouseEvents);
 	button->sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		const auto &point = st::settingsPremiumArrowShift;
 		arrow->moveToRight(
 			-point.x(),
@@ -338,34 +347,6 @@ not_null<Ui::AbstractButton*> AddViewListButton(
 	}, arrow->lifetime());
 
 	return button;
-}
-
-not_null<Ui::RoundButton*> AddFullWidthButton(
-		not_null<Ui::BoxContent*> box,
-		rpl::producer<QString> text,
-		Fn<void()> callback,
-		const style::RoundButton *stOverride) {
-	const auto &boxSt = box->getDelegate()->style();
-	const auto result = box->addButton(
-		std::move(text),
-		std::move(callback),
-		stOverride ? *stOverride : boxSt.button);
-	rpl::combine(
-		box->widthValue(),
-		result->widthValue()
-	) | rpl::start_with_next([=](int width, int buttonWidth) {
-		const auto correct = width
-			- boxSt.buttonPadding.left()
-			- boxSt.buttonPadding.right();
-		if (correct > 0 && buttonWidth != correct) {
-			result->resizeToWidth(correct);
-			result->moveToLeft(
-				boxSt.buttonPadding.left(),
-				boxSt.buttonPadding.top(),
-				width);
-		}
-	}, result->lifetime());
-	return result;
 }
 
 void AddFullWidthButtonFooter(
@@ -377,7 +358,7 @@ void AddFullWidthButtonFooter(
 		std::move(text),
 		st::starrefJoinFooter);
 	footer->setTryMakeSimilarLines(true);
-	button->geometryValue() | rpl::start_with_next([=](QRect geometry) {
+	button->geometryValue() | rpl::on_next([=](QRect geometry) {
 		footer->resizeToWidth(geometry.width());
 		const auto &st = box->getDelegate()->style();
 		const auto top = geometry.y() + geometry.height();
@@ -393,11 +374,7 @@ object_ptr<Ui::AbstractButton> MakeLinkLabel(
 		const QString &link,
 		const style::InputField *stOverride) {
 	const auto &st = stOverride ? *stOverride : st::dialogsFilter;
-	const auto text = link.startsWith(u"https://"_q)
-		? link.mid(8)
-		: link.startsWith(u"http://"_q)
-		? link.mid(7)
-		: link;
+	const auto text = Ui::Text::StripUrlProtocol(link);
 	const auto margins = st.textMargins;
 	const auto height = st.heightMin;
 	const auto skip = margins.left();
@@ -406,7 +383,7 @@ object_ptr<Ui::AbstractButton> MakeLinkLabel(
 	const auto raw = result.data();
 
 	raw->resize(height, height);
-	raw->paintRequest() | rpl::start_with_next([=] {
+	raw->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(raw);
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
@@ -446,13 +423,12 @@ object_ptr<Ui::BoxContent> StarRefLinkBox(
 			CreateLinkIcon(box, &bot->session(), row.state.users),
 			st::boxRowPadding + st::starrefJoinUserpicsPadding);
 		box->addRow(
-			object_ptr<Ui::CenterWrap<Ui::FlatLabel>>(
+			object_ptr<Ui::FlatLabel>(
 				box,
-				object_ptr<Ui::FlatLabel>(
-					box,
-					tr::lng_star_ref_link_title(),
-					st::boxTitle)),
-			st::boxRowPadding + st::starrefJoinTitlePadding);
+				tr::lng_star_ref_link_title(),
+				st::boxTitle),
+			st::boxRowPadding + st::starrefJoinTitlePadding,
+			style::al_top);
 		box->addRow(
 			object_ptr<Ui::FlatLabel>(
 				box,
@@ -462,15 +438,15 @@ object_ptr<Ui::BoxContent> StarRefLinkBox(
 					? tr::lng_star_ref_link_about_user
 					: tr::lng_star_ref_link_about_channel)(
 						lt_amount,
-						rpl::single(Ui::Text::Bold(
+						rpl::single(tr::bold(
 							FormatCommission(program.commission))),
 						lt_app,
-						rpl::single(Ui::Text::Bold(bot->name())),
+						rpl::single(tr::bold(bot->name())),
 						lt_duration,
 						FormatForProgramDuration(program.durationMonths),
-						Ui::Text::WithEntities),
+						tr::marked),
 				st::starrefCenteredText),
-			st::boxRowPadding);
+			style::al_top);
 
 		Ui::AddSkip(box->verticalLayout(), st::defaultVerticalListSkip * 3);
 
@@ -478,7 +454,8 @@ object_ptr<Ui::BoxContent> StarRefLinkBox(
 			object_ptr<Ui::FlatLabel>(
 				box,
 				tr::lng_star_ref_link_recipient(),
-				st::starrefCenteredText));
+				st::starrefCenteredText),
+			style::al_top);
 		Ui::AddSkip(box->verticalLayout());
 		box->addRow(object_ptr<Ui::AbstractButton>::fromRaw(
 			MakePeerBubbleButton(box, peer).release()
@@ -491,18 +468,22 @@ object_ptr<Ui::BoxContent> StarRefLinkBox(
 		const auto copy = [=](bool close) {
 			return [=] {
 				QApplication::clipboard()->setText(row.state.link);
-				box->uiShow()->showToast(tr::lng_username_copied(tr::now));
+				box->uiShow()->showToast({
+					.text = { tr::lng_username_copied(tr::now) },
+					.iconLottie = u"toast/voip_invite"_q,
+					.iconLottieSize = st::toastLottieIconSize,
+				});
 				if (close) {
 					box->closeBox();
 				}
 			};
 		};
 		preview->setClickedCallback(copy(false));
-		const auto button = AddFullWidthButton(
-			box,
+		const auto button = box->addButton(
 			tr::lng_star_ref_link_copy(),
 			copy(true),
-			&st::starrefCopyButton);
+			st::starrefCopyButton);
+
 		const auto name = TextWithEntities{ bot->name() };
 		AddFullWidthButtonFooter(
 			box,
@@ -513,11 +494,11 @@ object_ptr<Ui::BoxContent> StarRefLinkBox(
 					rpl::single(row.state.users * 1.),
 					lt_app,
 					rpl::single(name),
-					Ui::Text::WithEntities)
+					tr::marked)
 				: tr::lng_star_ref_link_copy_none(
 					lt_app,
 					rpl::single(name),
-					Ui::Text::WithEntities)));
+					tr::marked)));
 	});
 }
 
@@ -549,7 +530,7 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 
 		struct State {
 			rpl::variable<not_null<PeerData*>> recipient;
-			QPointer<Ui::GenericBox> weak;
+			base::weak_qptr<Ui::GenericBox> weak;
 			bool sent = false;
 		};
 		const auto state = std::make_shared<State>(State{
@@ -561,7 +542,7 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 			QMargins());
 
 		state->recipient.value(
-		) | rpl::start_with_next([=](not_null<PeerData*> recipient) {
+		) | rpl::on_next([=](not_null<PeerData*> recipient) {
 			while (userpicsWrap->count()) {
 				delete userpicsWrap->widgetAt(0);
 			}
@@ -576,33 +557,31 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 		}, box->lifetime());
 
 		box->addRow(
-			object_ptr<Ui::CenterWrap<Ui::FlatLabel>>(
+			object_ptr<Ui::FlatLabel>(
 				box,
-				object_ptr<Ui::FlatLabel>(
-					box,
-					tr::lng_star_ref_title(),
-					st::boxTitle)),
-			st::boxRowPadding + st::starrefJoinTitlePadding);
+				tr::lng_star_ref_title(),
+				st::boxTitle),
+			st::boxRowPadding + st::starrefJoinTitlePadding,
+			style::al_top);
 		box->addRow(
 			object_ptr<Ui::FlatLabel>(
 				box,
 				tr::lng_star_ref_one_about(
 					lt_app,
-					rpl::single(Ui::Text::Bold(bot->name())),
+					rpl::single(tr::bold(bot->name())),
 					lt_amount,
-					rpl::single(Ui::Text::Bold(
+					rpl::single(tr::bold(
 						FormatCommission(program.commission))),
 					lt_duration,
 					FormatForProgramDuration(program.durationMonths),
-					Ui::Text::WithEntities),
+					tr::marked),
 				st::starrefCenteredText),
-			st::boxRowPadding);
+			style::al_top);
 
 		Ui::AddSkip(box->verticalLayout(), st::defaultVerticalListSkip * 3);
 		if (const auto average = program.revenuePerUser) {
 			const auto layout = box->verticalLayout();
-			const auto session = &initialRecipient->session();
-			auto text = Ui::Text::Colorized(Ui::CreditsEmoji(session));
+			auto text = Ui::Text::Colorized(Ui::CreditsEmoji());
 			text.append(Lang::FormatCreditsAmountRounded(average));
 			layout->add(
 				object_ptr<Ui::FlatLabel>(
@@ -611,11 +590,11 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 						lt_amount,
 						rpl::single(
 							Ui::Text::Wrapped(text, EntityType::Bold)),
-						Ui::Text::WithEntities),
+						tr::marked),
 					st::starrefRevenueText,
-					st::defaultPopupMenu,
-					Core::TextContext({ .session = session })),
-				st::boxRowPadding);
+					st::defaultPopupMenu),
+				st::boxRowPadding,
+				style::al_top);
 			Ui::AddSkip(layout, st::defaultVerticalListSkip);
 		}
 
@@ -637,13 +616,14 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 				object_ptr<Ui::FlatLabel>(
 					box,
 					tr::lng_star_ref_link_recipient(),
-					st::starrefCenteredText));
+					st::starrefCenteredText),
+				style::al_top);
 			Ui::AddSkip(box->verticalLayout());
 			const auto recipientWrap = box->addRow(
 				object_ptr<Ui::VerticalLayout>(box),
 				QMargins());
 			state->recipient.value(
-			) | rpl::start_with_next([=](not_null<PeerData*> recipient) {
+			) | rpl::on_next([=](not_null<PeerData*> recipient) {
 				while (recipientWrap->count()) {
 					delete recipientWrap->widgetAt(0);
 				}
@@ -661,7 +641,7 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 					const auto height = st::chatGiveawayPeerSize
 						- st::chatGiveawayPeerPadding.top() * 2;
 					right->resize(skip + icon->width(), height);
-					right->paintRequest() | rpl::start_with_next([=] {
+					right->paintRequest() | rpl::on_next([=] {
 						auto p = QPainter(right);
 						icon->paint(
 							p,
@@ -709,7 +689,7 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 					}
 				}
 				show->show(StarRefLinkBox(info, recipient));
-				if (const auto strong = state->weak.data()) {
+				if (const auto strong = state->weak.get()) {
 					strong->closeBox();
 				}
 			}, [=](const QString &error) {
@@ -717,8 +697,7 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 				show->showToast(u"Failed: "_q + error);
 			});
 		};
-		const auto button = AddFullWidthButton(
-			box,
+		const auto button = box->addButton(
 			tr::lng_star_ref_one_join(),
 			send);
 		AddFullWidthButtonFooter(
@@ -727,8 +706,8 @@ object_ptr<Ui::BoxContent> JoinStarRefBox(
 			tr::lng_star_ref_one_join_text(
 				lt_terms,
 				tr::lng_star_ref_button_link(
-				) | Ui::Text::ToLink(tr::lng_star_ref_tos_url(tr::now)),
-				Ui::Text::WithEntities));
+					tr::url(tr::lng_star_ref_tos_url(tr::now))),
+				tr::marked));
 	});
 }
 
@@ -740,7 +719,7 @@ object_ptr<Ui::BoxContent> ConfirmEndBox(Fn<void()> finish) {
 		box->addRow(
 			object_ptr<Ui::FlatLabel>(
 				box,
-				tr::lng_star_ref_warning_if_end(Ui::Text::RichLangValue),
+				tr::lng_star_ref_warning_if_end(tr::rich),
 				st::boxLabel),
 			margins);
 		const auto addPoint = [&](tr::phrase<> text) {
@@ -749,11 +728,11 @@ object_ptr<Ui::BoxContent> ConfirmEndBox(Fn<void()> finish) {
 					box,
 					object_ptr<Ui::FlatLabel>(
 						box,
-						text(Ui::Text::RichLangValue),
+						text(tr::rich),
 						st::blockUserConfirmation),
 					QMargins(st::boxTextFont->height, 0, 0, 0)),
 				margins);
-			padded->paintRequest() | rpl::start_with_next([=] {
+			padded->paintRequest() | rpl::on_next([=] {
 				auto p = QPainter(padded);
 				auto hq = PainterHighQualityEnabler(p);
 				const auto size = st::starrefEndBulletSize;
@@ -879,12 +858,11 @@ std::unique_ptr<Ui::AbstractButton> MakePeerBubbleButton(
 		raw,
 		rpl::single(peer->name()),
 		st::botEmojiStatusName);
-	const auto userpic = raw->lifetime().make_state<Ui::UserpicButton>(
+	const auto userpic = raw->lifetime().make_state<Ui::Userpic>(
 		raw,
 		peer,
 		st::botEmojiStatusUserpic);
 	name->setAttribute(Qt::WA_TransparentForMouseEvents);
-	userpic->setAttribute(Qt::WA_TransparentForMouseEvents);
 
 	if (right) {
 		right->setParent(result.get());
@@ -898,7 +876,7 @@ std::unique_ptr<Ui::AbstractButton> MakePeerBubbleButton(
 	rpl::combine(
 		raw->sizeValue(),
 		std::move(rightWidth)
-	) | rpl::start_with_next([=](QSize outer, int rwidth) {
+	) | rpl::on_next([=](QSize outer, int rwidth) {
 		const auto full = outer.width();
 		const auto decorations = size
 			+ padding.left()
@@ -923,7 +901,7 @@ std::unique_ptr<Ui::AbstractButton> MakePeerBubbleButton(
 				outer.width());
 		}
 	}, raw->lifetime());
-	raw->paintRequest() | rpl::start_with_next([=] {
+	raw->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(raw);
 		const auto left = (raw->width() - *width) / 2;
 		const auto skip = size / 2;
@@ -948,7 +926,7 @@ void ConfirmUpdate(
 		Ui::ConfirmBox(box, {
 			.text = (exists
 				? tr::lng_star_ref_warning_change
-				: tr::lng_star_ref_warning_text)(Ui::Text::RichLangValue),
+				: tr::lng_star_ref_warning_text)(tr::rich),
 			.confirmed = [=](Fn<void()> close) {
 				if (*sent) {
 					return;
@@ -1007,7 +985,7 @@ void UpdateProgram(
 		MTP_flags((program.commission > 0 && program.durationMonths > 0)
 			? Flag::f_duration_months
 			: Flag()),
-		bot->inputUser,
+		bot->inputUser(),
 		MTP_int(program.commission),
 		MTP_int(program.durationMonths)
 	)).done([=](const MTPStarRefProgram &result) {
@@ -1065,6 +1043,86 @@ object_ptr<Ui::RpWidget> CreateLinkHeaderIcon(
 		not_null<Main::Session*> session,
 		int usersCount) {
 	return CreateLinkIcon(parent, session, usersCount);
+}
+
+object_ptr<Ui::RpWidget> MakeInfoRow(
+		not_null<QWidget*> parent,
+		rpl::producer<QString> title,
+		rpl::producer<QString> text,
+		not_null<const style::icon*> icon) {
+	auto result = object_ptr<Ui::VerticalLayout>(parent);
+	const auto raw = result.data();
+
+	raw->add(
+		object_ptr<Ui::FlatLabel>(
+			raw,
+			std::move(title) | rpl::map(tr::bold),
+			st::defaultFlatLabel),
+		st::settingsPremiumRowTitlePadding);
+	raw->add(
+		object_ptr<Ui::FlatLabel>(
+			raw,
+			std::move(text),
+			st::boxDividerLabel),
+		st::settingsPremiumRowAboutPadding);
+	object_ptr<Info::Profile::FloatingIcon>(
+		raw,
+		*icon,
+		st::starrefInfoIconPosition);
+
+	return result;
+}
+
+std::unique_ptr<Ui::Premium::TopBar> MakeTopBar(
+		not_null<QWidget*> parent,
+		not_null<Controller*> controller,
+		rpl::producer<QString> title,
+		rpl::producer<TextWithEntities> about,
+		Fn<void(int)> updateTopSkip) {
+	const auto weak = base::make_weak(controller->parentController());
+	const auto clickContextOther = [=] {
+		return QVariant::fromValue(ClickHandlerContext{
+			.sessionWindow = weak,
+			.botStartAutoSubmit = true,
+		});
+	};
+	auto result = std::make_unique<Ui::Premium::TopBar>(
+		parent,
+		st::starrefCover,
+		Ui::Premium::TopBarDescriptor{
+			.clickContextOther = clickContextOther,
+			.logo = u"affiliate"_q,
+			.title = std::move(title),
+			.about = std::move(about),
+			.light = true,
+		});
+	const auto raw = result.get();
+
+	controller->wrapValue(
+	) | rpl::on_next([=](Info::Wrap wrap) {
+		raw->setRoundEdges(wrap == Info::Wrap::Layer);
+	}, raw->lifetime());
+
+	const auto baseHeight = st::starrefCoverHeight;
+	raw->resize(parent->width(), baseHeight);
+	const auto setTopHeight = [=](int height) {
+		if (height > raw->maximumHeight()) {
+			raw->setMaximumHeight(height);
+			raw->setMinimumHeight(height);
+		} else {
+			raw->setMinimumHeight(height);
+			raw->setMaximumHeight(height);
+		}
+		raw->resize(raw->width(), height);
+		updateTopSkip(raw->height());
+	};
+
+	raw->additionalHeight(
+	) | rpl::on_next([=](int additionalHeight) {
+		setTopHeight(baseHeight + additionalHeight);
+	}, raw->lifetime());
+
+	return result;
 }
 
 } // namespace Info::BotStarRef

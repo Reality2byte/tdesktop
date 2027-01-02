@@ -10,19 +10,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "base/timer_rpl.h"
 #include "base/unixtime.h"
-#include "core/click_handler_types.h"
 #include "data/data_user.h"
 #include "info/bot/starref/info_bot_starref_common.h"
 #include "info/bot/starref/info_bot_starref_join_widget.h"
-#include "info/profile/info_profile_icon.h"
 #include "info/info_controller.h"
 #include "info/info_memento.h"
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "settings/settings_common.h"
+#include "ui/controls/slider_tick_labels.h"
 #include "ui/effects/premium_top_bar.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/continuous_sliders.h"
@@ -32,6 +30,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
+
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -74,11 +73,6 @@ private:
 	void setupDuration();
 	void setupViewExisting();
 	void setupEnd();
-
-	[[nodiscard]] object_ptr<Ui::RpWidget> infoRow(
-		rpl::producer<QString> title,
-		rpl::producer<QString> text,
-		not_null<const style::icon*> icon);
 
 	const not_null<Controller*> _controller;
 	State _state;
@@ -219,7 +213,7 @@ private:
 		updateByValue(value);
 		valueFinished(value);
 	};
-	style::PaletteChanged() | rpl::start_with_next([=] {
+	style::PaletteChanged() | rpl::on_next([=] {
 		updatePalette();
 	}, raw->lifetime());
 	updateByValue(value);
@@ -237,10 +231,10 @@ private:
 	if (state->indexMin > 0) {
 		const auto overlay = Ui::CreateChild<Ui::RpWidget>(slider);
 		overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
-		slider->sizeValue() | rpl::start_with_next([=](QSize size) {
+		slider->sizeValue() | rpl::on_next([=](QSize size) {
 			overlay->setGeometry(0, 0, size.width(), size.height());
 		}, slider->lifetime());
-		overlay->paintRequest() | rpl::start_with_next([=] {
+		overlay->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(overlay);
 			const auto sections = valuesCount - 1;
 			const auto shift = sliderStyle->seekSize.width();
@@ -258,7 +252,7 @@ private:
 		}, overlay->lifetime());
 	}
 
-	raw->widthValue() | rpl::start_with_next([=](int width) {
+	raw->widthValue() | rpl::on_next([=](int width) {
 		labels->resizeToWidth(width);
 		updateByIndex();
 	}, slider->lifetime());
@@ -298,19 +292,25 @@ private:
 			textByValue(valueByIndex(i)),
 			*labelStyle));
 	}
-	labels->widthValue() | rpl::start_with_next([=](int outer) {
+	labels->widthValue() | rpl::on_next([=](int outer) {
 		const auto shift = sliderStyle->seekSize.width() / 2;
 		const auto available = outer - sliderStyle->seekSize.width();
+		auto centers = std::vector<int>();
+		auto widths = std::vector<int>();
 		for (auto i = 0; i != state->labels.size(); ++i) {
-			const auto label = state->labels[i];
-			const auto width = label->width();
-			const auto half = width / 2;
+			const auto width = state->labels[i]->width();
 			const auto progress = (i / float64(valuesCount - 1));
 			const auto left = int(base::SafeRound(progress * available));
-			label->moveToLeft(
-				std::max(std::min(shift + left - half, outer - width), 0),
-				0,
-				outer);
+			centers.push_back(shift + left);
+			widths.push_back(width);
+		}
+		const auto lefts = Ui::LayoutSliderTickLabels(
+			centers,
+			widths,
+			outer,
+			3 * labelStyle->style.font->spacew);
+		for (auto i = 0; i != state->labels.size(); ++i) {
+			state->labels[i]->moveToLeft(lefts[i], 0, outer);
 		}
 	}, slider->lifetime());
 	labels->resize(
@@ -358,7 +358,7 @@ private:
 		updateByValue(value);
 		valueFinished(value);
 	};
-	style::PaletteChanged() | rpl::start_with_next([=] {
+	style::PaletteChanged() | rpl::on_next([=] {
 		updatePalette();
 	}, raw->lifetime());
 	updateByValue(value);
@@ -376,10 +376,10 @@ private:
 	if (state->indexMin > 0) {
 		const auto overlay = Ui::CreateChild<Ui::RpWidget>(slider);
 		overlay->setAttribute(Qt::WA_TransparentForMouseEvents);
-		slider->sizeValue() | rpl::start_with_next([=](QSize size) {
+		slider->sizeValue() | rpl::on_next([=](QSize size) {
 			overlay->setGeometry(0, 0, size.width(), size.height());
 		}, slider->lifetime());
-		overlay->paintRequest() | rpl::start_with_next([=] {
+		overlay->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(overlay);
 
 			const auto sections = valuesCount - 1;
@@ -417,7 +417,7 @@ private:
 		}, overlay->lifetime());
 	}
 
-	raw->widthValue() | rpl::start_with_next([=](int width) {
+	raw->widthValue() | rpl::on_next([=](int width) {
 		labels->resizeToWidth(width);
 		updateByIndex();
 	}, slider->lifetime());
@@ -449,10 +449,11 @@ private:
 		rpl::single(QString()),
 		st::starrefBottomButton);
 	const auto raw = result.data();
+	raw->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
 	rpl::combine(
 		parent->widthValue(),
 		raw->widthValue()
-	) | rpl::start_with_next([=](int outer, int inner) {
+	) | rpl::on_next([=](int outer, int inner) {
 		const auto padding = st::starrefButtonMargin;
 		const auto added = padding.left() + padding.right();
 		if (outer > added && outer - added != inner) {
@@ -487,7 +488,7 @@ private:
 		raw->widthValue(),
 		state->label->widthValue(),
 		state->sublabel->widthValue()
-	) | rpl::start_with_next([=](int outer, int label, int sublabel) {
+	) | rpl::on_next([=](int outer, int label, int sublabel) {
 		if (sublabel > 0) {
 			state->label->moveToLeft(
 				(outer - label) / 2,
@@ -513,7 +514,7 @@ private:
 	};
 	updatePalette();
 	style::PaletteChanged(
-	) | rpl::start_with_next(updatePalette, raw->lifetime());
+	) | rpl::on_next(updatePalette, raw->lifetime());
 
 	state->update = [=] {
 		const auto set = [&](
@@ -532,7 +533,7 @@ private:
 			if (!state->lockedLifetime) {
 				state->lockedLifetime = base::timer_each(
 					100
-				) | rpl::start_with_next([=] {
+				) | rpl::on_next([=] {
 					state->update();
 				});
 				set(
@@ -600,17 +601,20 @@ void InnerWidget::prepare() {
 void InnerWidget::setupInfo() {
 	AddSkip(_container, st::defaultVerticalListSkip * 2);
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_share_title(),
 		tr::lng_star_ref_share_about(),
 		&st::menuIconStarRefShare));
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_launch_title(),
 		tr::lng_star_ref_launch_about(),
 		&st::menuIconChannel));
 
-	_container->add(infoRow(
+	_container->add(MakeInfoRow(
+		_container,
 		tr::lng_star_ref_let_title(),
 		tr::lng_star_ref_let_about(),
 		&st::menuIconStarRefLink));
@@ -708,7 +712,7 @@ void InnerWidget::setupDuration() {
 			label,
 			_state.exists),
 		st::boxRowPadding);
-	_state.program.durationMonths = durationMonths;
+	setDurationMonths(durationMonths);
 
 	Ui::AddSkip(_container, st::defaultVerticalListSkip * 2);
 	Ui::AddDividerText(_container, tr::lng_star_ref_duration_about());
@@ -738,7 +742,7 @@ void InnerWidget::setupEnd() {
 		tr::lng_star_ref_end(),
 		st::settingsAttentionButton));
 	end->setClickedCallback([=] {
-		const auto weak = Ui::MakeWeak(this);
+		const auto weak = base::make_weak(this);
 		const auto window = _controller->parentController();
 		const auto sent = std::make_shared<bool>();
 		window->show(ConfirmEndBox([=] {
@@ -751,13 +755,13 @@ void InnerWidget::setupEnd() {
 				*sent = false;
 				if (!success) {
 					return;
-				} else if ([[maybe_unused]] const auto strong = weak.data()) {
+				} else if ([[maybe_unused]] const auto strong = weak.get()) {
 					_controller->showBackFromStack();
 					window->showToast({
 						.title = tr::lng_star_ref_ended_title(tr::now),
 						.text = tr::lng_star_ref_ended_text(
 							tr::now,
-							Ui::Text::RichLangValue),
+							tr::rich),
 						.duration = Ui::Toast::kDefaultDuration * 3,
 					});
 				}
@@ -766,33 +770,6 @@ void InnerWidget::setupEnd() {
 	});
 	Ui::AddSkip(_container);
 	Ui::AddDivider(_container);
-}
-
-object_ptr<Ui::RpWidget> InnerWidget::infoRow(
-		rpl::producer<QString> title,
-		rpl::producer<QString> text,
-		not_null<const style::icon*> icon) {
-	auto result = object_ptr<Ui::VerticalLayout>(_container);
-	const auto raw = result.data();
-
-	raw->add(
-		object_ptr<Ui::FlatLabel>(
-			raw,
-			std::move(title) | Ui::Text::ToBold(),
-			st::defaultFlatLabel),
-		st::settingsPremiumRowTitlePadding);
-	raw->add(
-		object_ptr<Ui::FlatLabel>(
-			raw,
-			std::move(text),
-			st::boxDividerLabel),
-		st::settingsPremiumRowAboutPadding);
-	object_ptr<Info::Profile::FloatingIcon>(
-		raw,
-		*icon,
-		st::starrefInfoIconPosition);
-
-	return result;
 }
 
 not_null<PeerData*> InnerWidget::peer() const {
@@ -902,45 +879,22 @@ void Widget::restoreState(not_null<Memento*> memento) {
 
 std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 	auto title = tr::lng_star_ref_title();
-	auto about = tr::lng_star_ref_about() | Ui::Text::ToWithEntities();
 
 	const auto controller = this->controller();
-	const auto weak = base::make_weak(controller->parentController());
-	const auto clickContextOther = [=] {
-		return QVariant::fromValue(ClickHandlerContext{
-			.sessionWindow = weak,
-			.botStartAutoSubmit = true,
-		});
+	const auto updateTopSkip = [=](int height) {
+		setPaintPadding({ 0, height, 0, 0 });
+		setScrollTopSkip(height);
 	};
-	auto result = std::make_unique<Ui::Premium::TopBar>(
+	auto result = MakeTopBar(
 		this,
-		st::starrefCover,
-		Ui::Premium::TopBarDescriptor{
-			.clickContextOther = clickContextOther,
-			.logo = u"affiliate"_q,
-			.title = std::move(title),
-			.about = std::move(about),
-			.light = true,
-		});
+		controller,
+		std::move(title),
+		tr::lng_star_ref_about(tr::marked),
+		updateTopSkip);
 	const auto raw = result.get();
 
 	controller->wrapValue(
-	) | rpl::start_with_next([=](Info::Wrap wrap) {
-		raw->setRoundEdges(wrap == Info::Wrap::Layer);
-	}, raw->lifetime());
-
-	const auto baseHeight = st::starrefCoverHeight;
-	raw->resize(width(), baseHeight);
-
-	raw->additionalHeight(
-	) | rpl::start_with_next([=](int additionalHeight) {
-		raw->setMaximumHeight(baseHeight + additionalHeight);
-		raw->setMinimumHeight(baseHeight + additionalHeight);
-		setPaintPadding({ 0, raw->height(), 0, 0 });
-	}, raw->lifetime());
-
-	controller->wrapValue(
-	) | rpl::start_with_next([=](Info::Wrap wrap) {
+	) | rpl::on_next([=](Info::Wrap wrap) {
 		const auto isLayer = (wrap == Info::Wrap::Layer);
 		_back = base::make_unique_q<Ui::FadeWrap<Ui::IconButton>>(
 			raw,
@@ -952,13 +906,13 @@ std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 			st::infoTopBarScale);
 		_back->setDuration(0);
 		_back->toggleOn(isLayer
-			? _backEnabled.value() | rpl::type_erased()
+			? _backEnabled.value() | rpl::type_erased
 			: rpl::single(true));
 		_back->entity()->addClickHandler([=] {
 			controller->showBackFromStack();
 		});
 		_back->toggledValue(
-		) | rpl::start_with_next([=](bool toggled) {
+		) | rpl::on_next([=](bool toggled) {
 			const auto &st = isLayer ? st::infoLayerTopBar : st::infoTopBar;
 			raw->setTextPosition(
 				toggled ? st.back.width : st.titlePosition.x(),
@@ -976,16 +930,16 @@ std::unique_ptr<Ui::Premium::TopBarAbstract> Widget::setupTop() {
 				controller->parentController()->hideSpecialLayer();
 			});
 			raw->widthValue(
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				_close->moveToRight(0, 0);
 			}, _close->lifetime());
 		}
 	}, raw->lifetime());
 
 	raw->move(0, 0);
-	widthValue() | rpl::start_with_next([=](int width) {
+	widthValue() | rpl::on_next([=](int width) {
 		raw->resizeToWidth(width);
-		setScrollTopSkip(raw->height());
+		updateTopSkip(raw->height());
 	}, raw->lifetime());
 
 	return result;
@@ -1008,12 +962,12 @@ std::unique_ptr<Ui::RpWidget> Widget::setupBottom() {
 				: tr::lng_star_ref_start_info)(
 					lt_terms,
 					tr::lng_star_ref_button_link(
-					) | Ui::Text::ToLink(tr::lng_star_ref_tos_url(tr::now)),
-					Ui::Text::WithEntities),
+						tr::url(tr::lng_star_ref_tos_url(tr::now))),
+					tr::marked),
 			st::boxDividerLabel),
 		QMargins(margins.left(), 0, margins.right(), 0));
 	save->setClickedCallback([=] {
-		const auto weak = Ui::MakeWeak(this);
+		const auto weak = base::make_weak(this);
 		const auto user = _state->user;
 		const auto program = _state->program;
 		const auto show = controller()->uiShow();
@@ -1032,21 +986,21 @@ std::unique_ptr<Ui::RpWidget> Widget::setupBottom() {
 						? tr::lng_star_ref_updated_text
 						: tr::lng_star_ref_created_text)(
 							tr::now,
-							Ui::Text::RichLangValue),
+							tr::rich),
 					.duration = Ui::Toast::kDefaultDuration * 3,
 				});
 			});
 		});
 	});
 
-	widthValue() | rpl::start_with_next([=](int width) {
+	widthValue() | rpl::on_next([=](int width) {
 		raw->resizeToWidth(width);
 	}, raw->lifetime());
 
 	rpl::combine(
 		raw->heightValue(),
 		heightValue()
-	) | rpl::start_with_next([=](int height, int fullHeight) {
+	) | rpl::on_next([=](int height, int fullHeight) {
 		setScrollBottomSkip(height);
 		raw->move(0, fullHeight - height);
 	}, raw->lifetime());

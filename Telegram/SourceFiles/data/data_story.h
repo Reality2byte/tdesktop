@@ -21,6 +21,7 @@ class Session;
 
 namespace Data {
 
+class GroupCall;
 class Session;
 class Thread;
 class MediaPreload;
@@ -38,6 +39,7 @@ struct StoryIdDates {
 	StoryId id = 0;
 	TimeId date = 0;
 	TimeId expires = 0;
+	bool videoStream = false;
 
 	[[nodiscard]] bool valid() const {
 		return id != 0;
@@ -54,7 +56,8 @@ struct StoryMedia {
 	std::variant<
 		v::null_t,
 		not_null<PhotoData*>,
-		not_null<DocumentData*>> data;
+		not_null<DocumentData*>,
+		std::shared_ptr<GroupCall>> data;
 
 	friend inline bool operator==(StoryMedia, StoryMedia) = default;
 };
@@ -89,11 +92,16 @@ struct StoryArea {
 		const StoryArea &) = default;
 };
 
+[[nodiscard]] StoryArea ParseArea(const MTPMediaAreaCoordinates &area);
+[[nodiscard]] MTPMediaAreaCoordinates SerializeArea(const StoryArea &area);
+
 struct StoryLocation {
 	StoryArea area;
 	Data::LocationPoint point;
 	QString title;
 	QString address;
+	QString countryIso2;
+	QString city;
 	QString provider;
 	QString venueId;
 	QString venueType;
@@ -170,6 +178,8 @@ public:
 	[[nodiscard]] const StoryMedia &media() const;
 	[[nodiscard]] PhotoData *photo() const;
 	[[nodiscard]] DocumentData *document() const;
+	[[nodiscard]] DocumentData *music() const;
+	[[nodiscard]] const std::shared_ptr<GroupCall> &call() const;
 
 	[[nodiscard]] bool hasReplyPreview() const;
 	[[nodiscard]] Image *replyPreview() const;
@@ -181,6 +191,10 @@ public:
 	void setInProfile(bool value);
 	[[nodiscard]] bool inProfile() const;
 	[[nodiscard]] StoryPrivacy privacy() const;
+	[[nodiscard]] auto privacyAllowed() const
+		-> const std::vector<not_null<PeerData*>> &;
+	[[nodiscard]] auto privacyDisallowed() const
+		-> const std::vector<not_null<PeerData*>> &;
 	[[nodiscard]] bool forbidsForward() const;
 	[[nodiscard]] bool edited() const;
 	[[nodiscard]] bool out() const;
@@ -237,6 +251,9 @@ public:
 	[[nodiscard]] QString repostSourceName() const;
 	[[nodiscard]] StoryId repostSourceId() const;
 
+	[[nodiscard]] const base::flat_set<int> &albumIds() const;
+	void setAlbumIds(base::flat_set<int> ids);
+
 	[[nodiscard]] PeerData *fromPeer() const;
 
 private:
@@ -265,11 +282,15 @@ private:
 	PeerData * const _repostSourcePeer = nullptr;
 	const QString _repostSourceName;
 	const StoryId _repostSourceId = 0;
+	base::flat_set<int> _albumIds;
 	PeerData * const _fromPeer = nullptr;
 	Data::ReactionId _sentReactionId;
 	StoryMedia _media;
 	TextWithEntities _caption;
+	DocumentData *_music = nullptr;
 	std::vector<not_null<PeerData*>> _recentViewers;
+	std::vector<not_null<PeerData*>> _privacyAllowed;
+	std::vector<not_null<PeerData*>> _privacyDisallowed;
 	std::vector<StoryLocation> _locations;
 	std::vector<SuggestedReaction> _suggestedReactions;
 	std::vector<ChannelPost> _channelPosts;
@@ -306,6 +327,17 @@ private:
 
 	std::unique_ptr<MediaPreload> _task;
 
+};
+
+struct StoryAlbum {
+	int id = 0;
+	QString title;
+	PhotoData *iconPhoto = nullptr;
+	DocumentData *iconVideo = nullptr;
+
+	friend inline bool operator==(
+		const StoryAlbum &,
+		const StoryAlbum &) = default;
 };
 
 } // namespace Data

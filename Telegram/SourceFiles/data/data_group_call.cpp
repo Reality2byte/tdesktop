@@ -7,17 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_group_call.h"
 
+#include "apiwrap.h"
 #include "base/unixtime.h"
-#include "data/data_channel.h"
-#include "data/data_chat.h"
-#include "data/data_changes.h"
-#include "data/data_session.h"
-#include "main/main_session.h"
-#include "calls/calls_instance.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
+#include "calls/calls_instance.h"
 #include "core/application.h"
-#include "apiwrap.h"
+#include "data/data_changes.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "main/main_session.h"
 
 namespace Data {
 namespace {
@@ -49,29 +50,23 @@ const std::string &GroupCallParticipant::screenEndpoint() const {
 	return GetScreenEndpoint(videoParams);
 }
 
-bool GroupCallParticipant::cameraPaused() const {
-	return IsCameraPaused(videoParams);
-}
-
-bool GroupCallParticipant::screenPaused() const {
-	return IsScreenPaused(videoParams);
-}
-
 GroupCall::GroupCall(
 	not_null<PeerData*> peer,
 	CallId id,
 	uint64 accessHash,
 	TimeId scheduleDate,
 	bool rtmp,
-	bool conference)
+	GroupCallOrigin origin)
 : _id(id)
 , _accessHash(accessHash)
 , _peer(peer)
 , _reloadByQueuedUpdatesTimer([=] { reload(); })
 , _speakingByActiveFinishTimer([=] { checkFinishSpeakingByActive(); })
 , _scheduleDate(scheduleDate)
+, _savedSendAs(peer->session().user())
 , _rtmp(rtmp)
-, _conference(conference)
+, _conference(origin == GroupCallOrigin::Conference)
+, _videoStream(origin == GroupCallOrigin::VideoStream)
 , _listenersHidden(rtmp) {
 	if (_conference) {
 		session().data().registerGroupCall(this);
@@ -81,7 +76,7 @@ GroupCall::GroupCall(
 			return !update.now
 				&& !update.was->peer->isSelf()
 				&& !_participantsWithAccess.current().empty();
-		}) | rpl::start_with_next([=](const ParticipantUpdate &update) {
+		}) | rpl::on_next([=](const ParticipantUpdate &update) {
 			if (const auto id = peerToUser(update.was->peer->id)) {
 				if (_participantsWithAccess.current().contains(id)) {
 					_staleParticipantIds.fire({ id });
@@ -92,18 +87,20 @@ GroupCall::GroupCall(
 		_participantsWithAccess.changes(
 		) | rpl::filter([=](const base::flat_set<UserId> &list) {
 			return !list.empty();
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			if (_allParticipantsLoaded) {
 				checkStaleParticipants();
 			} else {
 				requestParticipants();
 			}
 		}, _checkStaleLifetime);
+	} else if (_videoStream) {
+		session().data().registerGroupCall(this);
 	}
 }
 
 GroupCall::~GroupCall() {
-	if (_conference) {
+	if (_conference || _videoStream) {
 		session().data().unregisterGroupCall(this);
 	}
 	api().request(_unknownParticipantPeersRequestId).cancel();
@@ -120,11 +117,27 @@ CallId GroupCall::id() const {
 }
 
 bool GroupCall::loaded() const {
-	return _version > 0;
+	return _loaded.current();
+}
+
+rpl::producer<bool> GroupCall::loadedValue() const {
+	return _loaded.value();
 }
 
 bool GroupCall::rtmp() const {
 	return _rtmp;
+}
+
+GroupCallOrigin GroupCall::origin() const {
+	return _conference
+		? GroupCallOrigin::Conference
+		: _videoStream
+		? GroupCallOrigin::VideoStream
+		: GroupCallOrigin::Group;
+}
+
+bool GroupCall::creator() const {
+	return _creator;
 }
 
 bool GroupCall::canManage() const {
@@ -195,6 +208,7 @@ void GroupCall::requestParticipants() {
 			finishParticipantsSliceRequest();
 			if (reloaded) {
 				_participantsReloaded.fire({});
+				runReloadCallbacks(true);
 			}
 		});
 	}).fail([=] {
@@ -205,6 +219,7 @@ void GroupCall::requestParticipants() {
 		finishParticipantsSliceRequest();
 		if (reloaded) {
 			_participantsReloaded.fire({});
+			runReloadCallbacks(true);
 		}
 	}).send();
 }
@@ -247,6 +262,12 @@ bool GroupCall::processSavedFullCall() {
 	_reloadLastFinished = crl::now();
 	processFullCallFields(*base::take(_savedFull));
 	return true;
+}
+
+void GroupCall::runReloadCallbacks(bool success) {
+	for (const auto &callback : base::take(_reloadCallbacks)) {
+		callback(success);
+	}
 }
 
 void GroupCall::finishParticipantsSliceRequest() {
@@ -362,11 +383,6 @@ void GroupCall::setParticipantsWithAccess(base::flat_set<UserId> list) {
 	}
 }
 
-auto GroupCall::participantsWithAccessCurrent() const
--> const base::flat_set<UserId> & {
-	return _participantsWithAccess.current();
-}
-
 auto GroupCall::participantsWithAccessValue() const
 -> rpl::producer<base::flat_set<UserId>> {
 	return _participantsWithAccess.value();
@@ -450,10 +466,8 @@ void GroupCall::discard(const MTPDgroupCallDiscarded &data) {
 	Core::App().calls().applyGroupCallUpdateChecked(
 		&peer->session(),
 		MTP_updateGroupCall(
-			MTP_flags(MTPDupdateGroupCall::Flag::f_chat_id),
-			MTP_long(peer->isChat()
-				? peerToChat(peer->id).bare
-				: peerToChannel(peer->id).bare),
+			MTP_flags(MTPDupdateGroupCall::Flag::f_peer),
+			peerToMTP(peer->id),
 			MTP_groupCallDiscarded(
 				data.vid(),
 				data.vaccess_hash(),
@@ -490,6 +504,7 @@ void GroupCall::processFullCallFields(const MTPphone_GroupCall &call) {
 }
 
 void GroupCall::processFullCall(const MTPphone_GroupCall &call) {
+	_reloadLastFinished = crl::now();
 	processFullCallUsersChats(call);
 	processFullCallFields(call);
 	finishParticipantsSliceRequest();
@@ -501,6 +516,7 @@ void GroupCall::applyCallFields(const MTPDgroupCall &data) {
 		"Set from groupCall %1 -> %2"
 		).arg(_version
 		).arg(data.vversion().v));
+	const auto initial = !_version;
 	_version = data.vversion().v;
 	if (!_version) {
 		LOG(("API Error: Got zero version in groupCall."));
@@ -509,8 +525,21 @@ void GroupCall::applyCallFields(const MTPDgroupCall &data) {
 	_rtmp = data.is_rtmp_stream();
 	_creator = data.is_creator();
 	_listenersHidden = data.is_listeners_hidden();
-	_joinMuted = data.is_join_muted();
-	_canChangeJoinMuted = data.is_can_change_join_muted();
+	if (data.is_conference()) {
+		_canChangeJoinMuted = false;
+		_joinMuted = false;
+		const auto enabled = data.is_messages_enabled();
+		_canChangeMessagesEnabled = enabled;
+		if (!enabled || initial) {
+			_messagesEnabled = enabled;
+		}
+	} else {
+		_canChangeJoinMuted = data.is_can_change_join_muted();
+		_joinMuted = data.is_join_muted();
+		_canChangeMessagesEnabled = data.is_can_change_messages_enabled();
+		_messagesEnabled = data.is_messages_enabled();
+	}
+	_messagesMinPrice = data.vsend_paid_messages_stars().value_or_empty();
 	_joinedToTop = !data.is_join_date_asc();
 	setServerParticipantsCount(data.vparticipants_count().v);
 	changePeerEmptyCallFlag();
@@ -520,11 +549,18 @@ void GroupCall::applyCallFields(const MTPDgroupCall &data) {
 		_recordStartDate = data.vrecord_start_date().value_or_empty();
 	}
 	_scheduleDate = data.vschedule_date().value_or_empty();
+	if (const auto streamDcId = data.vstream_dc_id()) {
+		_streamDcId = MTP::BareDcId(streamDcId->v);
+	}
 	_scheduleStartSubscribed = data.is_schedule_start_subscribed();
 	_unmutedVideoLimit = data.vunmuted_video_limit().v;
 	_allParticipantsLoaded
 		= (_serverParticipantsCount == _participants.size());
 	_conferenceInviteLink = qs(data.vinvite_link().value_or_empty());
+	if (const auto as = data.vdefault_send_as()) {
+		_savedSendAs = _peer->owner().peer(peerFromMTP(*as));
+	}
+	_loaded = true;
 }
 
 void GroupCall::applyLocalUpdate(
@@ -619,8 +655,13 @@ void GroupCall::reloadIfStale() {
 	}
 }
 
-void GroupCall::reload() {
-	if (_reloadRequestId || _applyingQueuedUpdates) {
+void GroupCall::reload(Fn<void(bool)> done) {
+	if (!_reloadRequestId && _applyingQueuedUpdates) {
+		return;
+	} else if (done) {
+		_reloadCallbacks.push_back(std::move(done));
+	}
+	if (_reloadRequestId) {
 		return;
 	}
 	api().request(base::take(_participantsRequestId)).cancel();
@@ -648,11 +689,12 @@ void GroupCall::reload() {
 			return;
 		}
 		_reloadRequestId = 0;
-		_reloadLastFinished = crl::now();
 		processFullCall(result);
+		runReloadCallbacks(true);
 	}).fail([=] {
 		_reloadRequestId = 0;
 		_reloadLastFinished = crl::now();
+		runReloadCallbacks(false);
 	}).send();
 }
 
@@ -934,7 +976,7 @@ void GroupCall::checkFinishSpeakingByActive() {
 			++i;
 		}
 	}
-	for (const auto participantPeer : stop) {
+	for (const auto &participantPeer : stop) {
 		const auto participant = findParticipant(participantPeer);
 		Assert(participant != nullptr);
 		if (participant->speaking) {
@@ -1023,7 +1065,8 @@ void GroupCall::requestUnknownParticipants() {
 		_unknownParticipantPeersRequestId = 0;
 		const auto now = crl::now();
 		for (const auto &[ssrc, when] : ssrcs) {
-			if (when.voice || when.anything) {
+			if ((when.voice || when.anything)
+				&& _participantPeerByAudioSsrc.contains(ssrc)) {
 				applyLastSpoke(ssrc, when, now);
 			}
 			_unknownSpokenSsrcs.remove(ssrc);
@@ -1098,8 +1141,20 @@ bool GroupCall::joinedToTop() const {
 	return _joinedToTop;
 }
 
+void GroupCall::setMessagesEnabledLocally(bool enabled) {
+	_messagesEnabled = enabled;
+}
+
 ApiWrap &GroupCall::api() const {
 	return session().api();
+}
+
+void GroupCall::saveSendAs(not_null<PeerData*> peer) {
+	_savedSendAs = peer;
+	api().request(MTPphone_SaveDefaultSendAs(
+		input(),
+		peer->input()
+	)).send();
 }
 
 } // namespace Data

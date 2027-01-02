@@ -36,6 +36,12 @@ void test(not_null<Ui::RpWindow*> window, not_null<Ui::RpWidget*> widget);
 };
 
 class App final : public QApplication, public QAbstractNativeEventFilter {
+private:
+	auto createEventNestingLevel() {
+		incrementEventNestingLevel();
+		return gsl::finally([=] { decrementEventNestingLevel(); });
+	}
+
 public:
 	using QApplication::QApplication;
 
@@ -56,23 +62,17 @@ private:
 		FnMut<void()> callable;
 	};
 
-	auto createEventNestingLevel() {
-		incrementEventNestingLevel();
-		return gsl::finally([=] { decrementEventNestingLevel(); });
-	}
-
 	void checkForEmptyLoopNestingLevel();
 	void processPostponedCalls(int level);
 	void incrementEventNestingLevel();
 	void decrementEventNestingLevel();
 	void registerEnterFromEventLoop();
 
-	bool notifyOrInvoke(QObject *receiver, QEvent *e);
 	bool notify(QObject *receiver, QEvent *e) override;
 	bool nativeEventFilter(
 		const QByteArray &eventType,
 		void *message,
-		native_event_filter_result *result) override;
+		qintptr *result) override;
 
 	rpl::event_stream<> _widgetUpdateRequests;
 	Qt::HANDLE _mainThreadId = QThread::currentThreadId();
@@ -103,8 +103,14 @@ public:
 	void registerLeaveSubscription(not_null<QWidget*> widget);
 	void unregisterLeaveSubscription(not_null<QWidget*> widget);
 	QString emojiCacheFolder();
+	QString fontsCacheFolder();
 	QString openglCheckFilePath();
 	QString angleBackendFilePath();
+	void touchCounterIncrement();
+	int touchCounterNow();
+
+private:
+	int _touchCounter = 0;
 };
 
 } // namespace Test

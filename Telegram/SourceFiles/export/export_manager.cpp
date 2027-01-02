@@ -12,8 +12,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "main/main_session.h"
 #include "main/main_account.h"
-#include "ui/layers/box_content.h"
-#include "base/unixtime.h"
 
 namespace Export {
 
@@ -22,33 +20,55 @@ Manager::Manager() = default;
 Manager::~Manager() = default;
 
 void Manager::start(not_null<PeerData*> peer) {
-	start(&peer->session(), peer->input);
+	start(&peer->session(), peer->input());
+}
+
+void Manager::startTopic(
+		not_null<PeerData*> peer,
+		MsgId topicRootId,
+		const QString &topicTitle) {
+	start(&peer->session(), peer->input(), topicRootId.bare, topicTitle);
 }
 
 void Manager::start(
 		not_null<Main::Session*> session,
-		const MTPInputPeer &singlePeer) {
+		const MTPInputPeer &singlePeer,
+		int32 topicRootId,
+		const QString &topicTitle) {
 	if (_panel) {
 		_panel->activatePanel();
 		return;
 	}
-	_controller = std::make_unique<Controller>(
-		&session->mtp(),
-		singlePeer);
+	if (topicRootId && singlePeer.type() != mtpc_inputPeerChannel) {
+		return;
+	}
+	_controller = topicRootId
+		? std::make_unique<Controller>(
+			&session->mtp(),
+			singlePeer,
+			topicRootId,
+			peerFromChannel(
+				singlePeer.c_inputPeerChannel().vchannel_id()).value,
+			topicTitle)
+		: std::make_unique<Controller>(&session->mtp(), singlePeer);
+	setupPanel(session);
+}
+
+void Manager::setupPanel(not_null<Main::Session*> session) {
 	_panel = std::make_unique<View::PanelController>(
 		session,
 		_controller.get());
 	session->account().sessionChanges(
 	) | rpl::filter([=](Main::Session *value) {
 		return (value != session);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		stop();
 	}, _panel->lifetime());
 
 	_viewChanges.fire(_panel.get());
 
 	_panel->stopRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		LOG(("Export Info: Stop requested."));
 		stop();
 	}, _controller->lifetime());

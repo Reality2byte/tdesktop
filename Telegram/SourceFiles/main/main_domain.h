@@ -12,12 +12,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 namespace Storage {
 class Domain;
+class PasscodeDerivation;
 enum class StartResult : uchar;
 } // namespace Storage
 
 namespace MTP {
 enum class Environment : uchar;
 } // namespace MTP
+
+namespace Wallet {
+class VaultRuntime;
+} // namespace Wallet
 
 namespace Main {
 
@@ -39,7 +44,29 @@ public:
 
 	[[nodiscard]] bool started() const;
 	[[nodiscard]] Storage::StartResult start(const QByteArray &passcode);
+
+	// One passcode attempt at a time for the whole application: while the
+	// derivation runs on a worker this returns true, and every further call
+	// answers false without starting anything or ever invoking its done.
+	// The verdict is applied here on the main thread - a cold attempt starts
+	// the domain, a warm one only checks the passcode - and done(correct)
+	// runs last. An attempt whose started-ness changed underneath it (the
+	// lock screen's Log out started the domain from scratch, or finish() ran
+	// during shutdown) applies nothing and reports the passcode incorrect.
+	// An attempt answered while the application is quitting applies nothing
+	// and drops its done as well: finish() leaves a cold domain as unstarted
+	// as it found it, so started-ness alone cannot tell a quitting cold
+	// attempt from one that should start every account. An attempt that
+	// outlives the domain is dropped together with its done.
+	[[nodiscard]] bool tryPasscode(
+		const QByteArray &passcode,
+		Fn<void(bool correct)> done);
+
 	void resetWithForgottenPasscode();
+	[[nodiscard]] bool postponeForLogout(Fn<void()> callback);
+	[[nodiscard]] bool resetting() const {
+		return _resetting;
+	}
 	void finish();
 
 	[[nodiscard]] int maxAccounts() const;
@@ -49,12 +76,15 @@ public:
 		return *_local;
 	}
 
+	[[nodiscard]] Wallet::VaultRuntime &walletKeyring();
+
 	[[nodiscard]] auto accounts() const
 		-> const std::vector<AccountWithIndex> &;
 	[[nodiscard]] std::vector<not_null<Account*>> orderedAccounts() const;
 	[[nodiscard]] rpl::producer<Account*> activeValue() const;
 	[[nodiscard]] rpl::producer<> accountsChanges() const;
 	[[nodiscard]] Account *maybeLastOrSomeAuthedAccount();
+	[[nodiscard]] Account *maybeProductionAccount() const;
 	[[nodiscard]] int accountsAuthedCount() const;
 
 	// Expects(started());
@@ -69,10 +99,12 @@ public:
 	[[nodiscard]] rpl::producer<> unreadBadgeChanges() const;
 	void notifyUnreadBadgeChanged();
 
-	[[nodiscard]] not_null<Main::Account*> add(MTP::Environment environment);
 	void maybeActivate(not_null<Main::Account*> account);
 	void activate(not_null<Main::Account*> account);
 	void addActivated(MTP::Environment environment, bool newWindow = false);
+
+	// Drops session-less accounts that have no window open for them.
+	void removeRedundantAccounts();
 
 	// Interface for Storage::Domain.
 	void accountAddedInStorage(AccountWithIndex accountWithIndex);
@@ -80,10 +112,20 @@ public:
 	[[nodiscard]] int activeForStorage() const;
 
 private:
+	[[nodiscard]] Storage::StartResult startWith(
+		Storage::PasscodeDerivation derived);
 	void activateAfterStarting();
+	[[nodiscard]] not_null<Main::Account*> add(MTP::Environment environment);
 	void closeAccountWindows(not_null<Main::Account*> account);
+
+	friend class Account;
+	void beginLogoutFlush();
+	void finishLogoutFlush();
 	bool removePasscodeIfEmpty();
-	void removeRedundantAccounts();
+	[[nodiscard]] bool passcodeRemovalAuthorized() const;
+	void clearPasscodeAfterLastLogout(Fn<void()> close = nullptr);
+	void reportFailedPasscodeClear();
+
 	void watchSession(not_null<Account*> account);
 	void scheduleWriteAccounts();
 	void checkForLastProductionConfig(not_null<Main::Account*> account);
@@ -94,6 +136,7 @@ private:
 	const QString _dataName;
 	const std::unique_ptr<Storage::Domain> _local;
 
+	std::shared_ptr<Wallet::VaultRuntime> _walletKeyring;
 	std::vector<AccountWithIndex> _accounts;
 	rpl::event_stream<> _accountsChanges;
 	rpl::variable<Account*> _active = nullptr;
@@ -107,6 +150,11 @@ private:
 	int _unreadBadge = 0;
 	bool _unreadBadgeMuted = true;
 	bool _unreadBadgeUpdateScheduled = false;
+	void resumeReset();
+	int _logoutFlushes = 0;
+	rpl::event_stream<> _profileReady;
+	bool _resetting = false;
+	bool _passcodeDeriving = false;
 
 	rpl::variable<int> _lastMaxAccounts;
 

@@ -19,6 +19,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/vertical_layout.h"
 #include "ui/painter.h"
 #include "ui/vertical_list.h"
+
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_settings.h"
@@ -66,7 +67,7 @@ LayoutButton::LayoutButton(
 			_activeAnimation.value(_active ? 1. : 0.));
 	};
 	const auto iconSize = st::topicsLayoutButtonIconSize;
-	auto [iconWidget, iconAnimate] = Settings::CreateLottieIcon(
+	auto [iconWidget, iconAnimate, iconAnimating] = Settings::CreateLottieIcon(
 		this,
 		{
 			.name = (type == LayoutType::Tabs
@@ -83,7 +84,7 @@ LayoutButton::LayoutButton(
 		group->setValue(type);
 		iconAnimate(anim::repeat::once);
 	});
-	group->value() | rpl::start_with_next([=](LayoutType value) {
+	group->value() | rpl::on_next([=](LayoutType value) {
 		const auto active = (value == type);
 		_text.setTextColorOverride(active
 			? st::windowFgActive->c
@@ -99,7 +100,7 @@ LayoutButton::LayoutButton(
 		}, _active ? 0. : 1., _active ? 0. : 1., st::fadeWrapDuration);
 	}, lifetime());
 
-	_text.paintRequest() | rpl::start_with_next([=](QRect clip) {
+	_text.paintRequest() | rpl::on_next([=](QRect clip) {
 		if (_active) {
 			auto p = QPainter(&_text);
 			auto hq = PainterHighQualityEnabler(p);
@@ -154,7 +155,7 @@ void ToggleTopicsBox(
 		.lottieMargins = st::settingsFilterIconPadding,
 		.showFinished = box->showFinishes(),
 		.about = tr::lng_edit_topics_about(
-			Ui::Text::RichLangValue
+			tr::rich
 		),
 		.aboutMargins = st::settingsFilterDividerLabelPadding,
 	});
@@ -197,7 +198,7 @@ void ToggleTopicsBox(
 		group);
 
 	buttons->resize(container->width(), tabsButton->height());
-	buttons->widthValue() | rpl::start_with_next([=](int outer) {
+	buttons->widthValue() | rpl::on_next([=](int outer) {
 		const auto skip = st::boxRowPadding.left() - st::boxRadius;
 		tabsButton->moveToLeft(skip, 0, outer);
 		listButton->moveToRight(skip, 0, outer);
@@ -205,11 +206,11 @@ void ToggleTopicsBox(
 
 	Ui::AddDividerText(
 		layout,
-		tr::lng_edit_topics_layout_about(Ui::Text::RichLangValue));
+		tr::lng_edit_topics_layout_about(tr::rich));
 
 	layoutWrap->toggle(enabled, anim::type::instant);
 	toggle->toggledChanges(
-	) | rpl::start_with_next([=](bool checked) {
+	) | rpl::on_next([=](bool checked) {
 		layoutWrap->toggle(checked, anim::type::normal);
 	}, layoutWrap->lifetime());
 

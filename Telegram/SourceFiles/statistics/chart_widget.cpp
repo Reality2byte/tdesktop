@@ -9,22 +9,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/qt/qt_key_modifiers.h"
 #include "lang/lang_keys.h"
-#include "statistics/chart_lines_filter_controller.h"
-#include "statistics/statistics_format_values.h"
 #include "statistics/view/abstract_chart_view.h"
 #include "statistics/view/chart_view_factory.h"
 #include "statistics/view/stack_chart_common.h"
 #include "statistics/widgets/chart_header_widget.h"
 #include "statistics/widgets/chart_lines_filter_widget.h"
 #include "statistics/widgets/point_details_widget.h"
-#include "ui/abstract_button.h"
+#include "statistics/chart_lines_filter_controller.h"
+#include "statistics/statistics_format_values.h"
 #include "ui/effects/animation_value_f.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/effects/show_animation.h"
 #include "ui/image/image_prepare.h"
+#include "ui/widgets/buttons.h"
+#include "ui/abstract_button.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
-#include "ui/widgets/buttons.h"
+
 #include "styles/style_layers.h"
 #include "styles/style_statistics.h"
 
@@ -35,7 +36,7 @@ namespace {
 constexpr auto kHeightLimitsUpdateTimeout = crl::time(320);
 
 inline float64 InterpolationRatio(float64 from, float64 to, float64 result) {
-	return (result - from) / (to - from);
+	return (from == to) ? 0.5 : (result - from) / (to - from);
 };
 
 void FillLineColorsByKey(Data::StatisticalChart &chartData) {
@@ -121,13 +122,7 @@ void PaintBottomLine(
 			start--;
 		}
 
-		auto end = endXIndex - captionIndicesOffset;
-		while ((end % step != 0) || end < (chartData.x.size() - 1)) {
-			end++;
-		}
-
 		start += captionIndicesOffset;
-		end += captionIndicesOffset;
 
 		const auto offset = fullWidth * xPercentageLimits.min;
 
@@ -138,12 +133,11 @@ void PaintBottomLine(
 			? 1.
 			: std::max(resultAlpha - kFastAlphaSpeed, 0.);
 
-		for (auto i = start; i < end; i += step) {
+		for (auto i = start; i <= endXIndex; i += step) {
 			if ((i < 0) || (i >= (chartData.x.size() - 1))) {
 				continue;
 			}
-			const auto xPercentage = (chartData.x[i] - chartData.x.front())
-				/ float64(chartData.x.back() - chartData.x.front());
+			const auto xPercentage = chartData.xPercentage[i];
 			const auto xPoint = xPercentage * fullWidth - offset;
 			const auto r = QRectF(
 				xPoint - captionMaxWidth / 2.,
@@ -159,9 +153,12 @@ void PaintBottomLine(
 					0.,
 					1. + ((chartWidth - rect::right(r)) / edgeAlphaSize))
 				: 1.;
-			p.setOpacity(opacity
-				* edgeAlpha
-				* (hasFastAlpha ? fastAlpha : resultAlpha));
+			const auto alpha = edgeAlpha
+				* (hasFastAlpha ? fastAlpha : resultAlpha);
+			if (!alpha) {
+				continue;
+			}
+			p.setOpacity(opacity * alpha);
 			p.drawText(r, chartData.getDayString(i), style::al_center);
 		}
 	}
@@ -255,7 +252,7 @@ private:
 	Ui::Animations::Simple _moveCenterAnimation;
 	bool _draggedAfterPress = false;
 
-	const QPen _sidePen;
+	QPen _sidePen;
 
 	float64 _width = 0.;
 	float64 _widthBetweenSides = 0.;
@@ -279,8 +276,14 @@ ChartWidget::Footer::Footer(not_null<Ui::RpWidget*> parent)
 	st::statisticsChartLineWidth,
 	Qt::SolidLine,
 	Qt::RoundCap) {
+	style::PaletteChanged(
+	) | rpl::on_next([=] {
+		_sidePen.setColor(st::premiumButtonFg->c);
+		update();
+	}, lifetime());
+
 	sizeValue(
-	) | rpl::take(2) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::take(2) | rpl::on_next([=](const QSize &s) {
 		const auto current = xPercentageLimits();
 		if (current.min == current.max) {
 			setXPercentageLimits({ 0., 1. });
@@ -288,7 +291,7 @@ ChartWidget::Footer::Footer(not_null<Ui::RpWidget*> parent)
 	}, lifetime());
 
 	mouseStateChanged(
-	) | rpl::start_with_next([=](const RpMouseWidget::State &state) {
+	) | rpl::on_next([=](const RpMouseWidget::State &state) {
 		if (_moveCenterAnimation.animating()) {
 			return;
 		}
@@ -839,9 +842,18 @@ ChartWidget::ChartWidget(not_null<Ui::RpWidget*> parent)
 	}
 }) {
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (_chartData) {
 			FillLineColorsByKey(_chartData);
+			_rulersView.refreshColors(_chartData);
+			if (_filterButtons) {
+				for (auto i = 0; i != _chartData.lines.size(); ++i) {
+					_filterButtons->setButtonColor(
+						i,
+						_chartData.lines[i].color);
+				}
+			}
+			_chartArea->update();
 		}
 	}, lifetime());
 	setupChartArea();
@@ -928,7 +940,7 @@ QRect ChartWidget::chartAreaRect() const {
 
 void ChartWidget::setupChartArea() {
 	_chartArea->paintRequest(
-	) | rpl::start_with_next([=](const QRect &r) {
+	) | rpl::on_next([=](const QRect &r) {
 		auto p = QPainter(_chartArea.get());
 
 		const auto now = crl::now();
@@ -1112,7 +1124,7 @@ void ChartWidget::setupFooter() {
 	});
 
 	_animationController.addRulerRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_rulersView.add(
 			_animationController.finalHeightLimits(),
 			true);
@@ -1120,7 +1132,7 @@ void ChartWidget::setupFooter() {
 	}, _footer->lifetime());
 
 	_footer->xPercentageLimitsChange(
-	) | rpl::start_with_next([=](Limits xPercentageLimits) {
+	) | rpl::on_next([=](Limits xPercentageLimits) {
 		if (!_chartView) {
 			return;
 		}
@@ -1176,14 +1188,14 @@ void ChartWidget::setupDetails() {
 	});
 
 	_details.widget->shownValue(
-	) | rpl::start_with_next([=](bool shown) {
+	) | rpl::on_next([=](bool shown) {
 		if (shown && _details.widget->xIndex() < 0) {
 			_details.widget->hide();
 		}
 	}, _details.widget->lifetime());
 
 	_chartArea->mouseStateChanged(
-	) | rpl::start_with_next([=](const RpMouseWidget::State &state) {
+	) | rpl::on_next([=](const RpMouseWidget::State &state) {
 		if (_animationController.animating()) {
 			return;
 		}
@@ -1284,7 +1296,7 @@ void ChartWidget::processLocalZoom(int xIndex) {
 	const auto header = headerOwned->get();
 	header->show();
 	_header->geometryValue(
-	) | rpl::start_with_next([=](const QRect &g) {
+	) | rpl::on_next([=](const QRect &g) {
 		header->setGeometry(g);
 	}, header->lifetime());
 	header->setTitle(_header->title());
@@ -1303,7 +1315,7 @@ void ChartWidget::processLocalZoom(int xIndex) {
 		) | rpl::filter([](not_null<QEvent*> event) {
 			return (event->type() == QEvent::MouseMove)
 				|| (event->type() == QEvent::Leave);
-		}) | rpl::start_with_next([=](not_null<QEvent*> event) {
+		}) | rpl::on_next([=](not_null<QEvent*> event) {
 			auto pos = QPoint();
 			if (event->type() == QEvent::MouseMove) {
 				const auto e = static_cast<QMouseEvent*>(event.get());
@@ -1324,8 +1336,6 @@ void ChartWidget::processLocalZoom(int xIndex) {
 		0,
 		(header->height() - zoomOutButton->height()) / 2);
 	zoomOutButton->show();
-	zoomOutButton->setTextTransform(
-		Ui::RoundButton::TextTransform::NoTransform);
 	zoomOutButton->setClickedCallback([=] {
 		auto lifetime = _localZoomLifetime.make_state<rpl::lifetime>();
 		const auto animation = lifetime->make_state<Ui::Animations::Simple>();
@@ -1359,7 +1369,7 @@ void ChartWidget::processLocalZoom(int xIndex) {
 	const auto finish = [=](const Limits &zoomLimitIndices) {
 		createMouseTracking();
 		_footer->xPercentageLimitsChange(
-		) | rpl::start_with_next([=](const Limits &l) {
+		) | rpl::on_next([=](const Limits &l) {
 			const auto r = FindStackXIndicesFromRawXPercentages(
 				_chartData,
 				l,
@@ -1425,7 +1435,7 @@ void ChartWidget::setupFilterButtons() {
 	}
 
 	_filterButtons->buttonEnabledChanges(
-	) | rpl::start_with_next([=](const ChartLinesFilterWidget::Entry &e) {
+	) | rpl::on_next([=](const ChartLinesFilterWidget::Entry &e) {
 		const auto now = crl::now();
 		_linesFilterController->setEnabled(e.id, e.enabled, now);
 
@@ -1443,7 +1453,7 @@ void ChartWidget::setChartData(
 		ChartViewType type) {
 	if (width() < st::statisticsChartHeight) {
 		sizeValue(
-		) | rpl::start_with_next([=](const QSize &s) {
+		) | rpl::on_next([=](const QSize &s) {
 			if (s.width() > st::statisticsChartHeight) {
 				setChartData(chartData, type);
 				_waitingSizeLifetime.destroy();
@@ -1494,7 +1504,7 @@ void ChartWidget::setChartData(
 void ChartWidget::setTitle(rpl::producer<QString> &&title) {
 	std::move(
 		title
-	) | rpl::start_with_next([=](QString t) {
+	) | rpl::on_next([=](QString t) {
 		_header->setTitle(std::move(t));
 		_header->update();
 	}, _header->lifetime());
@@ -1507,7 +1517,7 @@ void ChartWidget::setZoomedChartData(
 	_zoomedChartWidget = base::make_unique_q<ChartWidget>(
 		dynamic_cast<Ui::RpWidget*>(parentWidget()));
 	geometryValue(
-	) | rpl::start_with_next([=](const QRect &geometry) {
+	) | rpl::on_next([=](const QRect &geometry) {
 		_zoomedChartWidget->moveToLeft(geometry.x(), geometry.y());
 	}, _zoomedChartWidget->lifetime());
 	_zoomedChartWidget->show();
@@ -1534,14 +1544,12 @@ void ChartWidget::setZoomedChartData(
 		customHeader,
 		tr::lng_stats_zoom_out(),
 		st::statisticsHeaderButton);
-	zoomOutButton->setTextTransform(
-		Ui::RoundButton::TextTransform::NoTransform);
 	zoomOutButton->moveToRight(
 		0,
 		(customHeader->height() - zoomOutButton->height()) / 2);
 	zoomOutButton->setClickedCallback([=] {
 		shownValue(
-		) | rpl::start_with_next([=](bool shown) {
+		) | rpl::on_next([=](bool shown) {
 			if (shown) {
 				_zoomedChartWidget = nullptr;
 			}
@@ -1558,6 +1566,14 @@ rpl::producer<float64> ChartWidget::zoomRequests() {
 	_zoomEnabled = true;
 	setupDetails();
 	return _zoomRequests.events();
+}
+
+void FixCacheForHighDPIChartWidget(not_null<Ui::RpWidget*> container) {
+	if (style::DevicePixelRatio() != 1) {
+		container->paintRequest() | rpl::take(2) | rpl::on_next([=] {
+			container->update();
+		}, container->lifetime());
+	}
 }
 
 } // namespace Statistic

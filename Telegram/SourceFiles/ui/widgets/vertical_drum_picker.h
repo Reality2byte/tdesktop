@@ -7,9 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-
 #include "ui/effects/animations.h"
+#include "ui/rp_widget.h"
 
 namespace Ui {
 
@@ -59,6 +58,11 @@ public:
 	void handleMouseEvent(not_null<QMouseEvent*> e);
 	void handleKeyEvent(not_null<QKeyEvent*> e);
 
+	static PaintItemCallback DefaultPaintCallback(
+		const style::font &font,
+		int itemHeight,
+		Fn<void(QPainter&, QRectF, int)> paintContent);
+
 protected:
 	void wheelEvent(QWheelEvent *e) override;
 	void mousePressEvent(QMouseEvent *e) override;
@@ -89,7 +93,7 @@ private:
 	rpl::event_stream<> _changes;
 
 	struct {
-		const bool looped;
+		const bool looped = false;
 		int minIndex = 0;
 		int maxIndex = 0;
 	} _loopData;
@@ -98,7 +102,7 @@ private:
 
 	struct {
 		bool pressed = false;
-		int lastPositionY;
+		int lastPositionY = 0;
 		bool clickDisabled = false;
 	} _mouse;
 

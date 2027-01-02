@@ -7,19 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/profile/info_profile_badge.h"
 
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_changes.h"
 #include "data/data_emoji_statuses.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
-#include "data/data_user.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "info/profile/info_profile_values.h"
 #include "info/profile/info_profile_emoji_status_panel.h"
+#include "info/profile/info_profile_values.h"
 #include "lang/lang_keys.h"
-#include "ui/widgets/buttons.h"
-#include "ui/painter.h"
-#include "ui/power_saving.h"
 #include "main/main_session.h"
+#include "ui/text/text_custom_emoji.h"
+#include "ui/widgets/buttons.h"
+#include "ui/power_saving.h"
+
 #include "styles/style_info.h"
+
+#include <QtGui/QPainter>
 
 namespace Info::Profile {
 namespace {
@@ -49,7 +52,7 @@ Badge::Badge(
 , _animationPaused(std::move(animationPaused)) {
 	std::move(
 		content
-	) | rpl::start_with_next([=](Content content) {
+	) | rpl::on_next([=](Content content) {
 		setContent(content);
 	}, _lifetime);
 }
@@ -80,6 +83,26 @@ void Badge::setContent(Content content) {
 		return;
 	}
 	_view.create(_parent);
+	_view->setAccessibleName([&] {
+		switch (_content.badge) {
+		case BadgeType::Verified:
+			return tr::lng_sr_verified_badge(tr::now);
+		case BadgeType::BotVerified:
+			return tr::lng_sr_bot_verified_badge(tr::now);
+		case BadgeType::Premium:
+			if (_content.emojiStatusId) {
+				return tr::lng_profile_bot_emoji_status_access(tr::now);
+			}
+			return tr::lng_premium_summary_title(tr::now);
+		case BadgeType::Scam:
+			return tr::lng_scam_badge(tr::now);
+		case BadgeType::Fake:
+			return tr::lng_fake_badge(tr::now);
+		case BadgeType::Direct:
+			return tr::lng_direct_badge(tr::now);
+		}
+		Unexpected("badge type");
+	}());
 	_view->show();
 	switch (_content.badge) {
 	case BadgeType::Verified:
@@ -90,18 +113,25 @@ void Badge::setContent(Content content) {
 			? (Data::FrameSizeFromTag(sizeTag())
 				/ style::DevicePixelRatio())
 			: 0;
+		const auto &style = st();
 		const auto icon = (_content.badge == BadgeType::Verified)
-			? &_st.verified
+			? &style.verified
 			: id
 			? nullptr
-			: &_st.premium;
+			: &style.premium;
+		const auto iconForeground = (_content.badge == BadgeType::Verified)
+			? &style.verifiedCheck
+			: nullptr;
 		if (id) {
 			_emojiStatus = _session->data().customEmojiManager().create(
 				Data::EmojiStatusCustomId(id),
 				[raw = _view.data()] { raw->update(); },
 				sizeTag());
-			if (_customStatusLoopsLimit > 0) {
-				_emojiStatus = std::make_unique<Ui::Text::LimitedLoopsEmoji>(
+			if (_content.badge == BadgeType::BotVerified) {
+				_emojiStatus = MakeWrappedEmoji<Ui::Text::FirstFrameEmoji>(
+					std::move(_emojiStatus));
+			} else if (_customStatusLoopsLimit > 0) {
+				_emojiStatus = MakeWrappedEmoji<Ui::Text::LimitedLoopsEmoji>(
 					std::move(_emojiStatus),
 					_customStatusLoopsLimit);
 			}
@@ -110,23 +140,44 @@ void Badge::setContent(Content content) {
 		const auto height = std::max(emoji, icon ? icon->height() : 0);
 		_view->resize(width, height);
 		_view->paintRequest(
-		) | rpl::start_with_next([=, check = _view.data()]{
+		) | rpl::on_next([=, check = _view.data()]{
 			if (_emojiStatus) {
 				auto args = Ui::Text::CustomEmoji::Context{
-					.textColor = _st.premiumFg->c,
+					.textColor = style.premiumFg->c,
 					.now = crl::now(),
 					.paused = ((_animationPaused && _animationPaused())
 						|| On(PowerSaving::kEmojiStatus)),
 				};
 				if (!_emojiStatusPanel
 					|| !_emojiStatusPanel->paintBadgeFrame(check)) {
-					Painter p(check);
+					auto p = QPainter(check);
 					_emojiStatus->paint(p, args);
 				}
 			}
 			if (icon) {
-				Painter p(check);
-				icon->paint(p, emoji, 0, check->width());
+				auto p = QPainter(check);
+				if (_overrideSt && !iconForeground) {
+					icon->paint(
+						p,
+						emoji,
+						0,
+						check->width(),
+						_overrideSt->premiumFg->c);
+				} else {
+					icon->paint(p, emoji, 0, check->width());
+				}
+				if (iconForeground) {
+					if (_overrideSt) {
+						iconForeground->paint(
+							p,
+							emoji,
+							0,
+							check->width(),
+							_overrideSt->premiumFg->c);
+					} else {
+						iconForeground->paint(p, emoji, 0, check->width());
+					}
+				}
 			}
 		}, _view->lifetime());
 	} break;
@@ -144,16 +195,18 @@ void Badge::setContent(Content content) {
 			size.width() + 2 * skip,
 			size.height() + 2 * skip);
 		_view->paintRequest(
-		) | rpl::start_with_next([=, badge = _view.data()]{
-			Painter p(badge);
+		) | rpl::on_next([=, badge = _view.data()]{
+			auto p = QPainter(badge);
 			Ui::DrawTextBadge(
 				type,
 				p,
 				badge->rect().marginsRemoved({ skip, skip, skip, skip }),
 				badge->width(),
-				(type == Ui::TextBadgeType::Direct
-					? st::windowSubTextFg
-					: st::attentionButtonFg));
+				_overrideSt
+					? _overrideSt->premiumFg
+					: (type == Ui::TextBadgeType::Direct
+						? st::windowSubTextFg
+						: st::attentionButtonFg));
 			}, _view->lifetime());
 	} break;
 	}
@@ -179,6 +232,13 @@ void Badge::setPremiumClickCallback(Fn<void()> callback) {
 	}
 }
 
+void Badge::setOverrideStyle(const style::InfoPeerBadge *st) {
+	const auto was = _content;
+	_overrideSt = st;
+	_content = {};
+	setContent(was);
+}
+
 rpl::producer<> Badge::updated() const {
 	return _updated.events();
 }
@@ -187,24 +247,30 @@ void Badge::move(int left, int top, int bottom) {
 	if (!_view) {
 		return;
 	}
+	const auto &style = st();
 	const auto star = !_emojiStatus
 		&& (_content.badge == BadgeType::Premium
 			|| _content.badge == BadgeType::Verified);
 	const auto fake = !_emojiStatus && !star;
-	const auto skip = fake ? 0 : _st.position.x();
+	const auto skip = fake ? 0 : style.position.x();
 	const auto badgeLeft = left + skip;
 	const auto badgeTop = top
 		+ (star
-			? _st.position.y()
+			? style.position.y()
 			: (bottom - top - _view->height()) / 2);
 	_view->moveToLeft(badgeLeft, badgeTop);
 }
 
+const style::InfoPeerBadge &Badge::st() const {
+	return _overrideSt ? *_overrideSt : _st;
+}
+
 Data::CustomEmojiSizeTag Badge::sizeTag() const {
 	using SizeTag = Data::CustomEmojiSizeTag;
-	return (_st.sizeTag == 2)
+	const auto &style = st();
+	return (style.sizeTag == 2)
 		? SizeTag::Isolated
-		: (_st.sizeTag == 1)
+		: (style.sizeTag == 1)
 		? SizeTag::Large
 		: SizeTag::Normal;
 }
@@ -213,8 +279,11 @@ rpl::producer<Badge::Content> BadgeContentForPeer(not_null<PeerData*> peer) {
 	const auto statusOnlyForPremium = peer->isUser();
 	return rpl::combine(
 		BadgeValue(peer),
-		EmojiStatusIdValue(peer)
+		ShownEmojiStatusIdValue(peer)
 	) | rpl::map([=](BadgeType badge, EmojiStatusId emojiStatusId) {
+		if (emojiStatusId.collectible && (badge == BadgeType::Verified)) {
+			return Badge::Content{ BadgeType::Premium, emojiStatusId };
+		}
 		if (badge == BadgeType::Verified) {
 			badge = BadgeType::None;
 		}
@@ -234,6 +303,20 @@ rpl::producer<Badge::Content> VerifiedContentForPeer(
 			badge = BadgeType::None;
 		}
 		return Badge::Content{ badge };
+	});
+}
+
+rpl::producer<Badge::Content> BotVerifyBadgeForPeer(
+		not_null<PeerData*> peer) {
+	return peer->session().changes().peerFlagsValue(
+		peer,
+		Data::PeerUpdate::Flag::VerifyInfo
+	) | rpl::map([=] {
+		const auto info = peer->botVerifyDetails();
+		return Badge::Content{
+			.badge = info ? BadgeType::BotVerified : BadgeType::None,
+			.emojiStatusId = { info ? info->iconId : DocumentId() },
+		};
 	});
 }
 

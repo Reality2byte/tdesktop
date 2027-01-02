@@ -7,33 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "calls/calls_top_bar.h"
 
-#include "ui/effects/cross_line.h"
-#include "ui/paint/blobs_linear.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/chat/group_call_userpics.h" // Ui::GroupCallUser.
-#include "ui/chat/group_call_bar.h" // Ui::GroupCallBarContent.
-#include "ui/layers/generic_box.h"
-#include "ui/wrap/padding_wrap.h"
-#include "ui/text/format_values.h"
-#include "ui/toast/toast.h"
-#include "ui/power_saving.h"
-#include "lang/lang_keys.h"
-#include "core/application.h"
+#include "base/timer.h"
+#include "boxes/abstract_box.h"
+#include "calls/group/calls_group_call.h"
+#include "calls/group/calls_group_menu.h" // Group::LeaveBox.
 #include "calls/calls_call.h"
 #include "calls/calls_instance.h"
 #include "calls/calls_signal_bars.h"
-#include "calls/group/calls_group_call.h"
-#include "calls/group/calls_group_menu.h" // Group::LeaveBox.
-#include "history/view/history_view_group_call_bar.h" // ContentByCall.
-#include "data/data_user.h"
+#include "calls/calls_top_bar_waves.h"
+#include "core/application.h"
+#include "data/data_changes.h"
 #include "data/data_group_call.h"
 #include "data/data_peer.h"
-#include "data/data_changes.h"
 #include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/view/history_view_group_call_bar.h" // ContentByCall.
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "boxes/abstract_box.h"
-#include "base/timer.h"
+#include "ui/chat/group_call_bar.h" // Ui::GroupCallBarContent.
+#include "ui/chat/group_call_userpics.h" // Ui::GroupCallUser.
+#include "ui/effects/cross_line.h"
+#include "ui/paint/blobs_linear.h"
+#include "ui/text/format_values.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/padding_wrap.h"
+#include "ui/power_saving.h"
+
 #include "styles/style_basic.h"
 #include "styles/style_calls.h"
 #include "styles/style_chat_helpers.h" // style::GroupCallUserpics
@@ -51,8 +51,6 @@ enum class BarState {
 namespace {
 
 constexpr auto kUpdateDebugTimeoutMs = crl::time(500);
-
-constexpr auto kMinorBlobAlpha = 76. / 255.;
 
 constexpr auto kHideBlobsDuration = crl::time(500);
 constexpr auto kBlobLevelDuration = crl::time(250);
@@ -76,7 +74,7 @@ auto BarStateFromMuteState(
 auto LinearBlobs() {
 	return std::vector<Ui::Paint::LinearBlobs::BlobData>{
 		{
-			.segmentsCount = 5,
+			.segmentsCount = kWaveSegments[0],
 			.minRadius = 0.,
 			.maxRadius = (float)st::groupCallMajorBlobMaxRadius,
 			.idleRadius = (float)st::groupCallMinorBlobIdleRadius,
@@ -84,7 +82,7 @@ auto LinearBlobs() {
 			.alpha = 1.,
 		},
 		{
-			.segmentsCount = 7,
+			.segmentsCount = kWaveSegments[1],
 			.minRadius = 0.,
 			.maxRadius = (float)st::groupCallMinorBlobMaxRadius,
 			.idleRadius = (float)st::groupCallMinorBlobIdleRadius,
@@ -92,7 +90,7 @@ auto LinearBlobs() {
 			.alpha = kMinorBlobAlpha,
 		},
 		{
-			.segmentsCount = 8,
+			.segmentsCount = kWaveSegments[2],
 			.minRadius = 0.,
 			.maxRadius = (float)st::groupCallMinorBlobMaxRadius,
 			.idleRadius = (float)st::groupCallMinorBlobIdleRadius,
@@ -149,7 +147,7 @@ DebugInfoBox::DebugInfoBox(QWidget*, base::weak_ptr<Call> call)
 }
 
 void DebugInfoBox::prepare() {
-	setTitle(rpl::single(u"Call Debug"_q));
+	setTitle(u"Call Debug"_q);
 
 	addButton(tr::lng_close(), [this] { closeBox(); });
 	_text = setInnerWidget(
@@ -186,7 +184,7 @@ public:
 		installEventFilter(this);
 
 		style::PaletteChanged(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_crossLineMuteAnimation.invalidate();
 		}, lifetime());
 	}
@@ -296,7 +294,7 @@ void TopBar::initControls() {
 				_show->showToast(
 					tr::lng_group_call_force_muted_sub(tr::now));
 			} else {
-				group->setMuted((group->muted() == MuteState::Muted)
+				group->setMutedAndUpdate((group->muted() == MuteState::Muted)
 					? MuteState::Active
 					: MuteState::Muted);
 			}
@@ -314,21 +312,22 @@ void TopBar::initControls() {
 			GroupCall::InstanceState::Connected,
 			_call ? TimeId(0) : _groupCall->scheduleDate()));
 	using namespace rpl::mappers;
+	const auto transition = GroupCall::InstanceState::TransitionToRtc;
 	auto muted = _call
 		? rpl::combine(
 			_call->mutedValue() | rpl::map(mapToState),
 			rpl::single(GroupCall::InstanceState::Connected),
 			rpl::single(TimeId(0))
-		) | rpl::type_erased()
+		) | rpl::type_erased
 		: rpl::combine(
 			(_groupCall->mutedValue()
 				| MapPushToTalkToActive()
 				| rpl::distinct_until_changed()
-				| rpl::type_erased()),
+				| rpl::type_erased),
 			rpl::single(
 				_groupCall->instanceState()
-			) | rpl::then(_groupCall->instanceStateValue() | rpl::filter(
-				_1 != GroupCall::InstanceState::TransitionToRtc)),
+			) | rpl::then(_groupCall->instanceStateValue(
+			) | rpl::filter(_1 != transition)),
 			rpl::single(
 				_groupCall->scheduleDate()
 			) | rpl::then(_groupCall->real(
@@ -339,7 +338,7 @@ void TopBar::initControls() {
 		muted
 	) | rpl::map(
 		BarStateFromMuteState
-	) | rpl::start_with_next([=](BarState state) {
+	) | rpl::on_next([=](BarState state) {
 		_isGroupConnecting = (state == BarState::Connecting);
 		setMuted(state != BarState::Active);
 		update();
@@ -387,7 +386,7 @@ void TopBar::initControls() {
 		subscribeToMembersChanges(group);
 
 		_isGroupConnecting.value(
-		) | rpl::start_with_next([=](bool isConnecting) {
+		) | rpl::on_next([=](bool isConnecting) {
 			_mute->setAttribute(
 				Qt::WA_TransparentForMouseEvents,
 				isConnecting);
@@ -401,7 +400,7 @@ void TopBar::initControls() {
 		) | rpl::filter([=](const Data::PeerUpdate &update) {
 			// _user may change for the same Panel.
 			return (_call != nullptr) && (update.peer == _call->user());
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			updateInfoLabels();
 		}, lifetime());
 	}
@@ -456,6 +455,7 @@ void TopBar::initBlobsUnder(
 			1.,
 			Ui::Paint::LinearBlob::Direction::TopDown
 		};
+		TopBarWaves waves;
 		Ui::Animations::Simple hideAnimation;
 		Ui::Animations::Basic animation;
 		base::Timer levelTimer;
@@ -486,12 +486,16 @@ void TopBar::initBlobsUnder(
 		state->paint.updateLevel(now - state->lastTime);
 		state->lastTime = now;
 
-		_blobs->update();
+		state->waves.refresh(
+			_blobs,
+			state->paint,
+			_groupBrush,
+			!state->hideLastTime && !state->hideAnimation.animating());
 		return true;
 	});
 
 	group->stateValue(
-	) | rpl::start_with_next([=](Calls::GroupCall::State state) {
+	) | rpl::on_next([=](Calls::GroupCall::State state) {
 		if (state == Calls::GroupCall::State::HangingUp) {
 			_blobs->hide();
 		}
@@ -507,7 +511,7 @@ void TopBar::initBlobsUnder(
 	std::move(
 		hideBlobs
 	) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](bool hide) {
+	) | rpl::on_next([=](bool hide) {
 		if (hide) {
 			state->paint.setLevel(0.);
 		}
@@ -516,6 +520,7 @@ void TopBar::initBlobsUnder(
 			state->animation.start();
 		}
 		if (hide) {
+			state->waves.refresh(_blobs, state->paint, _groupBrush, false);
 			state->levelTimer.cancel();
 		} else {
 			state->lastLevel = 0.;
@@ -530,7 +535,7 @@ void TopBar::initBlobsUnder(
 
 	std::move(
 		barGeometry
-	) | rpl::start_with_next([=](QRect rect) {
+	) | rpl::on_next([=](QRect rect) {
 		_blobs->resize(
 			rect.width(),
 			(int)state->paint.maxRadius());
@@ -538,15 +543,15 @@ void TopBar::initBlobsUnder(
 	}, lifetime());
 
 	shownValue(
-	) | rpl::start_with_next([=](bool shown) {
+	) | rpl::on_next([=](bool shown) {
 		_blobs->setVisible(shown);
 	}, lifetime());
 
 	_blobs->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		const auto hidden = state->hideAnimation.value(
 			state->hideLastTime ? 1. : 0.);
-		if (hidden == 1.) {
+		if (state->waves.shown() || hidden == 1.) {
 			return;
 		}
 
@@ -563,7 +568,7 @@ void TopBar::initBlobsUnder(
 	group->levelUpdates(
 	) | rpl::filter([=](const LevelUpdate &update) {
 		return !state->hideLastTime && (update.value > state->lastLevel);
-	}) | rpl::start_with_next([=](const LevelUpdate &update) {
+	}) | rpl::on_next([=](const LevelUpdate &update) {
 		if (state->lastLevel == 0.) {
 			state->levelTimer.callEach(kBlobUpdateInterval);
 		}
@@ -584,7 +589,7 @@ void TopBar::subscribeToMembersChanges(not_null<GroupCall*> call) {
 	const auto group = _groupCall.get();
 	const auto conference = group && group->conference();
 	auto realValue = conference
-		? (rpl::single(group->conferenceCall().get()) | rpl::type_erased())
+		? (rpl::single(group->sharedCall().get()) | rpl::type_erased)
 		: peer->session().changes().peerFlagsValue(
 			peer,
 			Data::PeerUpdate::Flag::GroupCall
@@ -597,7 +602,7 @@ void TopBar::subscribeToMembersChanges(not_null<GroupCall*> call) {
 	std::move(
 		realValue
 	) | rpl::before_next([=](not_null<Data::GroupCall*> real) {
-		real->titleValue() | rpl::start_with_next([=] {
+		real->titleValue() | rpl::on_next([=] {
 			updateInfoLabels();
 		}, lifetime());
 	}) | rpl::map([=](not_null<Data::GroupCall*> real) {
@@ -617,7 +622,7 @@ void TopBar::subscribeToMembersChanges(not_null<GroupCall*> call) {
 			}
 		}
 		return false;
-	}) | rpl::start_with_next([=](const Ui::GroupCallBarContent &content) {
+	}) | rpl::on_next([=](const Ui::GroupCallBarContent &content) {
 		_users = content.users;
 		_usersCount = content.count;
 		for (auto &user : _users) {
@@ -630,7 +635,7 @@ void TopBar::subscribeToMembersChanges(not_null<GroupCall*> call) {
 	}, lifetime());
 
 	_userpics->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		_userpicsWidth = width;
 		updateControlsGeometry();
 	}, lifetime());
@@ -641,7 +646,7 @@ void TopBar::subscribeToMembersChanges(not_null<GroupCall*> call) {
 		// _peer may change for the same Panel.
 		const auto call = _groupCall.get();
 		return (call != nullptr) && (update.peer == call->peer());
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		updateInfoLabels();
 	}, lifetime());
 }
@@ -793,7 +798,7 @@ void TopBar::updateControlsGeometry() {
 	auto showFull = !_shortInfoLabel
 		|| (left + fullWidth + right <= width());
 	auto setInfoLabelGeometry = [this, left, right](auto &&infoLabel) {
-		auto minPadding = qMax(left, right);
+		auto minPadding = std::max(left, right);
 		auto infoWidth = infoLabel->textMaxWidth();
 		auto infoLeft = (width() - infoWidth) / 2;
 		if (infoLeft < minPadding) {

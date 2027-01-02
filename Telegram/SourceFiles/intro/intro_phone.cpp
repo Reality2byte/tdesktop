@@ -7,26 +7,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "intro/intro_phone.h"
 
-#include "lang/lang_keys.h"
-#include "intro/intro_code.h"
-#include "intro/intro_qr.h"
-#include "styles/style_intro.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/widgets/fields/special_fields.h"
-#include "main/main_account.h"
-#include "main/main_domain.h"
-#include "main/main_app_config.h"
-#include "main/main_session.h"
-#include "data/data_user.h"
-#include "ui/boxes/confirm_box.h"
 #include "boxes/abstract_box.h"
 #include "boxes/phone_banned_box.h"
 #include "core/application.h"
+#include "countries/countries_instance.h" // Countries::Groups
+#include "data/data_user.h"
+#include "intro/intro_code.h"
+#include "intro/intro_email.h"
+#include "intro/intro_qr.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_app_config.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/widgets/fields/special_fields.h"
+#include "ui/widgets/buttons.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
-#include "countries/countries_instance.h" // Countries::Groups
+
+#include "styles/style_intro.h"
 
 namespace Intro {
 namespace details {
@@ -61,26 +61,28 @@ PhoneWidget::PhoneWidget(
 	st::introPhone,
 	[](const QString &s) { return Countries::Groups(s); })
 , _checkRequestTimer([=] { checkRequest(); }) {
+	_code->setAccessibleName(tr::lng_country_code(tr::now));
+	_phone->setAccessibleName(tr::lng_phone_number(tr::now));
 	_phone->frontBackspaceEvent(
-	) | rpl::start_with_next([=](not_null<QKeyEvent*> e) {
+	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
 		_code->startErasing(e);
 	}, _code->lifetime());
 
 	_country->codeChanged(
-	) | rpl::start_with_next([=](const QString &code) {
+	) | rpl::on_next([=](const QString &code) {
 		_code->codeSelected(code);
 		_phone->chooseCode(code);
 	}, _country->lifetime());
 	_code->codeChanged(
-	) | rpl::start_with_next([=](const QString &code) {
+	) | rpl::on_next([=](const QString &code) {
 		_country->onChooseCode(code);
 		_phone->chooseCode(code);
 	}, _code->lifetime());
 	_code->addedToNumber(
-	) | rpl::start_with_next([=](const QString &added) {
+	) | rpl::on_next([=](const QString &added) {
 		_phone->addedToNumber(added);
 	}, _phone->lifetime());
-	_code->spacePressed() | rpl::start_with_next([=] {
+	_code->spacePressed() | rpl::on_next([=] {
 		submit();
 	}, _code->lifetime());
 	connect(_phone, &Ui::PhonePartInput::changed, [=] { phoneChanged(); });
@@ -89,7 +91,7 @@ PhoneWidget::PhoneWidget(
 	setTitleText(tr::lng_phone_title());
 	setDescriptionText(tr::lng_phone_desc());
 	getData()->updated.events(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		countryChanged();
 	}, lifetime());
 	setErrorCentered(true);
@@ -99,6 +101,10 @@ PhoneWidget::PhoneWidget(
 		_country->chooseCountry(u"US"_q);
 	}
 	_changed = false;
+}
+
+QString PhoneWidget::accessibilityName() {
+	return tr::lng_phone_title(tr::now);
 }
 
 void PhoneWidget::setupQrLogin() {
@@ -112,14 +118,14 @@ void PhoneWidget::setupQrLogin() {
 	rpl::combine(
 		sizeValue(),
 		qrLogin->widthValue()
-	) | rpl::start_with_next([=](QSize size, int qrLoginWidth) {
+	) | rpl::on_next([=](QSize size, int qrLoginWidth) {
 		qrLogin->moveToLeft(
 			(size.width() - qrLoginWidth) / 2,
 			contentTop() + st::introQrLoginLinkTop);
 	}, qrLogin->lifetime());
 
 	qrLogin->setClickedCallback([=] {
-		goReplace<QrWidget>(Animate::Forward);
+		goNextOrBack<QrWidget>();
 	});
 }
 
@@ -204,7 +210,8 @@ void PhoneWidget::submit() {
 			MTP_flags(0),
 			MTPVector<MTPbytes>(),
 			MTPstring(),
-			MTPBool())
+			MTPBool(),
+			MTPInputSimStatus()) // sim_status
 	)).done([=](const MTPauth_SentCode &result) {
 		phoneSubmitDone(result);
 	}).fail([=](const MTP::Error &error) {
@@ -237,6 +244,9 @@ void PhoneWidget::phoneSubmitDone(const MTPauth_SentCode &result) {
 		fillSentCodeData(data);
 		getData()->phone = DigitsOnly(_sentPhone);
 		getData()->phoneHash = qba(data.vphone_code_hash());
+		if (getData()->emailStatus == EmailStatus::SetupRequired) {
+			return goNext<EmailWidget>();
+		}
 		const auto next = data.vnext_type();
 		if (next && next->type() == mtpc_auth_codeTypeCall) {
 			getData()->callStatus = CallStatus::Waiting;
@@ -264,17 +274,15 @@ void PhoneWidget::phoneSubmitFail(const MTP::Error &error) {
 
 	stopCheck();
 	_sentRequest = 0;
-	auto &err = error.type();
+	const auto &err = error.type();
 	if (err == u"PHONE_NUMBER_FLOOD"_q) {
 		Ui::show(Ui::MakeInformBox(tr::lng_error_phone_flood()));
 	} else if (err == u"PHONE_NUMBER_INVALID"_q) { // show error
 		showPhoneError(tr::lng_bad_phone());
 	} else if (err == u"PHONE_NUMBER_BANNED"_q) {
 		Ui::ShowPhoneBannedError(getData()->controller, _sentPhone);
-	} else if (Logs::DebugEnabled()) { // internal server error
-		showPhoneError(rpl::single(err + ": " + error.description()));
-	} else {
-		showPhoneError(rpl::single(Lang::Hard::ServerError()));
+	} else if (!MTP::IgnoreError(error)) {
+		showPhoneError(rpl::single(err));
 	}
 }
 

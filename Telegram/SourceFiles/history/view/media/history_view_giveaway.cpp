@@ -9,8 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/unixtime.h"
 #include "boxes/gift_premium_box.h"
-#include "chat_helpers/stickers_gift_box_pack.h"
 #include "chat_helpers/stickers_dice_pack.h"
+#include "chat_helpers/stickers_gift_box_pack.h"
 #include "countries/countries_instance.h"
 #include "data/data_channel.h"
 #include "data/data_media_types.h"
@@ -22,12 +22,57 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "ui/effects/credits_graphics.h"
-#include "ui/text/text_utilities.h"
+
 #include "styles/style_chat.h"
 
 namespace HistoryView {
 
 constexpr auto kOutlineRatio = 0.85;
+
+namespace {
+
+void PushGiveawayBadge(
+		const Fn<void(std::unique_ptr<MediaGenericPart>)> &push,
+		not_null<Element*> parent,
+		Fn<StickerWithBadgePart::Data()> sticker,
+		uint64 credits,
+		int quantity) {
+	push(std::make_unique<StickerWithBadgePart>(
+		parent,
+		nullptr,
+		std::move(sticker),
+		st::chatGiveawayStickerPadding,
+		credits
+			? QString::number(credits)
+			: tr::lng_prizes_badge(
+				tr::now,
+				lt_amount,
+				QString::number(quantity)),
+		credits
+			? Ui::CreditsWhiteDoubledIcon(
+				st::chatGiveawayCreditsIconHeight,
+				kOutlineRatio)
+			: QImage(),
+		credits
+			? std::make_optional(st::creditsBg3->c)
+			: std::nullopt));
+}
+
+[[nodiscard]] auto MakePushText(
+		const Fn<void(std::unique_ptr<MediaGenericPart>)> &push) {
+	return [&push](
+			TextWithEntities text,
+			QMargins margins = {},
+			const base::flat_map<uint16, ClickHandlerPtr> &links = {}) {
+		push(std::make_unique<MediaGenericTextPart>(
+			std::move(text),
+			margins,
+			st::defaultTextStyle,
+			links));
+	};
+}
+
+} // namespace
 
 auto GenerateGiveawayStart(
 	not_null<Element*> parent,
@@ -44,45 +89,18 @@ auto GenerateGiveawayStart(
 		using Data = StickerWithBadgePart::Data;
 		const auto sticker = [=] {
 			const auto &session = parent->history()->session();
-			auto &packs = session.giftBoxStickersPacks();
+			const auto &packs = session.giftBoxStickersPacks();
 			return Data{
 				.sticker = packs.lookup(months),
 				.size = st::msgServiceGiftBoxStickerSize,
 				.stopOnLastFrame = true,
 			};
 		};
-		push(std::make_unique<StickerWithBadgePart>(
-			parent,
-			nullptr,
-			sticker,
-			st::chatGiveawayStickerPadding,
-			data->credits
-				? QString::number(data->credits)
-				: tr::lng_prizes_badge(
-					tr::now,
-					lt_amount,
-					QString::number(quantity)),
-			data->credits
-				? Ui::CreditsWhiteDoubledIcon(
-					st::chatGiveawayCreditsIconHeight,
-					kOutlineRatio)
-				: QImage(),
-			data->credits
-				? std::make_optional(st::creditsBg3->c)
-				: std::nullopt));
+		PushGiveawayBadge(push, parent, sticker, data->credits, quantity);
 
-		auto pushText = [&](
-				TextWithEntities text,
-				QMargins margins = {},
-				const base::flat_map<uint16, ClickHandlerPtr> &links = {}) {
-			push(std::make_unique<MediaGenericTextPart>(
-				std::move(text),
-				margins,
-				st::defaultTextStyle,
-				links));
-		};
+		auto pushText = MakePushText(push);
 		pushText(
-			Ui::Text::Bold(
+			tr::bold(
 				tr::lng_prizes_title(tr::now, lt_count, quantity)),
 			st::chatGiveawayPrizesTitleMargin);
 
@@ -94,7 +112,7 @@ auto GenerateGiveawayStart(
 					quantity,
 					lt_prize,
 					TextWithEntities{ data->additionalPrize },
-					Ui::Text::RichLangValue),
+					tr::rich),
 				st::chatGiveawayPrizesMargin);
 			push(std::make_unique<TextDelimeterPart>(
 				tr::lng_prizes_additional_with(tr::now),
@@ -109,8 +127,8 @@ auto GenerateGiveawayStart(
 					tr::now,
 					lt_count,
 					data->credits,
-					Ui::Text::RichLangValue),
-				Ui::Text::RichLangValue)
+					tr::rich),
+				tr::rich)
 			: (data->credits && (quantity > 1))
 			? tr::lng_prizes_credits_about(
 				tr::now,
@@ -121,18 +139,18 @@ auto GenerateGiveawayStart(
 					tr::now,
 					lt_count,
 					data->credits,
-					Ui::Text::RichLangValue),
-				Ui::Text::RichLangValue)
+					tr::rich),
+				tr::rich)
 			: tr::lng_prizes_about(
 				tr::now,
 				lt_count,
 				quantity,
 				lt_duration,
-				Ui::Text::Bold(GiftDuration(months)),
-				Ui::Text::RichLangValue),
+				tr::bold(GiftDuration(months * 30)),
+				tr::rich),
 			st::chatGiveawayPrizesMargin);
 		pushText(
-			Ui::Text::Bold(tr::lng_prizes_participants(tr::now)),
+			tr::bold(tr::lng_prizes_participants(tr::now)),
 			st::chatGiveawayPrizesTitleMargin);
 
 		const auto hasChannel = ranges::any_of(
@@ -192,7 +210,7 @@ auto GenerateGiveawayStart(
 		}
 
 		pushText(
-			Ui::Text::Bold(tr::lng_prizes_date(tr::now)),
+			tr::bold(tr::lng_prizes_date(tr::now)),
 			(countries.empty()
 				? st::chatGiveawayNoCountriesTitleMargin
 				: st::chatGiveawayPrizesMargin));
@@ -225,41 +243,14 @@ auto GenerateGiveawayResults(
 				.stopOnLastFrame = true,
 			};
 		};
-		push(std::make_unique<StickerWithBadgePart>(
-			parent,
-			nullptr,
-			sticker,
-			st::chatGiveawayStickerPadding,
-			data->credits
-				? QString::number(data->credits)
-				: tr::lng_prizes_badge(
-					tr::now,
-					lt_amount,
-					QString::number(quantity)),
-			data->credits
-				? Ui::CreditsWhiteDoubledIcon(
-					st::chatGiveawayCreditsIconHeight,
-					kOutlineRatio)
-				: QImage(),
-			data->credits
-				? std::make_optional(st::creditsBg3->c)
-				: std::nullopt));
+		PushGiveawayBadge(push, parent, sticker, data->credits, quantity);
 
-		auto pushText = [&](
-				TextWithEntities text,
-				QMargins margins = {},
-				const base::flat_map<uint16, ClickHandlerPtr> &links = {}) {
-			push(std::make_unique<MediaGenericTextPart>(
-				std::move(text),
-				margins,
-				st::defaultTextStyle,
-				links));
-		};
+		auto pushText = MakePushText(push);
 		const auto isSingleWinner = (data->winnersCount == 1);
 		pushText(
 			(isSingleWinner
 				? tr::lng_prizes_results_title_one
-				: tr::lng_prizes_results_title)(tr::now, Ui::Text::Bold),
+				: tr::lng_prizes_results_title)(tr::now, tr::bold),
 			st::chatGiveawayPrizesTitleMargin);
 		const auto showGiveawayHandler = JumpToMessageClickHandler(
 			data->channel,
@@ -271,14 +262,14 @@ auto GenerateGiveawayResults(
 				lt_count,
 				quantity,
 				lt_link,
-				Ui::Text::Link(tr::lng_prizes_results_link(tr::now)),
-				Ui::Text::RichLangValue),
+				tr::link(tr::lng_prizes_results_link(tr::now)),
+				tr::rich),
 			st::chatGiveawayPrizesMargin,
 			{ { 1, showGiveawayHandler } });
 		pushText(
 			(isSingleWinner
 				? tr::lng_prizes_results_winner
-				: tr::lng_prizes_results_winners)(tr::now, Ui::Text::Bold),
+				: tr::lng_prizes_results_winners)(tr::now, tr::bold),
 			st::chatGiveawayPrizesTitleMargin);
 
 		push(std::make_unique<PeerBubbleListPart>(
@@ -286,7 +277,7 @@ auto GenerateGiveawayResults(
 			data->winners));
 		if (data->winnersCount > data->winners.size()) {
 			pushText(
-				Ui::Text::Bold(tr::lng_prizes_results_more(
+				tr::bold(tr::lng_prizes_results_more(
 					tr::now,
 					lt_count,
 					data->winnersCount - data->winners.size())),

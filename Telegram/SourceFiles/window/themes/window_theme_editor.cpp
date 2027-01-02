@@ -7,38 +7,36 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/themes/window_theme_editor.h"
 
+#include "base/call_delayed.h"
+#include "base/parse_helper.h"
+#include "boxes/abstract_box.h"
+#include "core/application.h"
+#include "core/file_utilities.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "mainwindow.h"
+#include "storage/localstorage.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/image/image_prepare.h"
+#include "ui/style/style_palette_colorizer.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/dropdown_menu.h"
+#include "ui/widgets/multi_select.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
 #include "window/themes/window_theme.h"
 #include "window/themes/window_theme_editor_block.h"
 #include "window/themes/window_theme_editor_box.h"
 #include "window/themes/window_themes_embedded.h"
 #include "window/window_controller.h"
-#include "main/main_account.h"
-#include "mainwindow.h"
-#include "storage/localstorage.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/widgets/color_editor.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/multi_select.h"
-#include "ui/widgets/dropdown_menu.h"
-#include "ui/toast/toast.h"
-#include "ui/style/style_palette_colorizer.h"
-#include "ui/image/image_prepare.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "boxes/abstract_box.h"
-#include "base/parse_helper.h"
-#include "base/zlib_help.h"
-#include "base/call_delayed.h"
-#include "core/file_utilities.h"
-#include "core/application.h"
-#include "lang/lang_keys.h"
-#include "styles/style_window.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_layers.h"
-#include "styles/style_boxes.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_window.h"
 
 namespace Window {
 namespace Theme {
@@ -401,25 +399,25 @@ Editor::Inner::Inner(QWidget *parent, const QString &path)
 	resize(st::windowMinWidth, st::windowMinHeight);
 
 	_context.resized.events(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		resizeToWidth(width());
 	}, lifetime());
 
 	using Context = EditorBlock::Context;
 	_context.pending.events(
-	) | rpl::start_with_next([=](const Context::EditionData &data) {
+	) | rpl::on_next([=](const Context::EditionData &data) {
 		applyEditing(data.name, data.copyOf, data.value);
 	}, lifetime());
 
 	_context.updated.events(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (_context.name.isEmpty() && _focusCallback) {
 			_focusCallback();
 		}
 	}, lifetime());
 
 	_context.scroll.events(
-	) | rpl::start_with_next([=](const Context::ScrollData &data) {
+	) | rpl::on_next([=](const Context::ScrollData &data) {
 		if (_scrollCallback) {
 			auto top = (data.type == EditorBlock::Type::Existing
 				? _existingRows
@@ -430,7 +428,7 @@ Editor::Inner::Inner(QWidget *parent, const QString &path)
 	}, lifetime());
 
 	Background()->updates(
-	) | rpl::start_with_next([=](const BackgroundUpdate &update) {
+	) | rpl::on_next([=](const BackgroundUpdate &update) {
 		if (_applyingUpdate || !Background()->editingTheme()) {
 			return;
 		}
@@ -533,18 +531,28 @@ void Editor::Inner::selectSkipPage(int delta, int direction) {
 		+ st::themeEditorDescriptionSkip
 		+ st::defaultTextStyle.font->height
 		+ st::themeEditorMargin.bottom();
-	for (auto i = 0, count = ceilclamp(delta, defaultRowHeight, 1, delta); i != count; ++i) {
+	const auto count = std::max(
+		(delta + defaultRowHeight - 1) / defaultRowHeight,
+		1);
+	for (auto i = 0; i != count; ++i) {
 		selectSkip(direction);
 	}
 }
 
 void Editor::Inner::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	p.setFont(st::boxTitleFont);
 	p.setPen(st::windowFg);
 	if (!_newRows->isHidden()) {
-		p.drawTextLeft(st::themeEditorMargin.left(), _existingRows->y() + _existingRows->height() + st::boxTitlePosition.y(), width(), tr::lng_theme_editor_new_keys(tr::now));
+		Ui::DrawTextLeft(
+			p,
+			st::themeEditorMargin.left(),
+			_existingRows->y()
+				+ _existingRows->height()
+				+ st::boxTitlePosition.y(),
+			width(),
+			tr::lng_theme_editor_new_keys(tr::now));
 	}
 }
 
@@ -725,7 +733,7 @@ void Editor::showMenu() {
 	_menu = base::make_unique_q<Ui::DropdownMenu>(
 		this,
 		st::dropdownMenuWithIcons);
-	_menu->setHiddenCallback([weak = Ui::MakeWeak(this), menu = _menu.get()]{
+	_menu->setHiddenCallback([weak = base::make_weak(this), menu = _menu.get()]{
 		menu->deleteLater();
 		if (weak && weak->_menu == menu) {
 			weak->_menu = nullptr;
@@ -902,13 +910,18 @@ void Editor::focusInEvent(QFocusEvent *e) {
 }
 
 void Editor::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	p.fillRect(e->rect(), st::dialogsBg);
 
 	p.setFont(st::boxTitleFont);
 	p.setPen(st::windowFg);
-	p.drawTextLeft(st::themeEditorMargin.left(), st::themeEditorMargin.top(), width(), tr::lng_theme_editor_title(tr::now));
+	Ui::DrawTextLeft(
+		p,
+		st::themeEditorMargin.left(),
+		st::themeEditorMargin.top(),
+		width(),
+		tr::lng_theme_editor_title(tr::now));
 }
 
 void Editor::closeWithConfirmation() {

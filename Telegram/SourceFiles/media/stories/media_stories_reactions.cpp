@@ -11,8 +11,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/unixtime.h"
 #include "boxes/premium_preview_box.h"
 #include "chat_helpers/compose/compose_show.h"
-#include "chat_helpers/stickers_lottie.h"
 #include "chat_helpers/stickers_emoji_pack.h"
+#include "chat_helpers/stickers_lottie.h"
 #include "data/data_changes.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
@@ -25,12 +25,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/media/history_view_sticker_player.h"
 #include "history/view/reactions/history_view_reactions_selector.h"
 #include "history/view/history_view_element.h"
-#include "history/history_item_reply_markup.h"
-#include "history/history_item.h"
 #include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_reply_markup.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "media/stories/media_stories_controller.h"
-#include "lang/lang_keys.h"
 #include "ui/chat/chat_style.h"
 #include "ui/effects/emoji_fly_animation.h"
 #include "ui/effects/path_shift_gradient.h"
@@ -40,8 +40,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/animated_icon.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
-#include "styles/style_chat_helpers.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_chat_helpers.h"
 #include "styles/style_media_view.h"
 #include "styles/style_widgets.h"
 #include "styles/style_window.h"
@@ -74,6 +75,7 @@ public:
 		const Data::SuggestedReaction &reaction);
 
 	void setAreaGeometry(QRect geometry, float64 radius) override;
+	void setContentRect(QRect rect, int radius) override;
 	void updateReactionsCount(int count) override;
 	void playEffect() override;
 	bool contains(QPoint point) override;
@@ -129,6 +131,7 @@ private:
 	std::unique_ptr<Ui::ReactionFlyAnimation> _effect;
 	std::vector<Stopping> _effectStopping;
 	QRect _effectTarget;
+	QRect _contentRect;
 
 };
 
@@ -141,6 +144,7 @@ public:
 		rpl::producer<bool> weatherInCelsius);
 
 	void setAreaGeometry(QRect geometry, float64 radius) override;
+	void setContentRect(QRect rect, int radius) override;
 	void updateReactionsCount(int count) override;
 	void playEffect() override;
 	bool contains(QPoint point) override;
@@ -168,6 +172,7 @@ private:
 
 	std::shared_ptr<HistoryView::StickerPlayer> _sticker;
 	rpl::lifetime _lifetime;
+	QRect _contentRect;
 
 };
 
@@ -205,6 +210,18 @@ private:
 	return (luminance > 0.705) ? QColor(0, 0, 0) : QColor(255, 255, 255);
 }
 
+void ClipToContentRect(
+		QPainter &p,
+		QRect contentRect,
+		QRect widgetGeometry) {
+	if (contentRect.isEmpty()
+		|| contentRect.contains(widgetGeometry)) {
+		return;
+	}
+	p.setClipRect(QRectF(
+		contentRect.translated(-widgetGeometry.topLeft())));
+}
+
 ReactionView::ReactionView(
 	QWidget *parent,
 	not_null<Main::Session*> session,
@@ -221,7 +238,7 @@ ReactionView::ReactionView(
 	GenerateFakeItem(
 		delegate(),
 		session->data().history(PeerData::kServiceNotificationsId))) {
-	style::PaletteChanged() | rpl::start_with_next([=] {
+	style::PaletteChanged() | rpl::on_next([=] {
 		_background = QImage();
 	}, lifetime());
 
@@ -256,8 +273,8 @@ ReactionView::ReactionView(
 		- st::msgMargin.bottom();
 
 	session->data().viewRepaintRequest(
-	) | rpl::start_with_next([=](not_null<const Element*> element) {
-		if (element == view) {
+	) | rpl::on_next([=](Data::RequestViewRepaint data) {
+		if (data.view == view) {
 			update();
 		}
 	}, lifetime());
@@ -292,6 +309,10 @@ void ReactionView::setAreaGeometry(QRect geometry, float64 radius) {
 		(1. - kSuggestedReactionSize) * _size / 2));
 	_effectTarget = geometry.marginsRemoved({ sub, sub, sub, sub });
 	updateEffectGeometry();
+}
+
+void ReactionView::setContentRect(QRect rect, int radius) {
+	_contentRect = rect;
 }
 
 void ReactionView::updateReactionsCount(int count) {
@@ -350,6 +371,9 @@ void ReactionView::playEffect() {
 }
 
 bool ReactionView::contains(QPoint point) {
+	if (!_contentRect.isEmpty() && !_contentRect.contains(point)) {
+		return false;
+	}
 	const auto circle = _apiGeometry;
 	const auto radius = std::min(circle.width(), circle.height()) / 2;
 	const auto delta = circle.center() - point;
@@ -374,7 +398,7 @@ void ReactionView::createEffectCanvas() {
 	const auto raw = _effectCanvas.get();
 	raw->setAttribute(Qt::WA_TransparentForMouseEvents);
 	raw->show();
-	raw->paintRequest() | rpl::start_with_next([=] {
+	raw->paintRequest() | rpl::on_next([=] {
 		if (!_effect || _effect->finished()) {
 			crl::on_main(_effectCanvas.get(), [=] {
 				_effect = nullptr;
@@ -386,6 +410,7 @@ void ReactionView::createEffectCanvas() {
 		const auto now = crl::now();
 		auto p = QPainter(raw);
 		auto hq = PainterHighQualityEnabler(p);
+		ClipToContentRect(p, _contentRect, raw->geometry());
 		_effectStopping.erase(ranges::remove_if(_effectStopping, [&](
 				const Stopping &stopping) {
 			if (!stopping.animation.animating()
@@ -425,10 +450,12 @@ not_null<HistoryView::ElementDelegate*> ReactionView::delegate() {
 }
 
 void ReactionView::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	if (!_size) {
 		return;
-	} else if (_background.size() != size() * style::DevicePixelRatio()) {
+	}
+	ClipToContentRect(p, _contentRect, geometry());
+	if (_background.size() != size() * style::DevicePixelRatio()) {
 		cacheBackground();
 	}
 	p.drawImage(0, 0, _background);
@@ -544,7 +571,7 @@ WeatherView::WeatherView(
 	setAttribute(Qt::WA_TransparentForMouseEvents);
 	show();
 
-	std::move(weatherInCelsius) | rpl::start_with_next([=](bool celsius) {
+	std::move(weatherInCelsius) | rpl::on_next([=](bool celsius) {
 		_celsius = celsius;
 		_background = {};
 		update();
@@ -565,7 +592,7 @@ void WeatherView::watchForSticker() {
 			return document != nullptr;
 		}) | rpl::take(
 			1
-		) | rpl::start_with_next([=](not_null<DocumentData*> document) {
+		) | rpl::on_next([=](not_null<DocumentData*> document) {
 			setStickerFrom(document);
 			update();
 		}, lifetime());
@@ -594,6 +621,10 @@ void WeatherView::setAreaGeometry(QRect geometry, float64 radius) {
 	_background = {};
 }
 
+void WeatherView::setContentRect(QRect rect, int radius) {
+	_contentRect = rect;
+}
+
 void WeatherView::updateReactionsCount(int count) {
 	Unexpected("WeatherView::updateRactionsCount.");
 }
@@ -603,13 +634,17 @@ void WeatherView::playEffect() {
 }
 
 bool WeatherView::contains(QPoint point) {
+	if (!_contentRect.isEmpty() && !_contentRect.contains(point)) {
+		return false;
+	}
 	const auto geometry = _rect.translated(pos()).toRect();
 	const auto angle = -_data.area.rotation;
 	return geometry.contains(Rotated(point, geometry.center(), angle));
 }
 
 void WeatherView::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
+	ClipToContentRect(p, _contentRect, geometry());
 	if (_background.size() != size() * style::DevicePixelRatio()) {
 		cacheBackground();
 	}
@@ -656,10 +691,10 @@ void WeatherView::setStickerFrom(not_null<DocumentData*> document) {
 	media->goodThumbnailWanted();
 
 	rpl::single() | rpl::then(
-		document->owner().session().downloaderTaskFinished()
+		document->session().downloaderTaskFinished()
 	) | rpl::filter([=] {
 		return media->loaded();
-	}) | rpl::take(1) | rpl::start_with_next([=] {
+	}) | rpl::take(1) | rpl::on_next([=] {
 		const auto sticker = document->sticker();
 		if (sticker->isLottie()) {
 			_sticker = std::make_shared<HistoryView::LottiePlayer>(
@@ -713,7 +748,7 @@ void WeatherView::cacheBackground() {
 		return format(fahrenheit);
 	}().append(QChar(0xb0)).append(_celsius ? "C" : "F");
 	const auto metrics = QFontMetrics(_font);
-	const auto textWidth = qCeil(metrics.horizontalAdvance(text));
+	const auto textWidth = int(std::ceil(metrics.horizontalAdvance(text)));
 	_padding = int(_rect.height() / 5);
 	const auto fullWidth = (_emoji ? (_emojiSize - _padding) : 0)
 		+ textWidth
@@ -733,34 +768,6 @@ void WeatherView::cacheBackground() {
 
 [[nodiscard]] Data::ReactionId HeartReactionId() {
 	return { QString() + QChar(10084) };
-}
-
-[[nodiscard]] Data::PossibleItemReactionsRef LookupPossibleReactions(
-		not_null<Main::Session*> session) {
-	auto result = Data::PossibleItemReactionsRef();
-	const auto reactions = &session->data().reactions();
-	const auto &full = reactions->list(Data::Reactions::Type::Active);
-	const auto &top = reactions->list(Data::Reactions::Type::Top);
-	const auto &recent = reactions->list(Data::Reactions::Type::Recent);
-	const auto premiumPossible = session->premiumPossible();
-	auto added = base::flat_set<Data::ReactionId>();
-	result.recent.reserve(full.size());
-	for (const auto &reaction : ranges::views::concat(top, recent, full)) {
-		if (premiumPossible || !reaction.id.custom()) {
-			if (added.emplace(reaction.id).second) {
-				result.recent.push_back(&reaction);
-			}
-		}
-	}
-	result.customAllowed = premiumPossible;
-	const auto i = ranges::find(
-		result.recent,
-		reactions->favoriteId(),
-		&Data::Reaction::id);
-	if (i != end(result.recent) && i != begin(result.recent)) {
-		std::rotate(begin(result.recent), i, i + 1);
-	}
-	return result;
 }
 
 HistoryView::Context ReactionView::elementContext() {
@@ -907,9 +914,11 @@ void Reactions::Panel::attachToReactionButton(
 }
 
 void Reactions::Panel::create() {
-	auto reactions = LookupPossibleReactions(
+	auto reactions = Data::LookupPossibleReactions(
 		&_controller->uiShow()->session());
-	if (reactions.recent.empty()) {
+	if (reactions.recent.empty()
+		|| (_mode.current() == Mode::Message
+			&& _controller->videoStream())) {
 		return;
 	}
 	_parent = std::make_unique<Ui::RpWidget>(_controller->wrap().get());
@@ -917,7 +926,7 @@ void Reactions::Panel::create() {
 
 	const auto mode = _mode.current();
 
-	_parent->events() | rpl::start_with_next([=](not_null<QEvent*> e) {
+	_parent->events() | rpl::on_next([=](not_null<QEvent*> e) {
 		if (e->type() == QEvent::MouseButtonPress) {
 			const auto event = static_cast<QMouseEvent*>(e.get());
 			if (event->button() == Qt::LeftButton) {
@@ -944,10 +953,11 @@ void Reactions::Panel::create() {
 		[=](bool fast) { hide(mode); },
 		nullptr, // iconFactory
 		nullptr, // paused
-		true);
+		true,
+		_controller->wrap().get());
 
 	_selector->chosen(
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			HistoryView::Reactions::ChosenReaction reaction) {
 		_chosen.fire({ .reaction = reaction, .mode = mode });
 		hide(mode);
@@ -965,7 +975,7 @@ void Reactions::Panel::create() {
 	rpl::combine(
 		_controller->layoutValue(),
 		_shownValue.value()
-	) | rpl::start_with_next([=](const Layout &layout, float64 shown) {
+	) | rpl::on_next([=](const Layout &layout, float64 shown) {
 		const auto story = _controller->story();
 		const auto viewsReactionsMode = story && story->peer()->isChannel();
 		const auto width = margins.left()
@@ -996,11 +1006,11 @@ void Reactions::Panel::create() {
 	}, _selector->lifetime());
 
 	_selector->willExpand(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_expanded = true;
 	}, _selector->lifetime());
 
-	_selector->escapes() | rpl::start_with_next([=] {
+	_selector->escapes() | rpl::on_next([=] {
 		if (mode == Mode::Message) {
 			collapse(mode);
 		} else {
@@ -1021,7 +1031,7 @@ void Reactions::Panel::fadeOutSelector() {
 	raw->widget.setGeometry(geometry);
 	raw->widget.show();
 	raw->widget.paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (const auto opacity = raw->animation.value(0.)) {
 			auto p = QPainter(&raw->widget);
 			p.setOpacity(opacity);
@@ -1057,7 +1067,7 @@ void Reactions::Panel::updateShowState() {
 Reactions::Reactions(not_null<Controller*> controller)
 : _controller(controller)
 , _panel(std::make_unique<Panel>(_controller)) {
-	_panel->chosen() | rpl::start_with_next([=](Chosen &&chosen) {
+	_panel->chosen() | rpl::on_next([=](Chosen &&chosen) {
 		_chosen.fire(std::move(chosen));
 	}, _lifetime);
 }
@@ -1080,7 +1090,7 @@ auto Reactions::makeSuggestedReactionWidget(
 	const Data::SuggestedReaction &reaction)
 -> std::unique_ptr<StoryAreaView> {
 	return std::make_unique<ReactionView>(
-		_controller->wrap(),
+		_controller->areaWrap(),
 		&_controller->uiShow()->session(),
 		reaction);
 }
@@ -1090,7 +1100,7 @@ auto Reactions::makeWeatherAreaWidget(
 	rpl::producer<bool> weatherInCelsius)
 -> std::unique_ptr<StoryAreaView> {
 	return std::make_unique<WeatherView>(
-		_controller->wrap(),
+		_controller->areaWrap(),
 		&_controller->uiShow()->session(),
 		data,
 		std::move(weatherInCelsius));
@@ -1101,7 +1111,7 @@ void Reactions::setReplyFieldState(
 		rpl::producer<bool> hasSendText) {
 	std::move(
 		focused
-	) | rpl::start_with_next([=](bool focused) {
+	) | rpl::on_next([=](bool focused) {
 		_replyFocused = focused;
 		if (!_replyFocused) {
 			_panel->hideIfCollapsed(Reactions::Mode::Message);
@@ -1112,7 +1122,7 @@ void Reactions::setReplyFieldState(
 
 	std::move(
 		hasSendText
-	) | rpl::start_with_next([=](bool has) {
+	) | rpl::on_next([=](bool has) {
 		_hasSendText = has;
 		if (_replyFocused) {
 			if (_hasSendText) {
@@ -1143,7 +1153,7 @@ auto Reactions::attachToMenu(
 	using namespace HistoryView::Reactions;
 
 	const auto story = _controller->story();
-	if (!story || story->peer()->isSelf()) {
+	if (!story || story->peer()->isSelf() || story->call()) {
 		return AttachStripResult::Skipped;
 	}
 
@@ -1153,14 +1163,14 @@ auto Reactions::attachToMenu(
 		desiredPosition,
 		st::storiesReactionsPan,
 		show,
-		LookupPossibleReactions(&show->session()),
+		Data::LookupPossibleReactions(&show->session()),
 		TextWithEntities());
 	if (!result) {
 		return result.error();
 	}
 	const auto selector = *result;
 
-	selector->chosen() | rpl::start_with_next([=](ChosenReaction reaction) {
+	selector->chosen() | rpl::on_next([=](ChosenReaction reaction) {
 		menu->hideMenu();
 		_chosen.fire({ reaction, ReactionsMode::Reaction });
 	}, selector->lifetime());
@@ -1186,7 +1196,7 @@ void Reactions::showLikeFrom(Data::Story *story) {
 	_likeFromLifetime = story->session().changes().storyUpdates(
 		story,
 		Data::StoryUpdate::Flag::Reaction
-	) | rpl::start_with_next([=](const Data::StoryUpdate &update) {
+	) | rpl::on_next([=](const Data::StoryUpdate &update) {
 		setLikedIdFrom(update.story);
 	});
 }
@@ -1249,6 +1259,9 @@ void Reactions::animateAndProcess(Chosen &&chosen) {
 }
 
 void Reactions::assignLikedId(Data::ReactionId id) {
+	if (_liked.current() != id) {
+		_likeIconWaitLifetime.destroy();
+	}
 	invalidate_weak_ptrs(&_likeIconGuard);
 	_likeIcon = nullptr;
 	_liked = id;
@@ -1285,7 +1298,7 @@ void Reactions::initLikeIcon(
 	_likeIcon = std::make_unique<Ui::RpWidget>(_likeIconWidget);
 	const auto icon = _likeIcon.get();
 	icon->show();
-	_likeIconWidget->sizeValue() | rpl::start_with_next([=](QSize size) {
+	_likeIconWidget->sizeValue() | rpl::on_next([=](QSize size) {
 		icon->setGeometry(QRect(QPoint(), size));
 	}, icon->lifetime());
 
@@ -1352,7 +1365,7 @@ void Reactions::initLikeIcon(
 			});
 		}
 	};
-	icon->paintRequest() | rpl::start_with_next([=] {
+	icon->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(icon);
 		if (!fly->cache.isNull()) {
 			p.drawImage(0, 0, fly->cache);
@@ -1406,7 +1419,7 @@ void Reactions::waitForLikeIcon(
 	}) | rpl::flatten_latest(
 	) | rpl::filter(
 		rpl::mappers::_1
-	) | rpl::take(1) | rpl::start_with_next([=] {
+	) | rpl::take(1) | rpl::on_next([=] {
 		setLikedId(owner, id, true);
 
 		crl::on_main(&_likeIconGuard, [=] {
@@ -1454,7 +1467,7 @@ void Reactions::startReactionAnimation(
 		[] { return st::storiesComposeWhiteText->c; },
 		Data::CustomEmojiSizeTag::Isolated);
 	const auto layer = _reactionAnimation->layer();
-	wrap->paintRequest() | rpl::start_with_next([=] {
+	wrap->paintRequest() | rpl::on_next([=] {
 		if (!_reactionAnimation->paintBadgeFrame(target)) {
 			InvokeQueued(layer, [=] {
 				_reactionAnimation = nullptr;

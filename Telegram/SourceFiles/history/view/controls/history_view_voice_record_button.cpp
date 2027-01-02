@@ -7,11 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/controls/history_view_voice_record_button.h"
 
+#include "history/view/controls/voice_record/bubble.h"
+#include "lang/lang_keys.h"
+#include "lottie/lottie_icon.h"
+#include "ui/controls/rhi_overlay.h"
 #include "ui/paint/blobs.h"
 #include "ui/painter.h"
-#include "styles/style_chat.h"
+
 #include "styles/style_chat_helpers.h"
-#include "styles/style_layers.h"
 
 #include <QtMath>
 
@@ -24,11 +27,13 @@ constexpr auto kBlobAlpha = 76. / 255.;
 constexpr auto kBlobMaxSpeed = 5.0;
 constexpr auto kLevelDuration = 100. + 500. * 0.33;
 constexpr auto kBlobsScaleEnterDuration = crl::time(250);
+constexpr auto kVoiceIconIndex = 0;
+constexpr auto kRoundIconIndex = 1;
 
 auto Blobs() {
 	return std::vector<Ui::Paint::Blobs::BlobData>{
 		{
-			.segmentsCount = 9,
+			.segmentsCount = kRecordMinorSegments,
 			.minScale = 0.605229,
 			.minRadius = (float)st::historyRecordMinorBlobMinRadius,
 			.maxRadius = (float)st::historyRecordMinorBlobMaxRadius,
@@ -37,7 +42,7 @@ auto Blobs() {
 			.maxSpeed = kBlobMaxSpeed,
 		},
 		{
-			.segmentsCount = 12,
+			.segmentsCount = kRecordMajorSegments,
 			.minScale = 0.553943,
 			.minRadius = (float)st::historyRecordMajorBlobMinRadius,
 			.maxRadius = (float)st::historyRecordMajorBlobMaxRadius,
@@ -50,14 +55,18 @@ auto Blobs() {
 
 } // namespace
 
+std::unique_ptr<Ui::Paint::Blobs> MakeVoiceRecordBlobs(float maxLevel) {
+	return std::make_unique<Ui::Paint::Blobs>(
+		Blobs(),
+		kLevelDuration,
+		maxLevel);
+}
+
 VoiceRecordButton::VoiceRecordButton(
 	not_null<Ui::RpWidget*> parent,
 	const style::RecordBar &st)
 : AbstractButton(parent)
-, _blobs(std::make_unique<Ui::Paint::Blobs>(
-	Blobs(),
-	kLevelDuration,
-	kMaxLevel))
+, _blobs(MakeVoiceRecordBlobs(kMaxLevel))
 , _center(_blobs->maxRadius()) {
 	resize(_center * 2, _center * 2);
 	init();
@@ -67,10 +76,70 @@ VoiceRecordButton::~VoiceRecordButton() = default;
 
 void VoiceRecordButton::requestPaintLevel(quint16 level) {
 	if (_blobsHideLastTime) {
-		 return;
+		return;
 	}
 	_blobs->setLevel(level);
-	update();
+}
+
+float64 VoiceRecordButton::currentLevel() const {
+	return _blobs->currentLevel();
+}
+
+RecordBubbleFrame VoiceRecordButton::bubbleFrame() const {
+	const auto show = _showProgress.current();
+	const auto hidden = _blobsHideLastTime
+		? std::clamp(
+			(crl::now() - _blobsHideLastTime)
+				/ float64(kBlobsScaleEnterDuration),
+			0.,
+			1.)
+		: 0.;
+	const auto min = st::historyRecordMainBlobMinRadius;
+	const auto max = st::historyRecordMainBlobMaxRadius;
+	return {
+		.color = anim::color(
+			st::historyRecordVoiceFgInactive,
+			st::historyRecordVoiceFgActive,
+			_colorProgress),
+		.outerScale = float(show * (1. - hidden)),
+		.radius = float((min + (max - min) * currentLevel()) * show),
+		.center = float(_center),
+		.iconRadius = float(min),
+	};
+}
+
+void VoiceRecordButton::refreshBubble(bool iconChanged) {
+	const auto eligible = !_overlayFailed
+		&& isVisible()
+		&& _showProgress.current() == 1.
+		&& !_blobsHideLastTime
+		&& bubbleFrame().color.alpha() == 255
+		&& (Ui::RhiOverlayRect(this) == rect());
+	if (eligible && !_overlay) {
+		const auto failed = [=] {
+			crl::on_main(this, [=] {
+				_overlayFailed = true;
+				refreshBubble(true);
+			});
+		};
+		_overlay = CreateRecordBubbleOverlay(
+			this,
+			*_blobs,
+			[=] { return bubbleFrame(); },
+			failed);
+	}
+	const auto show = eligible && (_overlay != nullptr);
+	if (show != _overlayShown) {
+		_overlayShown = show;
+		_overlay->rpWidget()->setVisible(show);
+		iconChanged = true;
+	}
+	if (show) {
+		_overlay->rpWidget()->update();
+	}
+	if (!show || iconChanged) {
+		update();
+	}
 }
 
 void VoiceRecordButton::init() {
@@ -80,48 +149,27 @@ void VoiceRecordButton::init() {
 		anim::Disabled()
 	) | rpl::then(
 		anim::Disables()
-	) | rpl::start_with_next([=](bool hide) {
+	) | rpl::on_next([=](bool hide) {
 		if (hide) {
 			_blobs->setLevel(0.);
 		}
 		_blobsHideLastTime = hide ? crl::now() : 0;
+		if (hide && _overlayShown) {
+			refreshBubble(true);
+		}
 		if (!hide && !_animation.animating() && isVisible()) {
 			_animation.start();
 		}
 	}, lifetime());
 
-	const auto &mainRadiusMin = st::historyRecordMainBlobMinRadius;
-	const auto mainRadiusDiff = st::historyRecordMainBlobMaxRadius
-		- mainRadiusMin;
 	paintRequest(
-	) | rpl::start_with_next([=](const QRect &clip) {
+	) | rpl::on_next([=](const QRect &clip) {
 		auto p = QPainter(this);
-
-		const auto hideProgress = _blobsHideLastTime
-			? 1. - std::clamp(
-				((crl::now() - _blobsHideLastTime)
-					/ (float64)kBlobsScaleEnterDuration),
-				0.,
-				1.)
-			: 1.;
 		const auto showProgress = _showProgress.current();
 		const auto complete = (showProgress == 1.);
-
 		p.translate(_center, _center);
-		PainterHighQualityEnabler hq(p);
-		const auto brush = QBrush(anim::color(
-			st::historyRecordVoiceFgInactive,
-			st::historyRecordVoiceFgActive,
-			_colorProgress));
-
-		_blobs->paint(p, brush, showProgress * hideProgress);
-
-		const auto radius = (mainRadiusMin
-			+ (mainRadiusDiff * _blobs->currentLevel())) * showProgress;
-
-		p.setPen(Qt::NoPen);
-		p.setBrush(brush);
-		p.drawEllipse(QPointF(), radius, radius);
+		auto hq = PainterHighQualityEnabler(p);
+		PaintRecordBubble(p, *_blobs, bubbleFrame(), _overlayShown);
 
 		if (!complete) {
 			p.setOpacity(showProgress);
@@ -135,22 +183,28 @@ void VoiceRecordButton::init() {
 				p.scale(scale, scale);
 			}
 			const auto state = *currentState;
-			const auto icon = (state == Type::Send)
-				? st::historySendIcon
-				: (state == Type::Record)
-				? st::historyRecordVoiceActive
-				: st::historyRecordRoundActive;
-			const auto position = (state == Type::Send)
-				? st::historyRecordSendIconPosition
-				: (state == Type::Record)
-				? QPoint(0, 0)
-				: st::historyRecordRoundIconPosition;
-			icon.paint(
-				p,
-				-icon.width() / 2 + position.x(),
-				-icon.height() / 2 + position.y(),
-				0,
-				st::historyRecordVoiceFgActiveIcon->c);
+			if (state == Type::Send) {
+				const auto icon = st::historySendIcon;
+				const auto position = st::historyRecordSendIconPosition;
+				icon.paint(
+					p,
+					-icon.width() / 2 + position.x(),
+					-icon.height() / 2 + position.y(),
+					0,
+					st::historyRecordVoiceFgActiveIcon->c);
+			} else {
+				const auto index = (state == Type::Record)
+					? kVoiceIconIndex
+					: kRoundIconIndex;
+				const auto &icon = _voiceRoundIcons[index];
+				if (!icon) {
+					initVoiceRoundIcon(index);
+				}
+				icon->paintInCenter(
+					p,
+					rect().translated(-_center, -_center),
+					st::historyRecordVoiceFgActiveIcon->c);
+			}
 		}
 	}, lifetime());
 
@@ -162,7 +216,7 @@ void VoiceRecordButton::init() {
 		}
 		_blobs->updateLevel(now - _lastUpdateTime);
 		_lastUpdateTime = now;
-		update();
+		refreshBubble(false);
 		return true;
 	});
 
@@ -170,11 +224,14 @@ void VoiceRecordButton::init() {
 		shownValue(),
 		_showProgress.value(
 		) | rpl::map(rpl::mappers::_1 != 0.) | rpl::distinct_until_changed()
-	) | rpl::start_with_next([=](bool show) {
+	) | rpl::on_next([=](bool show) {
 		setVisible(show);
 		setMouseTracking(show);
 		if (!show) {
 			_animation.stop();
+			if (_overlayShown) {
+				refreshBubble(true);
+			}
 			_showProgress = 0.;
 			_blobs->resetLevel();
 			_state = Type::Record;
@@ -187,12 +244,18 @@ void VoiceRecordButton::init() {
 
 	actives(
 	) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](bool active) {
+	) | rpl::on_next([=](bool active) {
 		setPointerCursor(active);
 	}, lifetime());
 
 	_state.changes(
-	) | rpl::start_with_next([=](Type newState) {
+	) | rpl::on_next([=](Type newState) {
+		if (_showProgress.current() == 0.) {
+			_stateChangedAnimation.stop();
+			*currentState = newState;
+			update();
+			return;
+		}
 		const auto to = 1.;
 		auto callback = [=](float64 value) {
 			if (value >= (to * .5)) {
@@ -203,6 +266,18 @@ void VoiceRecordButton::init() {
 		constexpr auto kDuration = st::universalDuration * 2;
 		_stateChangedAnimation.start(std::move(callback), 0., to, kDuration);
 	}, lifetime());
+}
+
+void VoiceRecordButton::initVoiceRoundIcon(int index) {
+	Expects(index >= 0 && index < 2);
+
+	_voiceRoundIcons[index] = Lottie::MakeIcon({
+		.path = ((index == kVoiceIconIndex)
+			? u":/animations/chat/voice_to_video.tgs"_q
+			: u":/animations/chat/video_to_voice.tgs"_q),
+		.sizeOverride = st::historySend.recordSize,
+		.colorizeUsingAlpha = true,
+	});
 }
 
 rpl::producer<bool> VoiceRecordButton::actives() const {
@@ -246,7 +321,7 @@ bool VoiceRecordButton::inCircle(const QPoint &localPos) const {
 
 void VoiceRecordButton::requestPaintProgress(float64 progress) {
 	_showProgress = progress;
-	update();
+	refreshBubble(true);
 }
 
 void VoiceRecordButton::requestPaintColor(float64 progress) {
@@ -254,11 +329,24 @@ void VoiceRecordButton::requestPaintColor(float64 progress) {
 		return;
 	}
 	_colorProgress = progress;
-	update();
+	refreshBubble(true);
 }
 
 void VoiceRecordButton::setType(Type state) {
 	_state = state;
+
+	setAccessibleName([&] {
+		switch (state) {
+		case Type::Send:
+			return tr::lng_send_button(tr::now);
+		case Type::Record:
+			return tr::lng_send_action_record_round(tr::now);
+		case Type::Round:
+			return tr::lng_send_action_record_round(tr::now);
+		}
+		Unexpected("Voice record button type.");
+	}());
+
 }
 
 } // namespace HistoryView::Controls

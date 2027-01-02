@@ -7,6 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+class PeerData;
+
+namespace Main {
+class Session;
+} // namespace Main
+
 namespace Window {
 class SessionController;
 } // namespace Window
@@ -17,12 +23,19 @@ class RpWidget;
 
 namespace Api {
 
+void RemoveChatFilter(
+	not_null<Main::Session*> session,
+	FilterId filterId,
+	const std::vector<not_null<PeerData*>> &leave,
+	Fn<void()> done,
+	Fn<void()> fail);
+
 class RemoveComplexChatFilter final {
 public:
 	RemoveComplexChatFilter();
 
 	void request(
-		QPointer<Ui::RpWidget> widget,
+		base::weak_qptr<Ui::RpWidget> widget,
 		base::weak_ptr<Window::SessionController> weak,
 		FilterId id);
 

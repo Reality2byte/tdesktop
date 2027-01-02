@@ -9,14 +9,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_peer.h"
 #include "info/profile/info_profile_values.h"
-#include "ui/controls/userpic_button.h"
+#include "ui/controls/userpic.h"
+#include "ui/widgets/labels.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
-#include "ui/widgets/labels.h"
-#include "styles/style_boxes.h"
+
 #include "styles/style_channel_earn.h"
 #include "styles/style_chat.h"
 #include "styles/style_layers.h"
+#include "styles/style_userpic_button.h"
 
 namespace Ui {
 
@@ -26,7 +27,7 @@ object_ptr<Ui::RpWidget> CreatePeerBubble(
 	auto owned = object_ptr<Ui::RpWidget>(parent);
 	const auto peerBubble = owned.data();
 	peerBubble->setAttribute(Qt::WA_TransparentForMouseEvents);
-	const auto left = Ui::CreateChild<Ui::UserpicButton>(
+	const auto left = Ui::CreateChild<Ui::Userpic>(
 		peerBubble,
 		peer,
 		st::uploadUserpicButton);
@@ -39,12 +40,12 @@ object_ptr<Ui::RpWidget> CreatePeerBubble(
 	rpl::combine(
 		left->sizeValue(),
 		right->sizeValue()
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			const QSize &leftSize,
 			const QSize &rightSize) {
-		peerBubble->resize(
-			leftSize.width() + rightSize.width() + rect::m::sum::h(padding),
-			leftSize.height());
+		peerBubble->setNaturalWidth(
+			leftSize.width() + rightSize.width() + rect::m::sum::h(padding));
+		peerBubble->resize(peerBubble->naturalWidth(), leftSize.height());
 		left->moveToLeft(0, 0);
 		right->moveToRight(padding.right() + st::lineWidth, padding.top());
 		const auto maxRightSize = parent->width()
@@ -56,7 +57,7 @@ object_ptr<Ui::RpWidget> CreatePeerBubble(
 		}
 	}, peerBubble->lifetime());
 	peerBubble->paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto p = QPainter(peerBubble);
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);

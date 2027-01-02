@@ -22,6 +22,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_settings.h"
 
 namespace Settings {
@@ -112,7 +113,7 @@ not_null<FilterChatsPreview*> SetupBusinessChatsPreview(
 		base::flat_set<not_null<History*>>(begin(peers), end(peers))));
 
 	preview->flagRemoved(
-	) | rpl::start_with_next([=](Flag flag) {
+	) | rpl::on_next([=](Flag flag) {
 		*locked = true;
 		*data = Data::BusinessChats{
 			data->current().types & ~FlagsToTypes(flag),
@@ -122,7 +123,7 @@ not_null<FilterChatsPreview*> SetupBusinessChatsPreview(
 	}, preview->lifetime());
 
 	preview->peerRemoved(
-	) | rpl::start_with_next([=](not_null<History*> history) {
+	) | rpl::on_next([=](not_null<History*> history) {
 		auto list = data->current().list;
 		list.erase(
 			ranges::remove(list, not_null(history->peer->asUser())),
@@ -139,7 +140,7 @@ not_null<FilterChatsPreview*> SetupBusinessChatsPreview(
 	data->changes(
 	) | rpl::filter([=] {
 		return !*locked;
-	}) | rpl::start_with_next([=](const Data::BusinessChats &rules) {
+	}) | rpl::on_next([=](const Data::BusinessChats &rules) {
 		auto &&peers = rules.list | ranges::views::transform([=](
 				not_null<UserData*> user) {
 			return user->owner().history(user);
@@ -169,7 +170,8 @@ void AddBusinessRecipientsSelector(
 		*data = std::move(now);
 	};
 	const auto &current = data->current();
-	const auto all = current.allButExcluded || current.included.empty();
+	const auto all = current.allButExcluded
+		|| (!includeWithExcluded && current.included.empty());
 	const auto group = std::make_shared<Ui::RadiobuttonGroup>(
 		all ? kAllExcept : kSelectedOnly);
 	container->add(
@@ -225,7 +227,8 @@ void AddBusinessRecipientsSelector(
 							end(data.included.list));
 					}
 				}
-				if (!value.empty()) {
+				if (!value.empty()
+					&& (data.allButExcluded || !includeWithExcluded)) {
 					data.included = {};
 				}
 				data.excluded = std::move(value);
@@ -245,11 +248,11 @@ void AddBusinessRecipientsSelector(
 		rpl::variable<Data::BusinessChats>
 	>(data->current().excluded);
 	data->changes(
-	) | rpl::start_with_next([=](const Data::BusinessRecipients &value) {
+	) | rpl::on_next([=](const Data::BusinessRecipients &value) {
 		*excluded = value.excluded;
 	}, lifetime);
 	excluded->changes(
-	) | rpl::start_with_next([=](Data::BusinessChats &&value) {
+	) | rpl::on_next([=](Data::BusinessChats &&value) {
 		change([&](Data::BusinessRecipients &data) {
 			data.excluded = std::move(value);
 		});
@@ -303,11 +306,11 @@ void AddBusinessRecipientsSelector(
 		rpl::variable<Data::BusinessChats>
 	>(data->current().included);
 	data->changes(
-	) | rpl::start_with_next([=](const Data::BusinessRecipients &value) {
+	) | rpl::on_next([=](const Data::BusinessRecipients &value) {
 		*included = value.included;
 	}, lifetime);
 	included->changes(
-	) | rpl::start_with_next([=](Data::BusinessChats &&value) {
+	) | rpl::on_next([=](Data::BusinessChats &&value) {
 		change([&](Data::BusinessRecipients &data) {
 			data.included = std::move(value);
 		});
@@ -315,8 +318,10 @@ void AddBusinessRecipientsSelector(
 
 	SetupBusinessChatsPreview(includeInner, included);
 	included->value(
-	) | rpl::start_with_next([=](const Data::BusinessChats &value) {
-		if (value.empty() && group->current() == kSelectedOnly) {
+	) | rpl::on_next([=](const Data::BusinessChats &value) {
+		if (!includeWithExcluded
+			&& value.empty()
+			&& group->current() == kSelectedOnly) {
 			group->setValue(kAllExcept);
 		}
 	}, lifetime);
@@ -328,7 +333,10 @@ void AddBusinessRecipientsSelector(
 	includeWrap->finishAnimating();
 
 	group->setChangedCallback([=](int value) {
-		if (value == kSelectedOnly && data->current().included.empty()) {
+		if (data->current().allButExcluded == (value == kAllExcept)) {
+			return;
+		} else if (value == kSelectedOnly
+			&& data->current().included.empty()) {
 			group->setValue(kAllExcept);
 			addIncluded();
 			return;
@@ -337,6 +345,23 @@ void AddBusinessRecipientsSelector(
 			data.allButExcluded = (value == kAllExcept);
 		});
 	});
+	data->changes(
+	) | rpl::on_next([=] {
+		group->setValue(data->current().allButExcluded
+			? kAllExcept
+			: kSelectedOnly);
+	}, lifetime);
+	lifetime.add([=] {
+		group->setChangedCallback(nullptr);
+	});
+}
+
+Data::BusinessRecipients MessageRecipients(Data::BusinessRecipients value) {
+	auto &used = value.allButExcluded ? value.excluded : value.included;
+	auto &unused = value.allButExcluded ? value.included : value.excluded;
+	ranges::sort(used.list, ranges::less(), &UserData::id);
+	unused = {};
+	return value;
 }
 
 int ShortcutsCount(not_null<Main::Session*> session) {
@@ -348,15 +373,6 @@ int ShortcutsCount(not_null<Main::Session*> session) {
 		}
 	}
 	return result;
-}
-
-rpl::producer<int> ShortcutsCountValue(not_null<Main::Session*> session) {
-	const auto messages = &session->data().shortcutMessages();
-	return rpl::single(rpl::empty) | rpl::then(
-		messages->shortcutsChanged()
-	) | rpl::map([=] {
-		return ShortcutsCount(session);
-	});
 }
 
 int ShortcutMessagesCount(
@@ -382,10 +398,6 @@ rpl::producer<int> ShortcutMessagesCountValue(
 	});
 }
 
-bool ShortcutExists(not_null<Main::Session*> session, const QString &name) {
-	return ShortcutMessagesCount(session, name) > 0;
-}
-
 rpl::producer<bool> ShortcutExistsValue(
 		not_null<Main::Session*> session,
 		const QString &name) {
@@ -403,6 +415,13 @@ rpl::producer<int> ShortcutsLimitValue(not_null<Main::Session*> session) {
 	return appConfig->value() | rpl::map([=] {
 		return ShortcutsLimit(session);
 	});
+}
+
+bool CanHaveShortcut(
+		not_null<Main::Session*> session,
+		const QString &name) {
+	return ShortcutMessagesCount(session, name) > 0
+		|| ShortcutsCount(session) < ShortcutsLimit(session);
 }
 
 int ShortcutMessagesLimit(not_null<Main::Session*> session) {
@@ -423,7 +442,7 @@ BusinessShortcutId LookupShortcutId(
 		const QString &name) {
 	const auto messages = &session->data().shortcutMessages();
 	for (const auto &[id, shortcut] : messages->shortcuts().list) {
-		if (shortcut.name == name) {
+		if (id > 0 && shortcut.name == name) {
 			return id;
 		}
 	}

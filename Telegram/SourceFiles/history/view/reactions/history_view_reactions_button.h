@@ -9,10 +9,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/timer.h"
 #include "base/unique_qptr.h"
-#include "ui/effects/animations.h"
-#include "ui/effects/round_area_with_shadow.h"
 #include "history/view/reactions/history_view_reactions_strip.h"
 #include "ui/chat/chat_style.h" // Ui::ReactionPaintInfo
+#include "ui/effects/animations.h"
+#include "ui/effects/round_area_with_shadow.h"
 
 namespace Ui {
 struct ChatPaintContext;
@@ -55,10 +55,13 @@ struct ButtonParameters {
 	QPoint center;
 	QPoint pointer;
 	QPoint globalPointer;
+	int reactionsHeight = 0;
+	int keyboardHeight = 0;
 	int reactionsCount = 1;
 	int visibleTop = 0;
 	int visibleBottom = 0;
 	bool outside = false;
+	bool textWins = false;
 	bool cursorLeft = false;
 };
 
@@ -84,6 +87,7 @@ public:
 
 	[[nodiscard]] bool expandUp() const;
 	[[nodiscard]] bool isHidden() const;
+	[[nodiscard]] bool isExpanded() const;
 	[[nodiscard]] QRect geometry() const;
 	[[nodiscard]] int expandedHeight() const;
 	[[nodiscard]] int scroll() const;
@@ -147,7 +151,10 @@ public:
 
 	void updateButton(ButtonParameters parameters);
 	void paint(QPainter &p, const PaintContext &context);
-	[[nodiscard]] TextState buttonTextState(QPoint position) const;
+	[[nodiscard]] TextState buttonTextState(
+		QPoint position,
+		bool textWins = false) const;
+	[[nodiscard]] bool overExpandedButton(QPoint position) const;
 	void remove(FullMsgId context);
 
 	[[nodiscard]] bool consumeWheelEvent(not_null<QWheelEvent*> e);

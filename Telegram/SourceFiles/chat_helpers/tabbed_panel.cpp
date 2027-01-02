@@ -7,14 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/tabbed_panel.h"
 
-#include "ui/widgets/shadow.h"
-#include "ui/image/image_prepare.h"
-#include "ui/ui_utility.h"
-#include "chat_helpers/tabbed_selector.h"
-#include "window/window_session_controller.h"
-#include "mainwindow.h"
-#include "core/application.h"
 #include "base/options.h"
+#include "chat_helpers/tabbed_selector.h"
+#include "core/application.h"
+#include "data/stickers/data_stickers.h"
+#include "data/data_session.h"
+#include "main/main_session.h"
+#include "ui/image/image_prepare.h"
+#include "ui/widgets/shadow.h"
+#include "ui/ui_utility.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat_helpers.h"
 
 namespace ChatHelpers {
@@ -68,26 +71,28 @@ TabbedPanel::TabbedPanel(
 	: _ownedSelector.data())
 , _heightRatio(st::emojiPanHeightRatio)
 , _minContentHeight(st::emojiPanMinHeight)
-, _maxContentHeight(st::emojiPanMaxHeight) {
+, _maxContentHeight(st::emojiPanMaxHeight)
+, _shadow(_selector->st().showAnimation.shadow) {
 	Expects(_selector != nullptr);
 
 	_selector->setParent(this);
 	_selector->setRoundRadius(st::emojiPanRadius);
 	_selector->setAfterShownCallback([=](SelectorTab tab) {
-		if (_regularWindow) {
-			_regularWindow->enableGifPauseReason(_selector->level());
+		if (_regularWindow && !_hiding && !isHidden() && !_gifPauseLifetime) {
+			_gifPauseLifetime = _regularWindow->pauseGifs(_selector->level());
 		}
-		_pauseAnimations.fire(true);
 	});
 	_selector->setBeforeHidingCallback([=](SelectorTab tab) {
-		if (_regularWindow) {
-			_regularWindow->disableGifPauseReason(_selector->level());
-		}
-		_pauseAnimations.fire(false);
+		_gifPauseLifetime.destroy();
 	});
 	_selector->showRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		showFromSelector();
+	}, lifetime());
+	shownValue() | rpl::on_next([=](bool shown) {
+		if (!shown) {
+			_gifPauseLifetime.destroy();
+		}
 	}, lifetime());
 
 	resize(
@@ -103,19 +108,26 @@ TabbedPanel::TabbedPanel(
 	_hideTimer.setCallback([this] { hideByTimerOrLeave(); });
 
 	_selector->checkForHide(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (!rect().contains(mapFromGlobal(QCursor::pos()))) {
 			_hideTimer.callOnce(kDelayedHideTimeoutMs);
 		}
 	}, lifetime());
 
 	_selector->cancelled(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		hideAnimated();
 	}, lifetime());
 
+	if (_regularWindow) {
+		_regularWindow->session().data().stickers().gifWithCaptionSent(
+		) | rpl::on_next([=] {
+			hideAnimated();
+		}, lifetime());
+	}
+
 	_selector->slideFinished(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		InvokeQueued(this, [=] {
 			if (_hideAfterSlide) {
 				startOpacityAnimation(true);
@@ -126,7 +138,7 @@ TabbedPanel::TabbedPanel(
 	macWindowDeactivateEvents(
 	) | rpl::filter([=] {
 		return !isHidden() && !preventAutoHide();
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		hideAnimated();
 	}, lifetime());
 
@@ -138,14 +150,6 @@ TabbedPanel::TabbedPanel(
 
 not_null<TabbedSelector*> TabbedPanel::selector() const {
 	return _selector;
-}
-
-rpl::producer<bool> TabbedPanel::pauseAnimations() const {
-	return _pauseAnimations.events();
-}
-
-bool TabbedPanel::isSelectorStolen() const {
-	return (_selector->parent() != this);
 }
 
 void TabbedPanel::moveBottomRight(int bottom, int right) {
@@ -182,6 +186,10 @@ void TabbedPanel::setDesiredHeightValues(
 	updateContentHeight();
 }
 
+void TabbedPanel::setShowAnimationOrigin(Ui::PanelAnimation::Origin origin) {
+	_showAnimationOrigin = origin;
+}
+
 void TabbedPanel::setDropDown(bool dropDown) {
 	selector()->setDropDown(dropDown);
 	_dropDown = dropDown;
@@ -193,8 +201,8 @@ void TabbedPanel::updateContentHeight() {
 	auto availableHeight = _dropDown
 		? (parentWidget()->height() - _top - marginsHeight)
 		: (_bottom - marginsHeight);
-	auto wantedContentHeight = qRound(_heightRatio * availableHeight)
-		- addedHeight;
+	const auto wanted = int(base::SafeRound(_heightRatio * availableHeight));
+	auto wantedContentHeight = wanted - addedHeight;
 	auto contentHeight = marginsHeight + std::clamp(
 		wantedContentHeight,
 		_minContentHeight,
@@ -244,7 +252,7 @@ void TabbedPanel::paintEvent(QPaintEvent *e) {
 		hideFinished();
 	} else {
 		if (!_cache.isNull()) _cache = QPixmap();
-		Ui::Shadow::paint(p, innerRect(), width(), _selector->st().showAnimation.shadow);
+		_shadow.paint(p, innerRect(), st::emojiPanRadius);
 	}
 }
 
@@ -277,7 +285,7 @@ void TabbedPanel::leaveEventHook(QEvent *e) {
 	} else {
 		_hideTimer.callOnce(kHideTimeoutMs);
 	}
-	return TWidget::leaveEventHook(e);
+	return RpWidget::leaveEventHook(e);
 }
 
 void TabbedPanel::otherEnter() {
@@ -301,6 +309,7 @@ void TabbedPanel::otherLeave() {
 }
 
 void TabbedPanel::hideFast() {
+	_gifPauseLifetime.destroy();
 	if (isHidden()) return;
 
 	if (_selector && !_selector->isHidden()) {
@@ -368,19 +377,25 @@ void TabbedPanel::startOpacityAnimation(bool hiding) {
 
 void TabbedPanel::startShowAnimation() {
 	if (!_a_show.animating()) {
+		const auto ratio = style::DevicePixelRatio();
 		auto image = grabForAnimation();
+		if (image.size() != size() * ratio) {
+			// Rendering the selector can relayout the window and resize us.
+			image = grabForAnimation();
+		}
 
+		const auto origin = _showAnimationOrigin.value_or(_dropDown
+			? Ui::PanelAnimation::Origin::TopRight
+			: Ui::PanelAnimation::Origin::BottomRight);
 		_showAnimation = std::make_unique<Ui::PanelAnimation>(
 			_selector->st().showAnimation,
-			(_dropDown
-				? Ui::PanelAnimation::Origin::TopRight
-				: Ui::PanelAnimation::Origin::BottomRight));
-		auto inner = rect().marginsRemoved(st::emojiPanMargins);
+			origin);
+		const auto full = QRect(QPoint(), image.size() / ratio);
+		const auto inner = full.marginsRemoved(st::emojiPanMargins);
 		_showAnimation->setFinalImage(
 			std::move(image),
-			QRect(
-				inner.topLeft() * style::DevicePixelRatio(),
-				inner.size() * style::DevicePixelRatio()));
+			QRect(inner.topLeft() * ratio, inner.size() * ratio),
+			st::emojiPanRadius);
 		_showAnimation->setCornerMasks(Images::CornersMask(st::emojiPanRadius));
 		_showAnimation->start();
 	}
@@ -415,8 +430,16 @@ QImage TabbedPanel::grabForAnimation() {
 	return result;
 }
 
-void TabbedPanel::hideAnimated() {
-	if (isHidden() || _hiding) {
+void TabbedPanel::hideAnimated(HideOption option) {
+	if (isHidden()) {
+		return;
+	}
+	// There is no reason to worry about the message scheduling box
+	// while it moves the user to the separate scheduled section.
+	if (option == HideOption::IgnoreShow || _selector->hasMenu()) {
+		_shouldFinishHide = true;
+	}
+	if (_hiding) {
 		return;
 	}
 
@@ -426,10 +449,6 @@ void TabbedPanel::hideAnimated() {
 	} else {
 		startOpacityAnimation(true);
 	}
-
-	// There is no reason to worry about the message scheduling box
-	// while it moves the user to the separate scheduled section.
-	_shouldFinishHide = _selector->hasMenu();
 }
 
 void TabbedPanel::toggleAnimated() {
@@ -441,25 +460,23 @@ void TabbedPanel::toggleAnimated() {
 }
 
 void TabbedPanel::hideFinished() {
+	_gifPauseLifetime.destroy();
 	hide();
 	_a_show.stop();
 	_showAnimation.reset();
 	_cache = QPixmap();
 	_hiding = false;
+	_hideAfterSlide = false;
 	_shouldFinishHide = false;
 	_selector->hideFinished();
 }
 
 void TabbedPanel::showAnimated() {
-	_hideTimer.cancel();
-	_hideAfterSlide = false;
-	showStarted();
-}
-
-void TabbedPanel::showStarted() {
 	if (_shouldFinishHide) {
 		return;
 	}
+	_hideTimer.cancel();
+	_hideAfterSlide = false;
 	if (isHidden()) {
 		_selector->showStarted();
 		moveHorizontally();
@@ -512,6 +529,10 @@ bool TabbedPanel::overlaps(const QRect &globalRect) const {
 
 TabbedPanel::~TabbedPanel() {
 	hideFast();
+	if (_selector->parent() == this) {
+		_selector->setAfterShownCallback(nullptr);
+		_selector->setBeforeHidingCallback(nullptr);
+	}
 	if (!_ownedSelector && _regularWindow) {
 		_regularWindow->takeTabbedSelectorOwnershipFrom(this);
 	}

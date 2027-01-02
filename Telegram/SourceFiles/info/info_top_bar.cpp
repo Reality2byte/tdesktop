@@ -7,25 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/info_top_bar.h"
 
-#include "dialogs/ui/dialogs_stories_list.h"
-#include "lang/lang_keys.h"
-#include "info/info_wrap_widget.h"
-#include "info/info_controller.h"
-#include "info/profile/info_profile_values.h"
-#include "storage/storage_shared_media.h"
 #include "boxes/delete_messages_box.h"
-#include "boxes/peer_list_controllers.h"
-#include "main/main_session.h"
+#include "dialogs/ui/dialogs_stories_list.h"
+#include "info/profile/info_profile_values.h"
+#include "info/info_controller.h"
+#include "info/info_wrap_widget.h"
+#include "lang/lang_keys.h"
+#include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/widgets/shadow.h"
+#include "ui/widgets/tooltip.h"
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/search_field_controller.h"
-#include "data/data_session.h"
-#include "data/data_channel.h"
-#include "data/data_user.h"
+
 #include "styles/style_dialogs.h"
 #include "styles/style_info.h"
 
@@ -53,7 +48,7 @@ void TopBar::registerUpdateControlCallback(
 		QObject *guard,
 		Callback &&callback) {
 	_updateControlCallbacks[guard] =[
-		weak = Ui::MakeWeak(guard),
+		weak = base::make_weak(guard),
 		callback = std::forward<Callback>(callback)
 	](anim::type animated) {
 		if (!weak) {
@@ -82,6 +77,9 @@ void TopBar::setTitle(TitleDescriptor descriptor) {
 	}
 	if (_subtitle) {
 		delete _subtitle;
+	}
+	if (_badge) {
+		delete _badge;
 	}
 	const auto withSubtitle = !!descriptor.subtitle;
 	if (withSubtitle) {
@@ -114,6 +112,27 @@ void TopBar::setTitle(TitleDescriptor descriptor) {
 	registerToggleControlCallback(_title.data(), [=] {
 		return !selectionMode() && !storiesTitle() && !searchMode();
 	});
+	if (descriptor.badge) {
+		_badge = Ui::CreateChild<Ui::FadeWrap<Ui::FlatLabel>>(
+			this,
+			object_ptr<Ui::FlatLabel>(
+				this,
+				std::move(descriptor.badge),
+				_st.badge),
+			st::infoTopBarScale);
+		_badge->setDuration(st::infoTopBarDuration);
+		_badge->toggle(
+			!selectionMode() && !storiesTitle(),
+			anim::type::instant);
+		registerToggleControlCallback(_badge.data(), [=] {
+			return !selectionMode() && !storiesTitle() && !searchMode();
+		});
+		_badge->setAttribute(Qt::WA_TransparentForMouseEvents);
+		_badge->widthValue(
+		) | rpl::on_next([=] {
+			updateControlsGeometry(width());
+		}, _badge->lifetime());
+	}
 
 	if (_back) {
 		_title->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -134,6 +153,7 @@ void TopBar::enableBackButton() {
 		st::infoTopBarScale);
 	_back->setDuration(st::infoTopBarDuration);
 	_back->toggle(!selectionMode(), anim::type::instant);
+	_back->entity()->setAccessibleName(tr::lng_go_back(tr::now));
 	_back->entity()->clicks(
 	) | rpl::to_empty
 	| rpl::start_to_stream(_backClicks, _back->lifetime());
@@ -188,7 +208,7 @@ Ui::FadeWrap<Ui::RpWidget> *TopBar::pushButton(
 		!selectionMode() && !_searchModeEnabled,
 		anim::type::instant);
 	weak->widthValue(
-	) | rpl::start_with_next([this] {
+	) | rpl::on_next([this] {
 		updateControlsGeometry(width());
 	}, lifetime());
 	return weak;
@@ -215,7 +235,9 @@ void TopBar::clearSearchField() {
 }
 
 void TopBar::checkBeforeCloseByEscape(Fn<void()> close) {
-	if (_searchModeEnabled) {
+	if (_selectedItems.stickerPacks && selectionMode()) {
+		_selectionActionRequests.fire(SelectionAction::Clear);
+	} else if (_searchModeEnabled) {
 		if (_searchField && !_searchField->empty()) {
 			_searchField->setText({});
 		} else {
@@ -240,6 +262,7 @@ void TopBar::createSearchView(
 	});
 
 	_searchField = field;
+	field->customUpDown(true);
 	auto fieldWrap = Ui::CreateChild<Ui::FadeWrap<Ui::InputField>>(
 		wrap,
 		object_ptr<Ui::InputField>::fromRaw(field),
@@ -257,7 +280,7 @@ void TopBar::createSearchView(
 			*focusLifetime = field->shownValue()
 				| rpl::filter([](bool shown) { return shown; })
 				| rpl::take(1)
-				| rpl::start_with_next([=] { field->setFocus(); });
+				| rpl::on_next([=] { field->setFocus(); });
 		} else {
 			focusLifetime->destroy();
 		}
@@ -265,6 +288,7 @@ void TopBar::createSearchView(
 
 	auto button = base::make_unique_q<Ui::IconButton>(this, _st.search);
 	auto search = button.get();
+	search->setAccessibleName(tr::lng_dlg_filter(tr::now));
 	search->addClickHandler([=] { showSearch(); });
 	auto searchWrap = pushButton(std::move(button));
 	registerToggleControlCallback(searchWrap, [=] {
@@ -276,9 +300,20 @@ void TopBar::createSearchView(
 	auto cancel = Ui::CreateChild<Ui::CrossButton>(
 		wrap,
 		_st.searchRow.fieldCancel);
+	cancel->setAccessibleName(tr::lng_sr_cancel_search(tr::now));
 	registerToggleControlCallback(cancel, [=] {
 		return !selectionMode() && searchMode();
 	});
+
+	const auto updateCancelName = [=] {
+		const auto hasText = !field->getLastText().isEmpty();
+		cancel->setAccessibleName(hasText
+			? tr::lng_sr_clear_search(tr::now)
+			: tr::lng_sr_cancel_search(tr::now));
+	};
+	field->changes(
+	) | rpl::on_next(updateCancelName, cancel->lifetime());
+	updateCancelName();
 
 	cancel->addClickHandler([=] {
 		if (!field->getLastText().isEmpty()) {
@@ -290,7 +325,7 @@ void TopBar::createSearchView(
 	});
 
 	wrap->widthValue(
-	) | rpl::start_with_next([=](int newWidth) {
+	) | rpl::on_next([=](int newWidth) {
 		auto availableWidth = newWidth
 			- _st.searchRow.fieldCancelSkip;
 		fieldWrap->resizeToWidth(availableWidth);
@@ -301,7 +336,7 @@ void TopBar::createSearchView(
 	}, wrap->lifetime());
 
 	widthValue(
-	) | rpl::start_with_next([=](int newWidth) {
+	) | rpl::on_next([=](int newWidth) {
 		auto left = _back
 			? _st.back.width
 			: _st.titlePosition.x();
@@ -314,7 +349,7 @@ void TopBar::createSearchView(
 	}, wrap->lifetime());
 
 	field->alive(
-	) | rpl::start_with_done([=] {
+	) | rpl::on_done([=] {
 		field->setParent(nullptr);
 		removeButton(search);
 		clearSearchField();
@@ -325,7 +360,7 @@ void TopBar::createSearchView(
 
 	std::move(
 		shown
-	) | rpl::start_with_next([=](bool visible) {
+	) | rpl::on_next([=](bool visible) {
 		auto alreadyInSearch = !field->getLastText().isEmpty();
 		_searchModeAvailable = visible || alreadyInSearch;
 		updateControlsVisibility(anim::type::instant);
@@ -363,6 +398,14 @@ void TopBar::updateDefaultControlsGeometry(int newWidth) {
 		button->moveToRight(right, 0, newWidth);
 		right += button->width();
 	}
+	if (_badge) {
+		right += _st.badgeSkip;
+		_badge->moveToRight(
+			right,
+			(_st.height - _badge->height()) / 2,
+			newWidth);
+		right += _badge->width() + _st.badgeSkip;
+	}
 	if (_back) {
 		_back->setGeometryToLeft(
 			0,
@@ -380,10 +423,17 @@ void TopBar::updateDefaultControlsGeometry(int newWidth) {
 		const auto y = _subtitle
 			? _st.titleWithSubtitlePosition.y()
 			: _st.titlePosition.y();
+		const auto available = std::max(newWidth - right - x, 0);
+		_title->resizeToWidth(available);
 		_title->moveToLeft(x, y, newWidth);
 		if (_subtitle) {
+			const auto subtitleX = _back
+				? _st.back.width
+				: _st.subtitlePosition.x();
+			_subtitle->resizeToWidth(
+				std::max(newWidth - right - subtitleX, 0));
 			_subtitle->moveToLeft(
-				_back ? _st.back.width : _st.subtitlePosition.x(),
+				subtitleX,
 				_st.subtitlePosition.y(),
 				newWidth);
 		}
@@ -399,6 +449,10 @@ void TopBar::updateSelectionControlsGeometry(int newWidth) {
 	if (_canDelete) {
 		_delete->moveToRight(right, 0, newWidth);
 		right += _delete->width();
+	}
+	if (_selectedItems.stickerPacks) {
+		_archive->moveToRight(right, 0, newWidth);
+		right += _archive->width();
 	}
 	if (_canToggleStoryPin) {
 		_toggleStoryInProfile->moveToRight(right, 0, newWidth);
@@ -452,40 +506,14 @@ void TopBar::updateStoriesGeometry(int newWidth) {
 void TopBar::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 
-	auto highlight = _a_highlight.value(_highlight ? 1. : 0.);
-	if (_highlight && !_a_highlight.animating()) {
-		_highlight = false;
-		startHighlightAnimation();
-	}
 	if (!_roundRect) {
-		const auto brush = anim::brush(_st.bg, _st.highlightBg, highlight);
-		p.fillRect(e->rect(), brush);
-	} else if (highlight > 0.) {
-		p.setPen(Qt::NoPen);
-		p.setBrush(anim::brush(_st.bg, _st.highlightBg, highlight));
-		p.drawRoundedRect(
-			rect() + style::margins(0, 0, 0, _st.radius * 2),
-			_st.radius,
-			_st.radius);
+		p.fillRect(e->rect(), _st.bg);
 	} else {
 		_roundRect->paintSomeRounded(
 			p,
 			rect(),
 			RectPart::TopLeft | RectPart::TopRight);
 	}
-}
-
-void TopBar::highlight() {
-	_highlight = true;
-	startHighlightAnimation();
-}
-
-void TopBar::startHighlightAnimation() {
-	_a_highlight.start(
-		[this] { update(); },
-		_highlight ? 0. : 1.,
-		_highlight ? 1. : 0.,
-		_st.highlightDuration);
 }
 
 void TopBar::updateControlsVisibility(anim::type animated) {
@@ -534,7 +562,7 @@ void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
 		stories->setAttribute(Qt::WA_TransparentForMouseEvents);
 		label->setAttribute(Qt::WA_TransparentForMouseEvents);
 		stories->geometryValue(
-		) | rpl::start_with_next([=](QRect geometry) {
+		) | rpl::on_next([=](QRect geometry) {
 			const auto skip = _st.title.style.font->spacew;
 			label->move(
 				geometry.x() + geometry.width() + skip,
@@ -543,7 +571,7 @@ void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
 		rpl::combine(
 			_storiesWrap->positionValue(),
 			label->geometryValue()
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			button->resize(
 				label->x() + label->width() + _st.titlePosition.x(),
 				_st.height);
@@ -559,7 +587,7 @@ void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
 
 		rpl::duplicate(
 			last
-		) | rpl::start_with_next([=](const Content &content) {
+		) | rpl::on_next([=](const Content &content) {
 			const auto count = content.total;
 			if (_storiesCount != count) {
 				const auto was = (_storiesCount > 0);
@@ -579,17 +607,13 @@ void TopBar::setStories(rpl::producer<Dialogs::Stories::Content> content) {
 			}
 		}, _storiesLifetime);
 
-		_storiesLifetime.add([weak = QPointer<QWidget>(label)] {
-			delete weak.data();
+		_storiesLifetime.add([weak = base::make_weak(label)] {
+			delete weak.get();
 		});
 	} else {
 		_storiesCount = 0;
 	}
 	updateControlsVisibility(anim::type::instant);
-}
-
-void TopBar::setStoriesArchive(bool archive) {
-	_storiesArchive = archive;
 }
 
 void TopBar::setSelectedItems(SelectedItems &&items) {
@@ -628,16 +652,45 @@ void TopBar::updateSelectionState() {
 	_canDelete = computeCanDelete();
 	_canForward = computeCanForward();
 	_canUnpinStories = computeCanUnpinStories();
+	_canToggleStoryPin = computeCanToggleStoryPin();
+	_allStoriesInProfile = computeAllStoriesInProfile();
 	_selectionText->entity()->setValue(generateSelectedText());
 	_delete->toggle(_canDelete, anim::type::instant);
 	_forward->toggle(_canForward, anim::type::instant);
 	_toggleStoryInProfile->toggle(_canToggleStoryPin, anim::type::instant);
+	_toggleStoryInProfile->entity()->setIconOverride(
+		(_allStoriesInProfile
+			? &_st.storiesArchive.icon
+			: &_st.storiesSave.icon),
+		(_allStoriesInProfile
+			? &_st.storiesArchive.iconOver
+			: &_st.storiesSave.iconOver));
+	_toggleStoryInProfile->entity()->setAccessibleName(_allStoriesInProfile
+		? tr::lng_mediaview_archive_story(tr::now)
+		: tr::lng_mediaview_save_to_profile(tr::now));
+	_toggleStoryPin->entity()->setAccessibleName(_canUnpinStories
+		? tr::lng_context_unpin_from_top(tr::now)
+		: tr::lng_context_pin_to_top(tr::now));
 	_toggleStoryPin->toggle(_canToggleStoryPin, anim::type::instant);
 	_toggleStoryPin->entity()->setIconOverride(
 		_canUnpinStories ? &_st.storiesUnpin.icon : nullptr,
 		_canUnpinStories ? &_st.storiesUnpin.iconOver : nullptr);
 
+	updatePackSelectionControls();
 	updateSelectionControlsGeometry(width());
+}
+
+void TopBar::updatePackSelectionControls() {
+	const auto &packs = _selectedItems.stickerPacks;
+	const auto sending = packs && packs->sending;
+	_cancelSelection->entity()->setDisabled(sending);
+	_forward->entity()->setDisabled(sending);
+	_delete->entity()->setDisabled(sending);
+	_archive->entity()->setDisabled(sending);
+	const auto share = packs
+		? tr::lng_chat_link_share(tr::now)
+		: tr::lng_context_forward_selected(tr::now);
+	_forward->entity()->setAccessibleName(share);
 }
 
 void TopBar::createSelectionControls() {
@@ -652,17 +705,21 @@ void TopBar::createSelectionControls() {
 	_canForward = computeCanForward();
 	_canUnpinStories = computeCanUnpinStories();
 	_canToggleStoryPin = computeCanToggleStoryPin();
+	_allStoriesInProfile = computeAllStoriesInProfile();
 	_cancelSelection = wrap(Ui::CreateChild<Ui::FadeWrap<Ui::IconButton>>(
 		this,
 		object_ptr<Ui::IconButton>(this, _st.mediaCancel),
 		st::infoTopBarScale));
 	_cancelSelection->setDuration(st::infoTopBarDuration);
+	_cancelSelection->entity()->setAccessibleName(
+		tr::lng_context_clear_selection(tr::now));
 	_cancelSelection->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Clear
 	) | rpl::start_to_stream(
 		_selectionActionRequests,
 		_cancelSelection->lifetime());
+
 	_selectionText = wrap(Ui::CreateChild<Ui::FadeWrap<Ui::LabelWithNumbers>>(
 		this,
 		object_ptr<Ui::LabelWithNumbers>(
@@ -673,6 +730,11 @@ void TopBar::createSelectionControls() {
 		st::infoTopBarScale));
 	_selectionText->setDuration(st::infoTopBarDuration);
 	_selectionText->entity()->resize(0, _st.height);
+	_selectionText->naturalWidthValue(
+	) | rpl::skip(1) | rpl::on_next([=] {
+		updateSelectionControlsGeometry(width());
+	}, _selectionText->lifetime());
+
 	_forward = wrap(Ui::CreateChild<Ui::FadeWrap<Ui::IconButton>>(
 		this,
 		object_ptr<Ui::IconButton>(this, _st.mediaForward),
@@ -681,6 +743,11 @@ void TopBar::createSelectionControls() {
 		_forward.data(),
 		[this] { return selectionMode() && _canForward; });
 	_forward->setDuration(st::infoTopBarDuration);
+	Ui::InstallTooltip(_forward->entity(), [=] {
+		return _selectedItems.stickerPacks
+			? tr::lng_chat_link_share(tr::now)
+			: QString();
+	});
 	_forward->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Forward
@@ -697,6 +764,8 @@ void TopBar::createSelectionControls() {
 		_delete.data(),
 		[this] { return selectionMode() && _canDelete; });
 	_delete->setDuration(st::infoTopBarDuration);
+	_delete->entity()->setAccessibleName(
+		tr::lng_context_delete_selected(tr::now));
 	_delete->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::Delete
@@ -705,21 +774,44 @@ void TopBar::createSelectionControls() {
 		_cancelSelection->lifetime());
 	_delete->entity()->setVisible(_canDelete);
 
+	_archive = Ui::CreateChild<Ui::FadeWrap<Ui::IconButton>>(
+		this,
+		object_ptr<Ui::IconButton>(this, _st.storiesArchive),
+		st::infoTopBarScale);
+	registerToggleControlCallback(_archive.data(), [=] {
+		return selectionMode() && _selectedItems.stickerPacks.has_value();
+	});
+	_archive->toggle(false, anim::type::instant);
+	_archive->setDuration(st::infoTopBarDuration);
+	const auto archive = tr::lng_archived_add(tr::now);
+	_archive->entity()->setAccessibleName(archive);
+	Ui::InstallTooltip(_archive->entity(), [=] { return archive; });
+	_archive->entity()->clicks() | rpl::map_to(
+		SelectionAction::Archive
+	) | rpl::start_to_stream(
+		_selectionActionRequests,
+		_cancelSelection->lifetime());
+
 	_toggleStoryInProfile = wrap(
 		Ui::CreateChild<Ui::FadeWrap<Ui::IconButton>>(
 			this,
 			object_ptr<Ui::IconButton>(
 				this,
-				_storiesArchive ? _st.storiesSave : _st.storiesArchive),
+				_allStoriesInProfile ? _st.storiesArchive : _st.storiesSave),
 			st::infoTopBarScale));
 	registerToggleControlCallback(
 		_toggleStoryInProfile.data(),
 		[this] { return selectionMode() && _canToggleStoryPin; });
 	_toggleStoryInProfile->setDuration(st::infoTopBarDuration);
+	_toggleStoryInProfile->entity()->setAccessibleName(_allStoriesInProfile
+		? tr::lng_mediaview_archive_story(tr::now)
+		: tr::lng_mediaview_save_to_profile(tr::now));
 	_toggleStoryInProfile->entity()->clicks(
-	) | rpl::map_to(
-		SelectionAction::ToggleStoryInProfile
-	) | rpl::start_to_stream(
+	) | rpl::map([=] {
+		return _allStoriesInProfile
+			? SelectionAction::ToggleStoryToArchive
+			: SelectionAction::ToggleStoryToProfile;
+	}) | rpl::start_to_stream(
 		_selectionActionRequests,
 		_cancelSelection->lifetime());
 	_toggleStoryInProfile->entity()->setVisible(_canToggleStoryPin);
@@ -740,6 +832,9 @@ void TopBar::createSelectionControls() {
 		_toggleStoryPin.data(),
 		[this] { return selectionMode() && _canToggleStoryPin; });
 	_toggleStoryPin->setDuration(st::infoTopBarDuration);
+	_toggleStoryPin->entity()->setAccessibleName(_canUnpinStories
+		? tr::lng_context_unpin_from_top(tr::now)
+		: tr::lng_context_pin_to_top(tr::now));
 	_toggleStoryPin->entity()->clicks(
 	) | rpl::map_to(
 		SelectionAction::ToggleStoryPin
@@ -748,15 +843,20 @@ void TopBar::createSelectionControls() {
 		_cancelSelection->lifetime());
 	_toggleStoryPin->entity()->setVisible(_canToggleStoryPin);
 
+	updatePackSelectionControls();
 	updateControlsGeometry(width());
 }
 
 bool TopBar::computeCanDelete() const {
-	return ranges::all_of(_selectedItems.list, &SelectedItem::canDelete);
+	return _selectedItems.stickerPacks
+		? _selectedItems.stickerPacks->canRemove
+		: ranges::all_of(_selectedItems.list, &SelectedItem::canDelete);
 }
 
 bool TopBar::computeCanForward() const {
-	return ranges::all_of(_selectedItems.list, &SelectedItem::canForward);
+	return _selectedItems.stickerPacks
+		? _selectedItems.stickerPacks->canShare
+		: ranges::all_of(_selectedItems.list, &SelectedItem::canForward);
 }
 
 bool TopBar::computeCanUnpinStories() const {
@@ -764,17 +864,29 @@ bool TopBar::computeCanUnpinStories() const {
 }
 
 bool TopBar::computeCanToggleStoryPin() const {
+	return !_selectedItems.stickerPacks
+		&& ranges::all_of(
+			_selectedItems.list,
+			&SelectedItem::canToggleStoryPin);
+}
+
+bool TopBar::computeAllStoriesInProfile() const {
 	return ranges::all_of(
 		_selectedItems.list,
-		&SelectedItem::canToggleStoryPin);
+		&SelectedItem::storyInProfile);
 }
 
 Ui::StringWithNumbers TopBar::generateSelectedText() const {
-	return _selectedItems.title(_selectedItems.list.size());
+	const auto count = _selectedItems.stickerPacks
+		? _selectedItems.stickerPacks->count
+		: int(_selectedItems.list.size());
+	return _selectedItems.title(count);
 }
 
 bool TopBar::selectionMode() const {
-	return !_selectedItems.list.empty();
+	return _selectedItems.stickerPacks
+		? (_selectedItems.stickerPacks->count > 0)
+		: !_selectedItems.list.empty();
 }
 
 bool TopBar::storiesTitle() const {
@@ -783,14 +895,6 @@ bool TopBar::storiesTitle() const {
 
 bool TopBar::searchMode() const {
 	return _searchModeAvailable && _searchModeEnabled;
-}
-
-void TopBar::performForward() {
-	_selectionActionRequests.fire(SelectionAction::Forward);
-}
-
-void TopBar::performDelete() {
-	_selectionActionRequests.fire(SelectionAction::Delete);
 }
 
 } // namespace Info

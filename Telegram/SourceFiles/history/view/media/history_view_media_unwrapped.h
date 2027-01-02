@@ -7,9 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "history/view/media/history_view_media.h"
-#include "base/weak_ptr.h"
 #include "base/timer.h"
+#include "base/weak_ptr.h"
+#include "history/view/media/history_view_media.h"
+#include "ui/text/text.h"
+
+class QPainter;
 
 struct HistoryMessageVia;
 struct HistoryMessageReply;
@@ -28,7 +31,7 @@ public:
 		[[nodiscard]] virtual QSize countCurrentSize(int newWidth);
 
 		virtual void draw(
-			Painter &p,
+			QPainter &p,
 			const PaintContext &context,
 			const QRect &r) = 0;
 
@@ -58,14 +61,18 @@ public:
 		virtual bool hasTextForCopy() const {
 			return false;
 		}
+		virtual bool updateItemData() {
+			return false;
+		}
 		virtual ~Content() = default;
+
 	};
 
 	UnwrappedMedia(
 		not_null<Element*> parent,
 		std::unique_ptr<Content> content);
 
-	void draw(Painter &p, const PaintContext &context) const override;
+	void draw(QPainter &p, const PaintContext &context) const override;
 	PointState pointState(QPoint point) const override;
 	TextState textState(QPoint point, StateRequest request) const override;
 
@@ -86,12 +93,19 @@ public:
 	bool unwrapped() const override {
 		return true;
 	}
+	bool drawsOwnEphemeralBadge() const override {
+		return true;
+	}
 	bool customInfoLayout() const override {
 		return true;
 	}
 	QRect contentRectForReactions() const override;
 	std::optional<int> reactionButtonCenterOverride() const override;
 	QPoint resolveCustomInfoRightBottom() const override;
+
+	bool updateItemData() override {
+		return _content->updateItemData();
+	}
 
 	void stickerClearLoopPlayed() override {
 		_content->stickerClearLoopPlayed();
@@ -110,6 +124,7 @@ public:
 private:
 	struct SurroundingInfo {
 		QSize topicSize;
+		QSize ephemeralSize;
 		int height = 0;
 		int panelHeight = 0;
 		int forwardedHeight = 0;
@@ -119,6 +134,7 @@ private:
 			return (height > 0);
 		}
 	};
+	void refreshEphemeralText();
 	[[nodiscard]] SurroundingInfo surroundingInfo(
 		const TopicButton *topic,
 		const Reply *reply,
@@ -126,7 +142,7 @@ private:
 		const HistoryMessageForwarded *forwarded,
 		int outerw) const;
 	void drawSurrounding(
-		Painter &p,
+		QPainter &p,
 		const QRect &inner,
 		const PaintContext &context,
 		const TopicButton *topic,
@@ -138,6 +154,8 @@ private:
 	QSize countCurrentSize(int newWidth) override;
 
 	bool needInfoDisplay() const;
+	int bottomInfoWidth() const;
+	int bottomInfoHeight() const;
 	int additionalWidth(
 		const TopicButton *topic,
 		const Reply *reply,
@@ -158,8 +176,10 @@ private:
 	const HistoryMessageForwarded *getDisplayedForwardedInfo() const;
 
 	std::unique_ptr<Content> _content;
+	Ui::Text::String _ephemeralText = { 1 };
 	QSize _contentSize;
 	int _topAdded = 0;
+	int _viaAvailable = 0;
 	bool _additionalOnTop = false;
 
 };

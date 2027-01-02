@@ -21,6 +21,7 @@ public:
 	void remove(SharedMediaRemoveAll &&query);
 	void invalidate(SharedMediaInvalidateBottom &&query);
 	void unload(SharedMediaUnloadThread &&query);
+	void unload(SharedMediaUnloadAllTopics &&query);
 	rpl::producer<SharedMediaResult> query(SharedMediaQuery &&query) const;
 	SharedMediaResult snapshot(const SharedMediaQuery &query) const;
 	bool empty(const SharedMediaKey &key) const;
@@ -34,6 +35,7 @@ public:
 	void add(UserPhotosAddSlice &&query);
 	void remove(UserPhotosRemoveOne &&query);
 	void remove(UserPhotosRemoveAfter &&query);
+	void replace(UserPhotosReplace &&query);
 	rpl::producer<UserPhotosResult> query(UserPhotosQuery &&query) const;
 	rpl::producer<UserPhotosSliceUpdate> userPhotosSliceUpdated() const;
 
@@ -68,6 +70,10 @@ void Facade::Impl::invalidate(SharedMediaInvalidateBottom &&query) {
 }
 
 void Facade::Impl::unload(SharedMediaUnloadThread &&query) {
+	_sharedMedia.unload(std::move(query));
+}
+
+void Facade::Impl::unload(SharedMediaUnloadAllTopics &&query) {
 	_sharedMedia.unload(std::move(query));
 }
 
@@ -119,6 +125,10 @@ void Facade::Impl::remove(UserPhotosRemoveAfter &&query) {
 	return _userPhotos.remove(std::move(query));
 }
 
+void Facade::Impl::replace(UserPhotosReplace &&query) {
+	return _userPhotos.replace(std::move(query));
+}
+
 rpl::producer<UserPhotosResult> Facade::Impl::query(UserPhotosQuery &&query) const {
 	return _userPhotos.query(std::move(query));
 }
@@ -155,6 +165,10 @@ void Facade::invalidate(SharedMediaInvalidateBottom &&query) {
 }
 
 void Facade::unload(SharedMediaUnloadThread &&query) {
+	_impl->unload(std::move(query));
+}
+
+void Facade::unload(SharedMediaUnloadAllTopics &&query) {
 	_impl->unload(std::move(query));
 }
 
@@ -204,6 +218,10 @@ void Facade::remove(UserPhotosRemoveOne &&query) {
 
 void Facade::remove(UserPhotosRemoveAfter &&query) {
 	return _impl->remove(std::move(query));
+}
+
+void Facade::replace(UserPhotosReplace &&query) {
+	return _impl->replace(std::move(query));
 }
 
 rpl::producer<UserPhotosResult> Facade::query(UserPhotosQuery &&query) const {

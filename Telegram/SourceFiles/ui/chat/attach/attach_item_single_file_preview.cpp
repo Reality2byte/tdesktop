@@ -10,15 +10,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_file_origin.h"
-#include "history/history_item.h"
 #include "history/view/media/history_view_document.h"
+#include "history/history_item.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "ui/chat/attach/attach_prepare.h"
 #include "ui/text/format_song_name.h"
 #include "ui/text/format_values.h"
-#include "ui/painter.h"
+
 #include "styles/style_chat.h"
+
+#include <QtGui/QPainter>
 
 namespace Ui {
 namespace {
@@ -40,7 +42,7 @@ ItemSingleFilePreview::ItemSingleFilePreview(
 	const style::ComposeControls &st,
 	not_null<HistoryItem*> item,
 	AttachControls::Type type)
-: AbstractSingleFilePreview(parent, st, CheckControlsType(item, type)) {
+: AbstractSingleFilePreview(parent, st, CheckControlsType(item, type), {}) {
 	const auto media = item->media();
 	Assert(media != nullptr);
 	const auto document = media->document();
@@ -51,7 +53,7 @@ ItemSingleFilePreview::ItemSingleFilePreview(
 
 	rpl::single(rpl::empty) | rpl::then(
 		document->session().downloaderTaskFinished()
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (_documentMedia->thumbnail()) {
 			_lifetimeDownload.destroy();
 		}
@@ -89,7 +91,7 @@ void ItemSingleFilePreview::preparePreview(not_null<DocumentData*> document) {
 					st::attachPreviewLayout.thumbSize);
 				auto thumb = QPixmap(size);
 				thumb.fill(Qt::transparent);
-				Painter p(&thumb);
+				auto p = QPainter(&thumb);
 
 				HistoryView::DrawThumbnailAsSongCover(
 					p,
@@ -109,7 +111,7 @@ void ItemSingleFilePreview::preparePreview(not_null<DocumentData*> document) {
 	}
 	data.statusText = FormatSizeText(document->size);
 
-	setData(data);
+	setData(std::move(data));
 }
 
 } // namespace Ui

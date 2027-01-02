@@ -7,33 +7,34 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/background_box.h"
 
-#include "lang/lang_keys.h"
-#include "ui/effects/round_checkbox.h"
-#include "ui/image/image.h"
-#include "ui/chat/attach/attach_extensions.h"
-#include "ui/chat/chat_theme.h"
-#include "ui/ui_utility.h"
-#include "ui/vertical_list.h"
-#include "main/main_session.h"
 #include "apiwrap.h"
-#include "mtproto/sender.h"
+#include "boxes/background_preview_box.h"
 #include "core/file_utilities.h"
-#include "data/data_peer.h"
-#include "data/data_session.h"
-#include "data/data_file_origin.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
-#include "boxes/background_preview_box.h"
+#include "data/data_file_origin.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
 #include "info/profile/info_profile_icon.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mtproto/sender.h"
 #include "ui/boxes/confirm_box.h"
+#include "ui/chat/attach/attach_extensions.h"
+#include "ui/chat/chat_theme.h"
+#include "ui/effects/round_checkbox.h"
+#include "ui/image/image.h"
 #include "ui/widgets/buttons.h"
-#include "window/window_session_controller.h"
+#include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/themes/window_theme.h"
-#include "styles/style_overview.h"
-#include "styles/style_layers.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
+#include "styles/style_layers.h"
+#include "styles/style_overview.h"
 
 namespace {
 
@@ -139,6 +140,7 @@ private:
 	std::vector<Paper> _papers;
 	uint64 _currentId = 0;
 	uint64 _insertedResetId = 0;
+	rpl::lifetime _appPaperDocumentLifetime;
 
 	Selection _over;
 	Selection _overDown;
@@ -211,12 +213,12 @@ void BackgroundBox::prepare() {
 	setInnerTopSkip(st::lineWidth);
 
 	_inner->chooseEvents(
-	) | rpl::start_with_next([=](const Data::WallPaper &paper) {
+	) | rpl::on_next([=](const Data::WallPaper &paper) {
 		chosen(paper);
 	}, _inner->lifetime());
 
 	_inner->removeRequests(
-	) | rpl::start_with_next([=](const Data::WallPaper &paper) {
+	) | rpl::on_next([=](const Data::WallPaper &paper) {
 		removePaper(paper);
 	}, _inner->lifetime());
 }
@@ -337,7 +339,7 @@ void BackgroundBox::resetForPeer() {
 	const auto api = &_controller->session().api();
 	api->request(MTPmessages_SetChatWallPaper(
 		MTP_flags(0),
-		_forPeer->input,
+		_forPeer->input(),
 		MTPInputWallPaper(),
 		MTPWallPaperSettings(),
 		MTPint()
@@ -345,7 +347,7 @@ void BackgroundBox::resetForPeer() {
 		api->applyUpdates(result);
 	}).send();
 
-	const auto weak = Ui::MakeWeak(this);
+	const auto weak = base::make_weak(this);
 	_forPeer->setWallPaper({});
 	if (weak) {
 		_controller->finishChatThemeEdit(_forPeer);
@@ -358,7 +360,7 @@ bool BackgroundBox::forChannel() const {
 
 void BackgroundBox::removePaper(const Data::WallPaper &paper) {
 	const auto session = &_controller->session();
-	const auto remove = [=, weak = Ui::MakeWeak(this)](Fn<void()> &&close) {
+	const auto remove = [=, weak = base::make_weak(this)](Fn<void()> &&close) {
 		close();
 		if (weak) {
 			weak->_inner->removePaper(paper);
@@ -396,30 +398,30 @@ BackgroundBox::Inner::Inner(
 			+ st::backgroundPadding));
 
 	Window::Theme::IsNightModeValue(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updatePapers();
 	}, lifetime());
 	requestPapers();
 
 	_session->downloaderTaskFinished(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		update();
 	}, lifetime());
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_check->invalidateCache();
 	}, lifetime());
 
 	if (forChannel()) {
 		_session->data().cloudThemes().chatThemesUpdated(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			updatePapers();
 		}, lifetime());
 	} else {
 		using Update = Window::Theme::BackgroundUpdate;
 		Window::Theme::Background()->updates(
-		) | rpl::start_with_next([=](const Update &update) {
+		) | rpl::on_next([=](const Update &update) {
 			if (update.type == Update::Type::New) {
 				sortPapers();
 				requestPapers();
@@ -451,12 +453,12 @@ auto BackgroundBox::Inner::resolveResetCustomPaper() const
 		return {};
 	}
 	const auto nonCustom = Window::Theme::Background()->paper();
-	const auto themeEmoji = _forPeer->themeEmoji();
-	if (forChannel() || themeEmoji.isEmpty()) {
+	const auto themeToken = _forPeer->themeToken();
+	if (forChannel() || themeToken.isEmpty()) {
 		return nonCustom;
 	}
 	const auto &themes = _forPeer->owner().cloudThemes();
-	const auto theme = themes.themeForEmoji(themeEmoji);
+	const auto theme = themes.themeForToken(themeToken);
 	if (!theme) {
 		return nonCustom;
 	}
@@ -543,6 +545,7 @@ void BackgroundBox::Inner::updatePapers() {
 	_over = _overDown = Selection();
 
 	const auto was = base::take(_papers);
+	_appPaperDocumentLifetime.destroy();
 	if (forChannel()) {
 		const auto now = _forPeer->wallPaper();
 		const auto &list = _session->data().cloudThemes().chatThemes();
@@ -584,6 +587,20 @@ void BackgroundBox::Inner::updatePapers() {
 		}) | ranges::to_vector;
 		pushCustomPapers();
 		sortPapers();
+	}
+	const auto document = _forPeer
+		? Window::Theme::Background()->paper().document()
+		: nullptr;
+	if (document && &document->session() != _session) {
+		document->owner().sessionDataAboutToBeCleared(
+		) | rpl::take(1) | rpl::on_next([=] {
+			for (auto &paper : _papers) {
+				if (paper.data.document() == document) {
+					paper.data = paper.data.withoutDocument();
+					paper.dataMedia = nullptr;
+				}
+			}
+		}, _appPaperDocumentLifetime);
 	}
 	resizeToContentAndPreload();
 }
@@ -738,7 +755,7 @@ void BackgroundBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 		} else if (result >= _papers.size()) {
 			return Selection();
 		}
-		auto &data = _papers[result].data;
+		const auto &data = _papers[result].data;
 		const auto deleteLeft = (column + 1) * (width + skip)
 			- st::stickerPanDeleteIconBg.width();
 		const auto deleteBottom = row * (height + skip) + skip

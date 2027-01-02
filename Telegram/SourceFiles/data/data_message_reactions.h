@@ -8,8 +8,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/timer.h"
-#include "data/data_message_reaction_id.h"
 #include "data/stickers/data_custom_emoji.h"
+#include "data/data_message_reaction_id.h"
+
+namespace Calls {
+class GroupCall;
+} // namespace Calls
 
 namespace Ui {
 class AnimatedIcon;
@@ -24,6 +28,7 @@ namespace Data {
 class SavedSublist;
 class DocumentMedia;
 class Session;
+struct ReactionParticipants;
 
 struct Reaction {
 	ReactionId id;
@@ -61,6 +66,8 @@ struct PossibleItemReactions {
 [[nodiscard]] PossibleItemReactionsRef LookupPossibleReactions(
 	not_null<HistoryItem*> item,
 	bool paidInFront = false);
+[[nodiscard]] PossibleItemReactionsRef LookupPossibleReactions(
+	not_null<Main::Session*> session);
 
 struct MyTagInfo {
 	ReactionId id;
@@ -103,7 +110,6 @@ public:
 		Effects,
 	};
 	[[nodiscard]] const std::vector<Reaction> &list(Type type) const;
-	[[nodiscard]] const std::vector<MyTagInfo> &myTagsInfo() const;
 	[[nodiscard]] const QString &myTagTitle(const ReactionId &id) const;
 	[[nodiscard]] ReactionId favoriteId() const;
 	[[nodiscard]] const Reaction *favorite() const;
@@ -152,10 +158,17 @@ public:
 		SavedSublist *sublist = nullptr);
 
 	[[nodiscard]] bool isQuitPrevent();
+
 	void schedulePaid(not_null<HistoryItem*> item);
 	void undoScheduledPaid(not_null<HistoryItem*> item);
 	[[nodiscard]] crl::time sendingScheduledPaidAt(
 		not_null<HistoryItem*> item) const;
+
+	void schedulePaid(not_null<Calls::GroupCall*> call);
+	void undoScheduledPaid(not_null<Calls::GroupCall*> call);
+	[[nodiscard]] crl::time sendingScheduledPaidAt(
+		not_null<Calls::GroupCall*> call) const;
+
 	[[nodiscard]] static crl::time ScheduledPaidDelay();
 
 	[[nodiscard]] static bool HasUnread(const MTPMessageReactions &data);
@@ -164,6 +177,8 @@ public:
 		const MTPMessage &message);
 
 private:
+	friend class MessageReactions;
+
 	struct ImageSet {
 		QImage image;
 		std::shared_ptr<DocumentMedia> media;
@@ -209,8 +224,6 @@ private:
 
 	void recentUpdated();
 	void defaultUpdated();
-	void myTagsUpdated();
-	void tagsUpdated();
 	void effectsUpdated();
 
 	[[nodiscard]] std::optional<Reaction> resolveById(const ReactionId &id);
@@ -342,6 +355,9 @@ private:
 	bool _waitingForEffects = false;
 
 	base::flat_map<FullMsgId, mtpRequestId> _sentRequests;
+	base::flat_map<
+		not_null<HistoryItem*>,
+		std::unique_ptr<ReactionParticipants>> _participants;
 
 	base::flat_map<not_null<HistoryItem*>, crl::time> _repaintItems;
 	base::Timer _repaintTimer;
@@ -352,6 +368,8 @@ private:
 	base::flat_map<not_null<HistoryItem*>, crl::time> _sendPaidItems;
 	base::flat_map<not_null<HistoryItem*>, mtpRequestId> _sendingPaid;
 	base::Timer _sendPaidTimer;
+
+	base::flat_map<not_null<Calls::GroupCall*>, crl::time> _sendPaidCalls;
 
 	mtpRequestId _saveFaveRequestId = 0;
 
@@ -387,18 +405,24 @@ public:
 	~MessageReactions();
 
 	using TopPaid = MessageReactionsTopPaid;
+	static constexpr auto kMaxRecentUserpics = 3;
+
+	[[nodiscard]] auto reactionParticipantsHandler(
+		const ReactionId &filter)
+		-> Fn<void(const MTPDmessages_messageReactionsList&)>;
+	[[nodiscard]] auto reactionParticipants(const ReactionId &id) const
+		-> const std::vector<not_null<PeerData*>> &;
 
 	void add(const ReactionId &id, bool addToRecent);
 	void remove(const ReactionId &id);
+	bool removeFromParticipant(
+		not_null<PeerData*> participant,
+		const ReactionId &knownReaction);
 	bool change(
 		const QVector<MTPReactionCount> &list,
 		const QVector<MTPMessagePeerReaction> &recent,
 		const QVector<MTPMessageReactor> &top,
 		bool min);
-	[[nodiscard]] bool checkIfChanged(
-		const QVector<MTPReactionCount> &list,
-		const QVector<MTPMessagePeerReaction> &recent,
-		bool min) const;
 	[[nodiscard]] const std::vector<MessageReaction> &list() const;
 	[[nodiscard]] auto recent() const
 		-> const base::flat_map<ReactionId, std::vector<RecentReaction>> &;
@@ -422,6 +446,19 @@ public:
 	bool clearCloudData();
 
 private:
+	[[nodiscard]] bool checkIfChanged(
+		const QVector<MTPReactionCount> &list,
+		const QVector<MTPMessagePeerReaction> &recent,
+		bool min) const;
+	[[nodiscard]] ReactionParticipants *participants() const;
+	void clearParticipants();
+	void applyParticipants(
+		ReactionParticipants &participants,
+		const MTPDmessages_messageReactionsList &data,
+		const ReactionId &filter,
+		int expected,
+		int request);
+
 	struct Paid {
 		std::vector<TopPaid> top;
 		PeerId scheduledShownPeer = 0;

@@ -7,15 +7,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_text_helper.h"
 
+#include "base/weak_ptr.h"
+#include "core/click_handler_types.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_document.h"
 #include "data/data_session.h"
 #include "history/view/history_view_element.h"
+#include "history/view/history_view_reaction_preview.h"
 #include "history/history.h"
 #include "main/main_session.h"
-#include "base/weak_ptr.h"
+#include "window/window_session_controller.h"
 
 namespace HistoryView {
 
 void InitElementTextPart(not_null<Element*> view, Ui::Text::String &text) {
+	if (view->context() == Context::MediaEditor) {
+		text.setSpoilerRevealed(true, anim::type::instant);
+	}
 	if (text.hasSpoilers()) {
 		text.setSpoilerLinkFilter([weak = base::make_weak(view)](
 				const ClickContext &context) {
@@ -35,6 +43,31 @@ void InitElementTextPart(not_null<Element*> view, Ui::Text::String &text) {
 				view->blockquoteExpandChanged();
 			}
 		});
+	}
+	if (text.hasCustomEmoji()) {
+		text.setCustomEmojiClickHandler(
+			[](QStringView entityData) {
+				return Data::ParseCustomEmojiData(entityData) != 0;
+			},
+			[weak = base::make_weak(view)](
+					QStringView entityData,
+					ClickContext context) {
+				const auto view = weak.get();
+				if (!view) {
+					return;
+				}
+				const auto my = context.other.value<ClickHandlerContext>();
+				if (const auto controller = my.sessionWindow.get()) {
+					const auto documentId = Data::ParseCustomEmojiData(entityData);
+					if (documentId) {
+						ShowReactionPreview(
+							controller,
+							my.itemId,
+							Data::ReactionId{ documentId },
+							true);
+					}
+				}
+			});
 	}
 }
 

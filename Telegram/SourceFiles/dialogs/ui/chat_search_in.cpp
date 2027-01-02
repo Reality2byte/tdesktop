@@ -10,12 +10,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/text/text_utilities.h"
+#include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
-#include "ui/widgets/menu/menu_item_base.h"
 #include "ui/dynamic_image.h"
 #include "ui/painter.h"
+
 #include "styles/style_dialogs.h"
 #include "styles/style_window.h"
 
@@ -31,9 +32,6 @@ public:
 		bool chosen);
 	~Action();
 
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
-
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
 protected:
@@ -43,13 +41,12 @@ protected:
 	int contentHeight() const override;
 
 private:
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
 	void resolveMinWidth();
 	void refreshDimensions();
 
 	const not_null<Ui::PopupMenu*> _parentMenu;
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	const int _height = 0;
 
@@ -79,6 +76,10 @@ private:
 		Unexpected("Type in Dialogs::TabLabel.");
 	case ChatSearchTab::PublicPosts:
 		return tr::lng_search_tab_public_posts(tr::now);
+	case ChatSearchTab::Archive:
+		return tr::lng_search_tab_archive(tr::now);
+	case ChatSearchTab::ThisCommunity:
+		return tr::lng_search_tab_this_community(tr::now);
 	}
 	Unexpected("Tab in Dialogs::TabLabel.");
 }
@@ -90,22 +91,19 @@ Action::Action(
 	bool chosen)
 : ItemBase(parentMenu->menu(), parentMenu->menu()->st())
 , _parentMenu(parentMenu)
-, _dummyAction(CreateChild<QAction>(parentMenu->menu().get()))
 , _st(parentMenu->menu()->st())
 , _height(st::dialogsSearchInHeight)
 , _icon(std::move(icon))
 , _checked(chosen) {
-	const auto parent = parentMenu->menu();
-
 	_text.setText(st::semiboldTextStyle, label);
 	_icon->subscribeToUpdates([=] { update(); });
 
-	initResizeHook(parent->sizeValue());
+	fitToMenuWidth();
 	resolveMinWidth();
 
 	paintRequest(
-	) | rpl::start_with_next([=] {
-		Painter p(this);
+	) | rpl::on_next([=] {
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -127,7 +125,7 @@ void Action::resolveMinWidth() {
 	setMinWidth(maxWidth);
 }
 
-void Action::paint(Painter &p) {
+void Action::paint(QPainter &p) {
 	const auto enabled = isEnabled();
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
@@ -168,14 +166,6 @@ void Action::paint(Painter &p) {
 		const auto icony = (height() - icon.height()) / 2;
 		icon.paint(p, x, icony, width());
 	}
-}
-
-bool Action::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> Action::action() const {
-	return _dummyAction;
 }
 
 QPoint Action::prepareRippleStartPosition() const {
@@ -263,7 +253,7 @@ void ChatSearchIn::Section::update() {
 
 ChatSearchIn::ChatSearchIn(QWidget *parent)
 : RpWidget(parent) {
-	_in.clicks.events() | rpl::start_with_next([=] {
+	_in.clicks.events() | rpl::on_next([=] {
 		showMenu();
 	}, lifetime());
 }
@@ -285,13 +275,13 @@ void ChatSearchIn::apply(
 	updateSection(
 		&_in,
 		i->icon->clone(),
-		Ui::Text::Semibold(TabLabel(active, peerTabType)));
+		tr::semibold(TabLabel(active, peerTabType)));
 
 	auto text = tr::lng_dlg_search_from(
 		tr::now,
 		lt_user,
-		Ui::Text::Semibold(fromName),
-		Ui::Text::WithEntities);
+		tr::semibold(fromName),
+		tr::marked);
 	updateSection(&_from, std::move(fromUserpic), std::move(text));
 
 	resizeToWidth(width());
@@ -325,19 +315,19 @@ void ChatSearchIn::showMenu() {
 		}
 		const auto value = tab.tab;
 		if (value == active) {
-			activeIndex = _menu->actions().size();
+			activeIndex = _menu->items().size();
 		}
 		auto action = base::make_unique_q<Action>(
 			_menu.get(),
 			tab.icon,
 			TabLabel(value, _peerTabType),
 			(value == active));
-		action->setClickedCallback([=] {
+		action->setActionTriggered([=] {
 			_active = value;
 		});
 		_menu->addAction(std::move(action));
 	}
-	const auto count = int(_menu->actions().size());
+	const auto count = int(_menu->items().size());
 	const auto bottomLeft = (activeIndex * 2 >= count);
 	const auto single = st::dialogsSearchInHeight;
 	const auto in = mapToGlobal(_in.outer->pos()
@@ -352,14 +342,15 @@ void ChatSearchIn::showMenu() {
 }
 
 void ChatSearchIn::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	const auto top = QRect(0, 0, width(), st::searchedBarHeight);
 	p.fillRect(top, st::searchedBarBg);
 	p.fillRect(rect().translated(0, st::searchedBarHeight), st::dialogsBg);
 
 	p.setFont(st::searchedBarFont);
 	p.setPen(st::searchedBarFg);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		st::searchedBarPosition.x(),
 		st::searchedBarPosition.y(),
 		width(),
@@ -410,7 +401,7 @@ void ChatSearchIn::updateSection(
 			st::columnMinimalWidthLeft,
 			st::dialogsSearchInHeight);
 
-		raw->paintRequest() | rpl::start_with_next([=] {
+		raw->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(raw);
 			if (!section->subscribed) {
 				section->subscribed = true;
@@ -451,8 +442,9 @@ void ChatSearchIn::updateSection(
 
 		const auto st = &st::dialogsCancelSearchInPeer;
 		section->cancel = std::make_unique<Ui::IconButton>(raw, *st);
+		section->cancel->setAccessibleName(tr::lng_cancel(tr::now));
 		section->cancel->show();
-		raw->sizeValue() | rpl::start_with_next([=](QSize size) {
+		raw->sizeValue() | rpl::on_next([=](QSize size) {
 			const auto left = size.width() - section->cancel->width();
 			const auto top = (size.height() - st->height) / 2;
 			section->cancel->moveToLeft(left, top);

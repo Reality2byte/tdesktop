@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "history/view/media/history_view_media.h"
+#include "history/view/media/history_view_media_common.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/radial_animation.h"
 
@@ -67,6 +68,14 @@ protected:
 	void setStatusSize(int64 newSize, int64 fullSize, TimeId duration, TimeId realDuration) const;
 
 	void radialAnimationCallback(crl::time now) const;
+
+	void paintTtlFire(QPainter &p, QRect inner) const;
+	void paintTtlCountdown(
+		QPainter &p,
+		QRect inner,
+		int line,
+		const style::color &color,
+		bool paused) const;
 
 	void ensureAnimation() const;
 	void checkAnimationFinished() const;

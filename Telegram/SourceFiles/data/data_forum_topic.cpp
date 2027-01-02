@@ -7,34 +7,32 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_forum_topic.h"
 
-#include "data/data_channel.h"
+#include "api/api_unread_things.h"
+#include "apiwrap.h"
+#include "base/unixtime.h"
+#include "data/notify/data_notify_settings.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_changes.h"
+#include "data/data_channel.h"
 #include "data/data_forum.h"
 #include "data/data_histories.h"
 #include "data/data_replies_list.h"
 #include "data/data_send_action.h"
-#include "data/notify/data_notify_settings.h"
 #include "data/data_session.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "dialogs/dialogs_main_list.h"
 #include "dialogs/ui/dialogs_layout.h"
-#include "core/application.h"
-#include "core/core_settings.h"
-#include "apiwrap.h"
-#include "api/api_unread_things.h"
+#include "dialogs/dialogs_main_list.h"
+#include "history/view/history_view_item_preview.h"
+#include "history/view/history_view_list_widget.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_unread_things.h"
-#include "history/view/history_view_item_preview.h"
-#include "history/view/history_view_chat_section.h"
 #include "main/main_session.h"
-#include "base/unixtime.h"
-#include "ui/painter.h"
-#include "ui/color_int_conversion.h"
 #include "ui/text/text_custom_emoji.h"
-#include "styles/style_dialogs.h"
-#include "styles/style_chat_helpers.h"
+#include "ui/text/text_utilities.h"
 
+#include "styles/style_dialogs.h"
+
+#include <QtGui/QPainter>
 #include <QtSvg/QSvgRenderer>
 
 namespace Data {
@@ -188,15 +186,6 @@ int32 ForumGeneralIconColor(const QColor &color) {
 		| (uint32(color.alpha() == 255 ? 0 : color.alpha()) << 24));
 }
 
-QColor ParseForumGeneralIconColor(int32 value) {
-	const auto alpha = uint32(value) >> 24;
-	return QColor(
-		(value >> 16) & 0xFF,
-		(value >> 8) & 0xFF,
-		value & 0xFF,
-		alpha ? alpha : 255);
-}
-
 QString TopicIconEmojiEntity(TopicIconDescriptor descriptor) {
 	return IsForumGeneralIconTitle(descriptor.title)
 		? u"topic_general:"_q + QString::number(uint32(descriptor.colorId))
@@ -221,7 +210,7 @@ TopicIconDescriptor ParseTopicIconEmojiEntity(QStringView entity) {
 		const auto parts = entity.mid(normal.size()).split(' ');
 		if (parts.size() == 2) {
 			return {
-				.title = parts[1].toString(),
+				.title = parts[1].isEmpty() ? u" "_q : parts[1].toString(),
 				.colorId = int32(parts[0].toUInt()),
 			};
 		}
@@ -249,7 +238,7 @@ ForumTopic::ForumTopic(not_null<Forum*> forum, MsgId rootId)
 
 	if (isGeneral()) {
 		style::PaletteChanged(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_defaultIcon = QImage();
 		}, _lifetime);
 	}
@@ -264,7 +253,15 @@ std::shared_ptr<Data::RepliesList> ForumTopic::replies() const {
 	return _replies;
 }
 
-not_null<ChannelData*> ForumTopic::channel() const {
+not_null<PeerData*> ForumTopic::peer() const {
+	return _forum->peer();
+}
+
+UserData *ForumTopic::bot() const {
+	return _forum->bot();
+}
+
+ChannelData *ForumTopic::channel() const {
 	return _forum->channel();
 }
 
@@ -307,24 +304,34 @@ bool ForumTopic::my() const {
 }
 
 bool ForumTopic::canEdit() const {
-	return my() || channel()->canManageTopics();
+	return my() || peer()->canManageTopics();
 }
 
 bool ForumTopic::canDelete() const {
 	if (creating() || isGeneral()) {
 		return false;
-	} else if (channel()->canDeleteMessages()) {
+	} else if (bot()) {
 		return true;
+	} else if (const auto channel = this->channel()) {
+		if (channel->canDeleteMessages()) {
+			return true;
+		}
 	}
 	return my() && replies()->canDeleteMyTopic();
 }
 
 bool ForumTopic::canToggleClosed() const {
-	return !creating() && canEdit();
+	return !creating() && canEdit() && !_forum->peer()->isBot();
 }
 
 bool ForumTopic::canTogglePinned() const {
-	return !creating() && channel()->canManageTopics();
+	return !creating() && peer()->canManageTopics();
+}
+
+bool ForumTopic::dying() const {
+	const auto botGeneral = isGeneral() && peer()->isBot();
+	return (peer()->forum() != _forum)
+		|| (!botGeneral && _forum->topicDeleted(_rootId));
 }
 
 bool ForumTopic::creating() const {
@@ -341,7 +348,8 @@ void ForumTopic::setRealRootId(MsgId realId) {
 	if (_rootId != realId) {
 		_rootId = realId;
 		_lastKnownServerMessageId = realId;
-		_replies = std::make_shared<RepliesList>(history(), _rootId);
+		_replies = std::make_shared<RepliesList>(history(), _rootId, this);
+		_replies->markJustCreated();
 		if (_sendActionPainter) {
 			_sendActionPainter->setTopic(nullptr);
 		}
@@ -361,7 +369,7 @@ void ForumTopic::subscribeToUnreadChanges() {
 	) | rpl::combine_previous(
 	) | rpl::filter([=] {
 		return inChatList();
-	}) | rpl::start_with_next([=](
+	}) | rpl::on_next([=](
 			std::optional<int> previous,
 			std::optional<int> now) {
 		if (previous.value_or(0) != now.value_or(0)) {
@@ -395,6 +403,7 @@ void ForumTopic::applyTopic(const MTPDforumTopic &data) {
 
 	applyIsMy(data.is_my());
 	setClosed(data.is_closed());
+	setHidden(data.is_hidden());
 
 	if (!min) {
 		owner().setPinnedFromEntryList(this, data.is_pinned());
@@ -404,7 +413,7 @@ void ForumTopic::applyTopic(const MTPDforumTopic &data) {
 			draft->match([&](const MTPDdraftMessage &data) {
 				Data::ApplyPeerCloudDraft(
 					&session(),
-					channel()->id,
+					peer()->id,
 					_rootId,
 					PeerId(),
 					data);
@@ -418,6 +427,7 @@ void ForumTopic::applyTopic(const MTPDforumTopic &data) {
 		applyTopicTopMessage(data.vtop_message().v);
 		unreadMentions().setCount(data.vunread_mentions_count().v);
 		unreadReactions().setCount(data.vunread_reactions_count().v);
+		unreadPollVotes().setCount(data.vunread_poll_votes_count().v);
 	}
 }
 
@@ -462,14 +472,14 @@ void ForumTopic::setClosedAndSave(bool closed) {
 
 	const auto api = &session().api();
 	const auto weak = base::make_weak(this);
-	api->request(MTPchannels_EditForumTopic(
-		MTP_flags(MTPchannels_EditForumTopic::Flag::f_closed),
-		channel()->inputChannel,
+	api->request(MTPmessages_EditForumTopic(
+		MTP_flags(MTPmessages_EditForumTopic::Flag::f_closed),
+		peer()->input(),
 		MTP_int(_rootId),
 		MTPstring(), // title
 		MTPlong(), // icon_emoji_id
 		MTP_bool(closed),
-		MTPBool() // hidden
+		MTPBool() // hiddenKO
 	)).done([=](const MTPUpdates &result) {
 		api->applyUpdates(result);
 	}).fail([=](const MTP::Error &error) {
@@ -526,7 +536,7 @@ int ForumTopic::chatListNameVersion() const {
 void ForumTopic::applyTopicTopMessage(MsgId topMessageId) {
 	if (topMessageId) {
 		growLastKnownServerMessageId(topMessageId);
-		const auto itemId = FullMsgId(channel()->id, topMessageId);
+		const auto itemId = FullMsgId(peer()->id, topMessageId);
 		if (const auto item = owner().message(itemId)) {
 			setLastServerMessage(item);
 			resolveChatListMessageGroup();
@@ -621,7 +631,7 @@ void ForumTopic::chatListPreloadData() {
 }
 
 void ForumTopic::paintUserpic(
-		Painter &p,
+		QPainter &p,
 		Ui::PeerUserpicView &view,
 		const Dialogs::Ui::PaintContext &context) const {
 	const auto &st = context.st;
@@ -633,7 +643,7 @@ void ForumTopic::paintUserpic(
 			const auto size = Data::FrameSizeFromTag(tag) / ratio;
 			position = QPoint(
 				(context.width - size) / 2,
-				(st->height - size) / 2);
+				(st::defaultDialogRow.height - size) / 2);
 		}
 		_icon->paint(p, {
 			.textColor = (context.active
@@ -655,7 +665,7 @@ void ForumTopic::paintUserpic(
 		if (context.narrow) {
 			position = QPoint(
 				(context.width - size) / 2,
-				(st->height - size) / 2);
+				(st::defaultDialogRow.height - size) / 2);
 		} else {
 			const auto esize = st::emojiSize;
 			const auto shift = (esize - size) / 2;
@@ -709,7 +719,7 @@ void ForumTopic::requestChatListMessage() {
 }
 
 TimeId ForumTopic::adjustedChatListTimeId() const {
-	const auto result = chatListTimeId();
+	const auto result = std::max(chatListTimeId(), voiceDraftDate());
 	if (const auto draft = history()->cloudDraft(_rootId, PeerId())) {
 		if (!Data::DraftIsNull(draft) && !session().supportMode()) {
 			return std::max(result, draft->date);
@@ -756,6 +766,16 @@ TextWithEntities ForumTopic::titleWithIcon() const {
 	return ForumTopicIconWithTitle(_rootId, _iconId, _title);
 }
 
+TextWithEntities ForumTopic::titleWithIconOrLogo() const {
+	if (_iconId || isGeneral()) {
+		return titleWithIcon();
+	}
+	return Ui::Text::SingleCustomEmoji(Data::TopicIconEmojiEntity({
+		.title = _title,
+		.colorId = _colorId,
+	})).append(' ').append(_title);
+}
+
 int ForumTopic::titleVersion() const {
 	return _titleVersion;
 }
@@ -767,7 +787,9 @@ void ForumTopic::applyTitle(const QString &title) {
 	_title = title;
 	invalidateTitleWithIcon();
 	_defaultIcon = QImage();
+	const auto oldFirstLetters = base::take(_titleFirstLetters);
 	indexTitleParts();
+	_list->indexed()->entryNameChanged(FilterId(), this, oldFirstLetters);
 	updateChatListEntry();
 	session().changes().topicUpdated(this, UpdateFlag::Title);
 }
@@ -783,7 +805,7 @@ void ForumTopic::applyIconId(DocumentId iconId) {
 	_iconId = iconId;
 	invalidateTitleWithIcon();
 	_icon = iconId
-		? std::make_unique<Ui::Text::LimitedLoopsEmoji>(
+		? MakeWrappedEmoji<Ui::Text::LimitedLoopsEmoji>(
 			owner().customEmojiManager().create(
 				_iconId,
 				[=] { updateChatListEntry(); },
@@ -809,7 +831,19 @@ int32 ForumTopic::colorId() const {
 void ForumTopic::applyColorId(int32 colorId) {
 	if (_colorId != colorId) {
 		_colorId = colorId;
+		_defaultIcon = QImage();
+		updateChatListEntry();
 		session().changes().topicUpdated(this, UpdateFlag::ColorId);
+	}
+}
+
+void ForumTopic::applyMaybeLast(not_null<HistoryItem*> item) {
+	if (!_lastServerMessage.value_or(nullptr)
+		|| (*_lastServerMessage)->id < item->id) {
+		setLastServerMessage(item);
+		resolveChatListMessageGroup();
+	} else {
+		growLastKnownServerMessageId(item->id);
 	}
 }
 
@@ -884,7 +918,7 @@ Dialogs::BadgesState ForumTopic::chatListBadgesState() const {
 		Dialogs::CountInBadge::Messages,
 		Dialogs::IncludeInBadge::All);
 	if (!result.unread && _replies->inboxReadTillId() < 2) {
-		result.unread = channel()->amIn()
+		result.unread = (bot() || (channel() && channel()->amIn()))
 			&& (_lastKnownServerMessageId > history()->inboxReadTillId());
 		result.unreadMuted = muted();
 	}
@@ -954,6 +988,9 @@ void ForumTopic::hasUnreadReactionChanged(bool has) {
 		was.reactionsMuted = muted() ? was.reactions : 0;
 	}
 	notifyUnreadStateChange(was);
+}
+
+void ForumTopic::hasUnreadPollVoteChanged(bool has) {
 }
 
 const QString &ForumTopic::chatListNameSortKey() const {

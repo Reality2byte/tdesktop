@@ -11,8 +11,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/scroll_area.h"
 #include "ui/wrap/vertical_layout.h"
 
+namespace Api {
+class CreditsHistory;
+} // namespace Api
+
 namespace Ui {
 class Show;
+class FlatLabel;
 } // namespace Ui
 
 namespace Info {
@@ -46,6 +51,7 @@ public:
 
 private:
 	void load();
+	void subscribeToUpdates(not_null<Api::CreditsHistory*> history);
 	void fill();
 
 	not_null<Controller*> _controller;
@@ -62,5 +68,11 @@ private:
 	rpl::event_stream<> _stateUpdated;
 
 };
+
+void AddEmojiToMajor(
+	not_null<Ui::FlatLabel*> label,
+	rpl::producer<CreditsAmount> value,
+	std::optional<bool> isIn,
+	std::optional<QMargins> margins);
 
 } // namespace Info::ChannelEarn

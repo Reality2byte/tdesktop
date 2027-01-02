@@ -7,12 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/controls/download_bar.h"
 
-#include "ui/widgets/buttons.h"
+#include "lang/lang_keys.h"
+#include "ui/image/image_prepare.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
-#include "ui/image/image_prepare.h"
+#include "ui/widgets/buttons.h"
 #include "ui/painter.h"
-#include "lang/lang_keys.h"
+
 #include "styles/style_dialogs.h"
 
 namespace Ui {
@@ -45,19 +46,19 @@ DownloadBar::DownloadBar(
 	_button.setDirectionUp(false);
 	_button.entity()->resize(0, st::downloadBarHeight);
 	_button.entity()->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
-		auto p = Painter(_button.entity());
+	) | rpl::on_next([=](QRect clip) {
+		auto p = QPainter(_button.entity());
 		paint(p, clip);
 	}, lifetime());
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshIcon();
 	}, lifetime());
 	refreshIcon();
 
 	_progress.value(
-	) | rpl::start_with_next([=](const DownloadBarProgress &progress) {
+	) | rpl::on_next([=](const DownloadBarProgress &progress) {
 		refreshInfo(progress);
 	}, lifetime());
 }
@@ -86,7 +87,7 @@ void DownloadBar::show(DownloadBarContent &&content) {
 	_title.setMarkedText(
 		st::defaultTextStyle,
 		(content.count > 1
-			? Ui::Text::Bold(
+			? tr::bold(
 				tr::lng_profile_files(tr::now, lt_count, content.count))
 			: content.singleName));
 	refreshInfo(_progress.current());
@@ -139,7 +140,7 @@ void DownloadBar::refreshInfo(const DownloadBarProgress &progress) {
 	_info.setMarkedText(
 		st::downloadInfoStyle,
 		(progress.ready < progress.total
-			? Text::WithEntities(
+			? tr::marked(
 				FormatDownloadText(progress.ready, progress.total))
 			: Text::Link((_content.count > 1)
 				? tr::lng_downloads_view_in_section(tr::now)
@@ -177,7 +178,7 @@ rpl::lifetime &DownloadBar::lifetime() {
 	return _button.lifetime();
 }
 
-void DownloadBar::paint(Painter &p, QRect clip) {
+void DownloadBar::paint(QPainter &p, QRect clip) {
 	const auto button = _button.entity();
 	const auto outerw = button->width();
 	const auto over = button->isOver() || button->isDown();
@@ -274,7 +275,6 @@ void DownloadBar::paint(Painter &p, QRect clip) {
 		outerw);
 
 	p.setPen(st::windowSubTextFg);
-	p.setTextPalette(st::defaultTextPalette);
 	_info.drawLeftElided(
 		p,
 		st::downloadInfoLeft,

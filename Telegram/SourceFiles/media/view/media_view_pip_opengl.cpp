@@ -7,13 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_pip_opengl.h"
 
-#include "ui/gl/gl_shader.h"
-#include "ui/gl/gl_primitives.h"
-#include "ui/widgets/shadow.h"
-#include "media/streaming/media_streaming_common.h"
 #include "base/platform/base_platform_info.h"
+#include "media/streaming/media_streaming_common.h"
+#include "ui/gl/gl_primitives.h"
+#include "ui/gl/gl_shader.h"
+#include "ui/widgets/shadow.h"
+
+#include "styles/style_basic.h"
 #include "styles/style_media_view.h"
-#include "styles/style_calls.h" // st::callShadow.
+#include "styles/style_widgets.h"
 
 namespace Media::View {
 namespace {
@@ -148,7 +150,7 @@ vec4 shadow() {
 Pip::RendererGL::RendererGL(not_null<Pip*> owner)
 : _owner(owner) {
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_radialImage.invalidate();
 		_playbackImage.invalidate();
 		_volumeControllerImage.invalidate();
@@ -156,9 +158,7 @@ Pip::RendererGL::RendererGL(not_null<Pip*> owner)
 	}, _lifetime);
 }
 
-void Pip::RendererGL::init(
-		not_null<QOpenGLWidget*> widget,
-		QOpenGLFunctions &f) {
+void Pip::RendererGL::init(QOpenGLFunctions &f) {
 	constexpr auto kQuads = 8;
 	constexpr auto kQuadVertices = kQuads * 4;
 	constexpr auto kQuadValues = kQuadVertices * 4;
@@ -195,12 +195,13 @@ void Pip::RendererGL::init(
 			FragmentRoundToShadow(),
 		}));
 
+	_nv12ChromaFormat = TwoComponentTextureFormat();
 	_nv12Program.emplace();
 	LinkProgram(
 		&*_nv12Program,
 		_texturedVertexShader,
 		FragmentShader({
-			FragmentSampleNV12Texture(),
+			FragmentSampleNV12Texture(_nv12ChromaFormat),
 			FragmentApplyFade(),
 			FragmentRoundToShadow(),
 		}));
@@ -233,10 +234,20 @@ void Pip::RendererGL::init(
 	createShadowTexture();
 }
 
-void Pip::RendererGL::deinit(
-		not_null<QOpenGLWidget*> widget,
-		QOpenGLFunctions *f) {
+void Pip::RendererGL::deinit(QOpenGLFunctions *f) {
+	_radialImage.destroy(f);
+	_controlsImage.destroy(f);
+	_playbackImage.destroy(f);
+	_volumeControllerImage.destroy(f);
+	_shadowImage.destroy(f);
 	_textures.destroy(f);
+	_rgbaSize = QSize();
+	_lumaSize = QSize();
+	_chromaSize = QSize();
+	_chromaSizeV = QSize();
+	_chromaNV12 = false;
+	_trackFrameIndex = 0;
+	_cacheKey = 0;
 	_imageProgram = std::nullopt;
 	_texturedVertexShader = nullptr;
 	_argb32Program = std::nullopt;
@@ -247,8 +258,8 @@ void Pip::RendererGL::deinit(
 }
 
 void Pip::RendererGL::createShadowTexture() {
-	const auto &shadow = st::callShadow;
-	const auto size = 2 * st::callShadow.topLeft.size()
+	const auto &shadow = PipShadow();
+	const auto size = 2 * PipShadow().topLeft.size()
 		+ QSize(st::roundRadiusLarge, st::roundRadiusLarge);
 	auto image = QImage(
 		size * style::DevicePixelRatio(),
@@ -300,6 +311,12 @@ void Pip::RendererGL::paintTransformedVideoFrame(
 		Assert(!data.image.isNull());
 		paintTransformedStaticContent(data.image, geometry);
 		return;
+	} else if (data.format == Streaming::FrameFormat::NativeTexture) {
+		const auto image = _owner->currentVideoFrameImage();
+		if (!image.isNull()) {
+			paintTransformedStaticContent(image, geometry);
+		}
+		return;
 	}
 	Assert(!data.yuv->size.isEmpty());
 	const auto program = (data.format == Streaming::FrameFormat::NV12)
@@ -330,14 +347,14 @@ void Pip::RendererGL::paintTransformedVideoFrame(
 	_textures.bind(*_f, 2);
 	if (upload) {
 		uploadTexture(
-			nv12 ? GL_RG : GL_ALPHA,
-			nv12 ? GL_RG : GL_ALPHA,
+			nv12 ? _nv12ChromaFormat : GL_ALPHA,
+			nv12 ? _nv12ChromaFormat : GL_ALPHA,
 			yuv->chromaSize,
 			nv12changed ? QSize() : _chromaSize,
 			yuv->u.stride / (nv12 ? 2 : 1),
 			yuv->u.data);
+		_chromaSize = yuv->chromaSize;
 		if (nv12) {
-			_chromaSize = yuv->chromaSize;
 			_f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 		}
 		_chromaNV12 = nv12;
@@ -350,10 +367,10 @@ void Pip::RendererGL::paintTransformedVideoFrame(
 				GL_ALPHA,
 				GL_ALPHA,
 				yuv->chromaSize,
-				_chromaSize,
+				_chromaSizeV,
 				yuv->v.stride,
 				yuv->v.data);
-			_chromaSize = yuv->chromaSize;
+			_chromaSizeV = yuv->chromaSize;
 			_f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 		}
 	}
@@ -382,8 +399,8 @@ void Pip::RendererGL::paintTransformedStaticContent(
 		const auto stride = image.bytesPerLine() / 4;
 		const auto data = image.constBits();
 		uploadTexture(
-			Ui::GL::kFormatRGBA,
-			Ui::GL::kFormatRGBA,
+			GL_RGBA,
+			GL_RGBA,
 			image.size(),
 			_rgbaSize,
 			stride,
@@ -441,15 +458,15 @@ void Pip::RendererGL::paintTransformedContent(
 	program->setUniformValue("h_texture", GLint(rgbaFrame ? 1 : 3));
 	program->setUniformValue("h_size", QSizeF(_shadowImage.image().size()));
 	program->setUniformValue("h_extend", QVector4D(
-		st::callShadow.extend.left() * globalFactor,
-		st::callShadow.extend.top() * globalFactor,
-		st::callShadow.extend.right() * globalFactor,
-		st::callShadow.extend.bottom() * globalFactor));
+		PipShadow().extend.left() * globalFactor,
+		PipShadow().extend.top() * globalFactor,
+		PipShadow().extend.right() * globalFactor,
+		PipShadow().extend.bottom() * globalFactor));
 	program->setUniformValue("h_components", QVector4D(
-		float(st::callShadow.topLeft.width() * globalFactor),
-		float(st::callShadow.topLeft.height() * globalFactor),
-		float(st::callShadow.left.width() * globalFactor),
-		float(st::callShadow.top.height() * globalFactor)));
+		float(PipShadow().topLeft.width() * globalFactor),
+		float(PipShadow().topLeft.height() * globalFactor),
+		float(PipShadow().left.width() * globalFactor),
+		float(PipShadow().top.height() * globalFactor)));
 	program->setUniformValue(
 		"roundRadius",
 		GLfloat(st::roundRadiusLarge * _factor));
@@ -614,20 +631,28 @@ void Pip::RendererGL::paintButton(
 
 auto Pip::RendererGL::ControlMeta(OverState control, int index)
 -> Control {
+	if (const auto result = FindControlMeta(control, index)) {
+		return *result;
+	}
+	Unexpected("Control value in Pip::RendererGL::ControlIndex.");
+}
+
+auto Pip::Renderer::FindControlMeta(OverState control, int index)
+-> std::optional<Control> {
 	Expects(index >= 0);
 
 	switch (control) {
-	case OverState::Close: Assert(index < 1); return {
+	case OverState::Close: Assert(index < 1); return Control{
 		0,
 		&st::pipCloseIcon,
 		&st::pipCloseIconOver,
 	};
-	case OverState::Enlarge: Assert(index < 1); return {
+	case OverState::Enlarge: Assert(index < 1); return Control{
 		1,
 		&st::pipEnlargeIcon,
 		&st::pipEnlargeIconOver,
 	};
-	case OverState::VolumeToggle: Assert(index < 3); return {
+	case OverState::VolumeToggle: Assert(index < 3); return Control{
 		(2 + index),
 		(index == 0
 			? &st::pipVolumeIcon0
@@ -640,13 +665,13 @@ auto Pip::RendererGL::ControlMeta(OverState control, int index)
 			? &st::pipVolumeIcon1Over
 			: &st::pipVolumeIcon2Over),
 	};
-	case OverState::Other: Assert(index < 2); return {
+	case OverState::Other: Assert(index < 2); return Control{
 		(5 + index),
 		(index ? &st::pipPauseIcon : &st::pipPlayIcon),
 		(index ? &st::pipPauseIconOver : &st::pipPlayIconOver),
 	};
 	}
-	Unexpected("Control value in Pip::RendererGL::ControlIndex.");
+	return std::nullopt;
 }
 
 void Pip::RendererGL::validateControls() {
@@ -662,6 +687,14 @@ void Pip::RendererGL::validateControls() {
 		ControlMeta(OverState::Other),
 		ControlMeta(OverState::Other, 1),
 	};
+	_controlsImage.setImage(
+		PrepareControlsImage(metas, _controlsTextures, _ifactor));
+}
+
+QImage Pip::Renderer::PrepareControlsImage(
+		std::initializer_list<Control> metas,
+		std::array<QRect, kControlsCount * 2> &textures,
+		int factor) {
 	auto maxWidth = 0;
 	auto fullHeight = 0;
 	for (const auto &meta : metas) {
@@ -670,19 +703,19 @@ void Pip::RendererGL::validateControls() {
 		fullHeight += 2 * meta.icon->height();
 	}
 	auto image = QImage(
-		QSize(maxWidth, fullHeight) * _ifactor,
+		QSize(maxWidth, fullHeight) * factor,
 		QImage::Format_ARGB32_Premultiplied);
 	image.fill(Qt::transparent);
-	image.setDevicePixelRatio(_ifactor);
+	image.setDevicePixelRatio(factor);
 	{
 		auto p = QPainter(&image);
 		auto index = 0;
 		auto height = 0;
 		const auto paint = [&](not_null<const style::icon*> icon) {
 			icon->paint(p, 0, height, maxWidth);
-			_controlsTextures[index++] = QRect(
-				QPoint(0, height) * _ifactor,
-				icon->size() * _ifactor);
+			textures[index++] = QRect(
+				QPoint(0, height) * factor,
+				icon->size() * factor);
 			height += icon->height();
 		};
 		for (const auto &meta : metas) {
@@ -690,7 +723,7 @@ void Pip::RendererGL::validateControls() {
 			paint(meta.iconOver);
 		}
 	}
-	_controlsImage.setImage(std::move(image));
+	return image;
 }
 
 void Pip::RendererGL::invalidateControls() {
@@ -708,7 +741,7 @@ void Pip::RendererGL::paintUsingRaster(
 	const auto size = rect.size() * _ifactor;
 	if (raster.width() < size.width() || raster.height() < size.height()) {
 		raster = QImage(size, QImage::Format_ARGB32_Premultiplied);
-		raster.setDevicePixelRatio(_factor);
+		raster.setDevicePixelRatio(_ifactor);
 		if (!transparent
 			&& (raster.width() > size.width()
 				|| raster.height() > size.height())) {
@@ -779,14 +812,14 @@ QRect Pip::RendererGL::RoundingRect(ContentGeometry geometry) {
 		inner.y(),
 		geometry.outer.width() - inner.x() - inner.width(),
 		geometry.outer.height() - inner.y() - inner.height(),
-		st::callShadow.topLeft.width(),
-		st::callShadow.topLeft.height(),
-		st::callShadow.topRight.width(),
-		st::callShadow.topRight.height(),
-		st::callShadow.bottomRight.width(),
-		st::callShadow.bottomRight.height(),
-		st::callShadow.bottomLeft.width(),
-		st::callShadow.bottomLeft.height(),
+		PipShadow().topLeft.width(),
+		PipShadow().topLeft.height(),
+		PipShadow().topRight.width(),
+		PipShadow().topRight.height(),
+		PipShadow().bottomRight.width(),
+		PipShadow().bottomRight.height(),
+		PipShadow().bottomLeft.width(),
+		PipShadow().bottomLeft.height(),
 	});
 	return geometry.inner.marginsAdded({
 		(attached & RectPart::Left) ? added : 0,

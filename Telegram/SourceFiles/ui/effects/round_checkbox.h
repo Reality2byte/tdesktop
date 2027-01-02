@@ -14,7 +14,7 @@ struct RoundCheckbox;
 struct RoundImageCheckbox;
 } // namespace style
 
-class Painter;
+class QPainter;
 enum class ImageRoundRadius;
 
 namespace Ui {
@@ -34,6 +34,10 @@ public:
 	void setChecked(
 		bool newChecked,
 		anim::type animated = anim::type::normal);
+	void finishAnimating();
+	void setFinishedCallback(Fn<void()> callback) {
+		_checkedProgress.setFinishedCallback(std::move(callback));
+	}
 
 	void invalidateCache();
 
@@ -53,7 +57,12 @@ private:
 
 class RoundImageCheckbox {
 public:
-	using PaintRoundImage = Fn<void(Painter &p, int x, int y, int outerWidth, int size)>;
+	using PaintRoundImage = Fn<void(
+		QPainter &p,
+		int x,
+		int y,
+		int outerWidth,
+		int size)>;
 	RoundImageCheckbox(
 		const style::RoundImageCheckbox &st,
 		Fn<void()> updateCallback,
@@ -62,11 +71,13 @@ public:
 	RoundImageCheckbox(RoundImageCheckbox&&);
 	~RoundImageCheckbox();
 
-	void paint(Painter &p, int x, int y, int outerWidth) const;
+	void paint(QPainter &p, int x, int y, int outerWidth) const;
 	float64 checkedAnimationRatio() const;
 
 	void setColorOverride(std::optional<QBrush> fg);
-	void setCustomizedSegments(std::vector<OutlineSegment> segments);
+	void setCustomizedSegments(
+		std::vector<OutlineSegment> segments,
+		bool liveBadge);
 
 	bool checked() const {
 		return _check.checked();
@@ -81,6 +92,7 @@ public:
 
 private:
 	void prepareWideCache();
+	void paintFrame(QPainter &p, int x, int y, int outerWidth) const;
 
 	const style::RoundImageCheckbox &_st;
 	Fn<void()> _updateCallback;
@@ -95,6 +107,16 @@ private:
 	//std::optional<QBrush> _fgOverride;
 	std::vector<OutlineSegment> _segments;
 
+	mutable QImage _liveBadgeCache;
+	bool _liveBadge = false;
+
 };
+
+void PaintLiveBadge(
+	QPainter &p,
+	int x,
+	int y,
+	int photoSize,
+	std::optional<QColor> outline = std::nullopt);
 
 } // namespace Ui

@@ -17,41 +17,46 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_changes.h"
 #include "data/data_drafts.h"
 #include "data/data_file_origin.h"
+#include "data/data_peer_values.h"
 #include "data/data_session.h"
 #include "data/data_thread.h"
 #include "data/data_user.h"
 #include "data/data_web_page.h"
 #include "history/view/controls/history_view_forward_panel.h"
 #include "history/view/controls/history_view_webpage_processor.h"
-#include "history/view/history_view_element.h"
 #include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
 #include "history/history_item_helpers.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
+#include "settings/sections/settings_premium.h"
 #include "settings/settings_common.h"
+#include "storage/storage_account.h"
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/effects/path_shift_gradient.h"
 #include "ui/layers/generic_box.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/discrete_sliders.h"
-#include "ui/painter.h"
-#include "ui/toast/toast.h"
-#include "ui/vertical_list.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/themes/window_theme.h"
 #include "window/section_widget.h"
 #include "window/window_peer_menu.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 
+#include <QtGui/QPainter>
+#include <QtGui/QPainterPath>
 #include <QtWidgets/QApplication>
 #include <QtWidgets/QWidget>
 
@@ -74,6 +79,7 @@ public:
 	bool elementAnimationsPaused() override;
 	not_null<Ui::PathShiftGradient*> elementPathShiftGradient() override;
 	Context elementContext() override;
+	bool elementHideReply(not_null<const Element*> view) override;
 
 private:
 	const not_null<QWidget*> _parent;
@@ -111,6 +117,7 @@ public:
 
 	[[nodiscard]] bool hasViewForItem(
 		not_null<const HistoryItem*> item) const;
+	bool dropGoneStory(not_null<const HistoryItem*> item);
 
 	void showForwardSelector(Data::ResolvedForwardDraft draft);
 	[[nodiscard]] rpl::producer<SelectedQuote> showQuoteSelector(
@@ -125,10 +132,21 @@ public:
 		return _draggingScrollDelta.events();
 	}
 
+	void cancelRichSelection();
+
 private:
 	struct Entry {
 		HistoryItem *item = nullptr;
 		std::unique_ptr<Element> view;
+	};
+	struct RichSelection {
+		TextState anchor;
+		TextState focus;
+		MessageSelection selection;
+		std::shared_ptr<const Iv::RichPage> page;
+		SelectedQuote shownQuote;
+		Ui::ChatPaintRichQuote shown;
+		QPainterPath shownPath;
 	};
 
 	void paintEvent(QPaintEvent *e) override;
@@ -144,13 +162,24 @@ private:
 	}
 
 	void clear(std::vector<Entry> entries);
+	[[nodiscard]] bool showsItem(not_null<const HistoryItem*> item) const;
+	void dropViewsForItem(not_null<const HistoryItem*> item);
 	void initElements();
+	void layoutElements(int width);
+	void relayoutRichView();
 	void highlightUsedLink(
 		const TextWithTags &message,
 		const QString &usedLink,
 		const std::vector<MessageLinkRange> &links);
 	void startSelection(TextSelectType type);
 	[[nodiscard]] TextSelection resolveNewSelection() const;
+
+	void startRichSelection(QPoint position, TextSelectType type);
+	void updateRichSelection(const TextState &state);
+	void finishRichSelection(QPoint position);
+	void resetRichSelection();
+	[[nodiscard]] TextState richTextState(QPoint position) const;
+	[[nodiscard]] std::shared_ptr<const Iv::RichPage> quotableRichPage() const;
 
 	const not_null<Ui::GenericBox*> _box;
 	const not_null<History*> _history;
@@ -162,6 +191,8 @@ private:
 	std::vector<Entry> _entries;
 	base::flat_set<not_null<const Element*>> _views;
 	rpl::variable<TextSelection> _selection;
+	std::optional<RichSelection> _rich;
+	rpl::event_stream<SelectedQuote> _richQuotes;
 	rpl::event_stream<QString> _chosenUrl;
 	Ui::PeerUserpicView _userpic;
 	rpl::lifetime _elementLifetime;
@@ -205,19 +236,39 @@ PreviewWrap::PreviewWrap(
 
 	const auto session = &_history->session();
 	session->data().viewRepaintRequest(
-	) | rpl::start_with_next([=](not_null<const Element*> view) {
-		if (_views.contains(view)) {
+	) | rpl::on_next([=](Data::RequestViewRepaint data) {
+		if (_views.contains(data.view)) {
 			update();
 		}
 	}, lifetime());
 
-	_selection.changes() | rpl::start_with_next([=] {
+	session->data().peerDecorationsUpdated(
+	) | rpl::on_next([=] {
+		update();
+	}, lifetime());
+
+	session->downloaderTaskFinished(
+	) | rpl::on_next([=] { update(); }, lifetime());
+
+	session->data().viewResizeRequest(
+	) | rpl::on_next([=](not_null<Element*> view) {
+		if (_rich && _views.contains(view)) {
+			relayoutRichView();
+		}
+	}, lifetime());
+
+	session->data().itemRemoved(
+	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
+		dropViewsForItem(item);
+	}, lifetime());
+
+	_selection.changes() | rpl::on_next([=] {
 		update();
 	}, lifetime());
 
 	_box->setAttribute(Qt::WA_OpaquePaintEvent, false);
 
-	_box->paintRequest() | rpl::start_with_next([=](QRect clip) {
+	_box->paintRequest() | rpl::on_next([=](QRect clip) {
 		const auto geometry = Ui::MapFrom(_box, this, rect());
 		const auto fill = geometry.intersected(clip);
 		if (!fill.isEmpty()) {
@@ -235,6 +286,7 @@ PreviewWrap::PreviewWrap(
 }
 
 PreviewWrap::~PreviewWrap() {
+	_richQuotes = rpl::event_stream<SelectedQuote>();
 	_selection.reset(TextSelection());
 	base::take(_views);
 	clear(base::take(_entries));
@@ -250,14 +302,71 @@ void PreviewWrap::clear(std::vector<Entry> entries) {
 	}
 }
 
+bool PreviewWrap::showsItem(not_null<const HistoryItem*> item) const {
+	return ranges::any_of(_views, [&](not_null<const Element*> view) {
+		return (view->data() == item) || (view->textItem() == item);
+	});
+}
+
+void PreviewWrap::dropViewsForItem(not_null<const HistoryItem*> item) {
+	if (!showsItem(item)) {
+		return;
+	}
+	resetRichSelection();
+	_selection.reset(TextSelection());
+	_link = _pressedLink = nullptr;
+	base::take(_views);
+	auto entries = base::take(_entries);
+	auto owned = std::vector<FullMsgId>();
+	for (auto &entry : entries) {
+		const auto fake = base::take(entry.item);
+		if (fake && fake != item) {
+			owned.push_back(fake->fullId());
+		}
+	}
+	clear(std::move(entries));
+	update();
+	if (owned.empty()) {
+		return;
+	}
+	// WHY: a bulk removal like History::destroyMessagesBySublist() may hold
+	// the other fake items in its list already, so destroying them here would
+	// free them twice; they are destroyed later, only if they still exist.
+	const auto session = &_history->session();
+	crl::on_main(session, [=] {
+		for (const auto &id : owned) {
+			if (const auto fake = session->data().message(id)) {
+				fake->destroy();
+			}
+		}
+	});
+}
+
 bool PreviewWrap::hasViewForItem(not_null<const HistoryItem*> item) const {
+	if (_rich) {
+		return showsItem(item);
+	}
 	return (item->history() == _history)
 		&& ranges::contains(_views, item, &Element::data);
+}
+
+bool PreviewWrap::dropGoneStory(not_null<const HistoryItem*> item) {
+	const auto media = item->media();
+	if (_section != Section::Reply
+		|| !showsItem(item)
+		|| !media
+		|| !media->storyId()
+		|| !media->storyExpired(true)) {
+		return false;
+	}
+	dropViewsForItem(item);
+	return true;
 }
 
 void PreviewWrap::showForwardSelector(Data::ResolvedForwardDraft draft) {
 	Expects(!draft.items.empty());
 
+	resetRichSelection();
 	_selection.reset(TextSelection());
 
 	auto was = base::take(_entries);
@@ -275,6 +384,10 @@ void PreviewWrap::showForwardSelector(Data::ResolvedForwardDraft draft) {
 	};
 	const auto wasViews = base::take(_views);
 	using Options = Data::ForwardOptions;
+	draft.options = NormalizeForwardOptions(
+		&_history->session(),
+		draft.items,
+		draft.options);
 	const auto dropNames = (draft.options != Options::PreserveInfo);
 	const auto dropCaptions = (draft.options == Options::NoNamesAndCaptions);
 	for (const auto &source : draft.items) {
@@ -309,6 +422,7 @@ void PreviewWrap::showForwardSelector(Data::ResolvedForwardDraft draft) {
 
 rpl::producer<SelectedQuote> PreviewWrap::showQuoteSelector(
 		const SelectedQuote &quote) {
+	resetRichSelection();
 	_selection.reset(TextSelection());
 
 	auto was = base::take(_entries);
@@ -333,6 +447,18 @@ rpl::producer<SelectedQuote> PreviewWrap::showQuoteSelector(
 	initElements();
 
 	const auto view = _entries.back().view.get();
+	const auto textItem = view->textItem();
+	if (textItem && textItem->translatedRichPage()) {
+		_rich = RichSelection{
+			.shownQuote = quote,
+			.shown = view->richSelectionFromQuote(quote),
+		};
+		cancelRichSelection();
+		return _richQuotes.events();
+	}
+	if (quote.highlight.richQuote) {
+		return rpl::single(quote);
+	}
 	_selection = view->selectionFromQuote(quote);
 	return _selection.value(
 	) | rpl::map([=](TextSelection selection) {
@@ -348,6 +474,7 @@ rpl::producer<QString> PreviewWrap::showLinkSelector(
 		Data::WebPageDraft webpage,
 		const std::vector<MessageLinkRange> &links,
 		const QString &usedLink) {
+	resetRichSelection();
 	_selection.reset(TextSelection());
 	base::take(_views);
 	clear(base::take(_entries));
@@ -436,24 +563,51 @@ void PreviewWrap::highlightUsedLink(
 }
 
 void PreviewWrap::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	p.translate(_position);
 
 	auto context = _theme->preparePaintContext(
 		_style.get(),
 		rect(),
+		rect(),
 		e->rect(),
 		!window()->isActiveWindow());
 	for (const auto &entry : _entries) {
 		context.outbg = entry.view->hasOutLayout();
-		context.selection = _selecting
-			? resolveNewSelection()
-			: _selection.current();
+		if (_rich) {
+			const auto live = _rich->selection.isRichPage()
+				&& (_rich->page == quotableRichPage());
+			context.messageSelection = live ? &_rich->selection : nullptr;
+			if (!live && !_selecting) {
+				context.highlight.collapsion = 1.;
+				context.highlight.richQuote = _rich->shown;
+				context.highlightPathCache = &_rich->shownPath;
+			}
+			_rich->shownPath.clear();
+		} else {
+			context.selection = _selecting
+				? resolveNewSelection()
+				: _selection.current();
+		}
 
-		entry.view->draw(p, context);
+		const auto height = entry.view->height();
+		const auto bounds = QRect(_position, QSize(width(), height));
+		if (_section != Section::Forward
+			|| (height > 0 && context.clip.intersects(bounds))) {
+			entry.view->draw(p, context);
+		}
 
-		p.translate(0, entry.view->height());
+		if (_rich && !_rich->shownPath.isEmpty()) {
+			// Zero opacity skips the whole-message overlay and its own fill.
+			auto color = context.messageStyle()->textPalette.linkFg->c;
+			color.setAlpha(int(0.25 * 255));
+			_rich->shownPath.setFillRule(Qt::WindingFill);
+			p.fillPath(_rich->shownPath, color);
+		}
+
+		p.translate(0, height);
+		context.translate(0, -height);
 	}
 	const auto top = _entries.empty() ? nullptr : _entries.back().view.get();
 	if (top && top->displayFromPhoto()) {
@@ -556,6 +710,9 @@ void PreviewWrap::mouseMoveEvent(QMouseEvent *e) {
 			update();
 		}
 	}
+	if (_rich && _selecting) {
+		updateRichSelection(resolved);
+	}
 
 	_draggingScrollDelta.fire([&] {
 		if (!_selecting || _visibleTop >= _visibleBottom) {
@@ -572,6 +729,10 @@ void PreviewWrap::mouseMoveEvent(QMouseEvent *e) {
 void PreviewWrap::mousePressEvent(QMouseEvent *e) {
 	if (!_over) {
 		return;
+	} else if (_rich) {
+		startRichSelection(e->pos(), _trippleClickTimer.isActive()
+			? TextSelectType::Paragraphs
+			: TextSelectType::Letters);
 	} else if (_section == Section::Reply) {
 		startSelection(_trippleClickTimer.isActive()
 			? TextSelectType::Paragraphs
@@ -584,6 +745,9 @@ void PreviewWrap::mousePressEvent(QMouseEvent *e) {
 void PreviewWrap::mouseReleaseEvent(QMouseEvent *e) {
 	if (_section == Section::Reply) {
 		if (!_selecting) {
+			return;
+		} else if (_rich) {
+			finishRichSelection(e->pos());
 			return;
 		}
 		const auto result = resolveNewSelection();
@@ -605,6 +769,9 @@ void PreviewWrap::mouseReleaseEvent(QMouseEvent *e) {
 void PreviewWrap::mouseDoubleClickEvent(QMouseEvent *e) {
 	if (!_over) {
 		return;
+	} else if (_rich) {
+		startRichSelection(e->pos(), TextSelectType::Words);
+		_trippleClickTimer.callOnce(QApplication::doubleClickInterval());
 	} else if (_section == Section::Reply) {
 		startSelection(TextSelectType::Words);
 		_trippleClickTimer.callOnce(QApplication::doubleClickInterval());
@@ -618,14 +785,30 @@ void PreviewWrap::initElements() {
 	widthValue(
 	) | rpl::filter([=](int width) {
 		return width > st::msgMinWidth;
-	}) | rpl::start_with_next([=](int width) {
-		auto height = _position.y();
-		for (const auto &entry : _entries) {
-			height += entry.view->resizeGetHeight(width);
-		}
-		height += st::msgMargin.top();
-		resize(width, height);
+	}) | rpl::on_next([=](int width) {
+		layoutElements(width);
 	}, _elementLifetime);
+}
+
+void PreviewWrap::layoutElements(int width) {
+	auto height = _position.y();
+	for (const auto &entry : _entries) {
+		height += entry.view->resizeGetHeight(width);
+	}
+	height += st::msgMargin.top();
+	resize(width, height);
+}
+
+void PreviewWrap::relayoutRichView() {
+	if (width() > st::msgMinWidth) {
+		layoutElements(width());
+	}
+	if (_rich->page && (_rich->page != quotableRichPage())) {
+		cancelRichSelection();
+	}
+	const auto view = _entries.back().view.get();
+	_rich->shown = view->richSelectionFromQuote(_rich->shownQuote);
+	update();
 }
 
 TextSelection PreviewWrap::resolveNewSelection() const {
@@ -659,6 +842,120 @@ void PreviewWrap::startSelection(TextSelectType type) {
 	update();
 }
 
+void PreviewWrap::startRichSelection(QPoint position, TextSelectType type) {
+	if (_selecting && _selectType >= type) {
+		return;
+	} else if (width() > st::msgMinWidth) {
+		layoutElements(width());
+	}
+	const auto page = quotableRichPage();
+	if (!page) {
+		cancelRichSelection();
+		return;
+	}
+	const auto state = richTextState(position);
+	_rich->anchor = _rich->focus = state;
+	_rich->selection = MessageSelection();
+	_rich->page = page;
+	_selecting = true;
+	_selectType = type;
+	if (!_textCursor) {
+		setCursor(style::cur_text);
+	}
+	updateRichSelection(state);
+	update();
+}
+
+void PreviewWrap::updateRichSelection(const TextState &state) {
+	if (!_rich->page || (_rich->page != quotableRichPage())) {
+		cancelRichSelection();
+		return;
+	}
+	const auto &cursor = state.selectionCursor;
+	if (!cursor.isRichPage() || !cursor.valid()) {
+		return;
+	}
+	_rich->focus = state;
+	auto selection = _entries.back().view->selectionFromStates(
+		_rich->anchor,
+		_rich->focus,
+		_selectType);
+	_rich->selection = selection.isRichPage()
+		? std::move(selection)
+		: MessageSelection();
+	update();
+}
+
+void PreviewWrap::finishRichSelection(QPoint position) {
+	updateRichSelection(richTextState(position));
+	if (!_selecting) {
+		return;
+	}
+	_selecting = false;
+	_selectType = TextSelectType::Letters;
+	if (!_textCursor) {
+		setCursor(style::cur_default);
+	}
+	_draggingScrollDelta.fire(0);
+
+	const auto view = _entries.back().view.get();
+	auto quote = view->selectedReplyQuote(_rich->selection);
+	if (!quote) {
+		const auto item = view->textItem();
+		quote = SelectedQuote{ item ? item : view->data().get() };
+	}
+	_rich->shownQuote = quote;
+	_rich->shown = view->richSelectionFromQuote(quote);
+	update();
+	_richQuotes.fire(std::move(quote));
+}
+
+void PreviewWrap::cancelRichSelection() {
+	if (!_rich) {
+		return;
+	}
+	_rich->anchor = _rich->focus = TextState();
+	_rich->selection = MessageSelection();
+	_rich->page = nullptr;
+	_selectType = TextSelectType::Letters;
+	_trippleClickTimer.cancel();
+	if (base::take(_selecting)) {
+		if (!_textCursor) {
+			setCursor(style::cur_default);
+		}
+		_draggingScrollDelta.fire(0);
+	}
+	update();
+}
+
+void PreviewWrap::resetRichSelection() {
+	if (!_rich) {
+		return;
+	}
+	cancelRichSelection();
+	_rich = std::nullopt;
+	_richQuotes = rpl::event_stream<SelectedQuote>();
+}
+
+TextState PreviewWrap::richTextState(QPoint position) const {
+	if (_entries.empty()) {
+		return TextState();
+	}
+	return _entries.back().view->textState(position - _position, {
+		.flags = Ui::Text::StateRequest::Flag::LookupSymbol,
+		.onlyMessageText = _onlyMessageText,
+	});
+}
+
+std::shared_ptr<const Iv::RichPage> PreviewWrap::quotableRichPage() const {
+	const auto item = _entries.empty()
+		? nullptr
+		: _entries.back().view->textItem();
+	return (item && (&item->translatedText() == &item->originalText()))
+		? item->translatedRichPage()
+		: nullptr;
+}
+
 PreviewDelegate::PreviewDelegate(
 	not_null<QWidget*> parent,
 	not_null<Ui::ChatStyle*> st,
@@ -668,7 +965,7 @@ PreviewDelegate::PreviewDelegate(
 }
 
 bool PreviewDelegate::elementAnimationsPaused() {
-	return _parent->window()->isActiveWindow();
+	return !_parent->window()->isActiveWindow();
 }
 
 auto PreviewDelegate::elementPathShiftGradient()
@@ -680,11 +977,19 @@ Context PreviewDelegate::elementContext() {
 	return Context::Replies;
 }
 
+bool PreviewDelegate::elementHideReply(not_null<const Element*> view) {
+	if (!view->isTopicRootReply()) {
+		return false;
+	}
+	const auto reply = view->data()->Get<HistoryMessageReply>();
+	return reply && !reply->fields().manualQuote;
+}
+
 void AddFilledSkip(not_null<Ui::VerticalLayout*> container) {
 	const auto skip = container->add(object_ptr<Ui::FixedHeightWidget>(
 		container,
 		st::settingsPrivacySkipTop));
-	skip->paintRequest() | rpl::start_with_next([=](QRect clip) {
+	skip->paintRequest() | rpl::on_next([=](QRect clip) {
 		QPainter(skip).fillRect(clip, st::boxBg);
 	}, skip->lifetime());
 };
@@ -697,6 +1002,7 @@ void DraftOptionsBox(
 	box->setWidth(st::boxWideWidth);
 
 	const auto &draft = args.draft;
+	const auto secret = args.history->peer->isSecretChat();
 	struct State {
 		rpl::variable<Section> shown = Section::Link;
 		rpl::lifetime shownLifetime;
@@ -713,13 +1019,17 @@ void DraftOptionsBox(
 		rpl::lifetime resolveLifetime;
 
 		Fn<void()> rebuild;
+		bool rebuildScheduled = false;
 	};
 	const auto state = box->lifetime().make_state<State>();
 	state->link = args.usedLink;
 	state->quote = SelectedQuote{
-		replyItem,
-		draft.reply.quote,
-		draft.reply.quoteOffset,
+		.item = replyItem,
+		.highlight = {
+			.quote = draft.reply.quote,
+			.quoteOffset = draft.reply.quoteOffset,
+			.richQuote = draft.reply.richQuote,
+		},
 	};
 	state->forward = std::move(args.forward);
 	state->webpage = draft.webpage;
@@ -775,7 +1085,7 @@ void DraftOptionsBox(
 			state->tabs->setSections(labels);
 			state->tabs->setActiveSectionFast(indices[now]);
 			state->tabs->sectionActivated(
-			) | rpl::start_with_next([=](int index) {
+			) | rpl::on_next([=](int index) {
 				state->shown = sections[index];
 			}, box->lifetime());
 		} else {
@@ -783,9 +1093,9 @@ void DraftOptionsBox(
 			box->setTitle(hasLink
 				? tr::lng_link_options_header()
 				: hasReply
-				? (state->quote.current().text.empty()
-					? tr::lng_reply_options_header()
-					: tr::lng_reply_options_quote())
+				? (state->quote.current()
+					? tr::lng_reply_options_quote()
+					: tr::lng_reply_options_header())
 				: (forwardCount == 1)
 				? tr::lng_forward_title()
 				: tr::lng_forward_many_title(
@@ -807,10 +1117,14 @@ void DraftOptionsBox(
 		auto result = draft.reply;
 		if (const auto current = state->quote.current()) {
 			result.messageId = current.item->fullId();
-			result.quote = current.text;
-			result.quoteOffset = current.offset;
+			result.quote = current.highlight.quote;
+			result.quoteOffset = current.highlight.quoteOffset;
+			result.richQuote = current.highlight.richQuote;
+//			result.todoItemId = current.highlight.todoItemId;
 		} else {
 			result.quote = {};
+			result.richQuote = nullptr;
+//			result.todoItemId = 0;
 		}
 		return result;
 	};
@@ -818,16 +1132,19 @@ void DraftOptionsBox(
 			FullReplyTo result,
 			Data::WebPageDraft webpage,
 			std::optional<Data::ForwardOptions> options) {
-		const auto weak = Ui::MakeWeak(box);
+		const auto weak = base::make_weak(box);
 		auto forward = Data::ForwardDraft();
 		if (options) {
-			forward.options = *options;
+			forward.options = NormalizeForwardOptions(
+				&show->session(),
+				state->forward.items,
+				*options);
 			for (const auto &item : state->forward.items) {
 				forward.ids.push_back(item->fullId());
 			}
 		}
 		done(std::move(result), std::move(webpage), std::move(forward));
-		if (const auto strong = weak.data()) {
+		if (const auto strong = weak.get()) {
 			strong->closeBox();
 		}
 	};
@@ -846,7 +1163,7 @@ void DraftOptionsBox(
 			});
 		}
 
-		const auto weak = Ui::MakeWeak(box);
+		const auto weak = base::make_weak(box);
 		Settings::AddButtonWithIcon(
 			bottom,
 			tr::lng_reply_show_in_chat(),
@@ -854,7 +1171,7 @@ void DraftOptionsBox(
 			{ &st::menuIconShowInChat }
 		)->setClickedCallback([=] {
 			highlight(resolveReply());
-			if (const auto strong = weak.data()) {
+			if (const auto strong = weak.get()) {
 				strong->closeBox();
 			}
 		});
@@ -897,11 +1214,17 @@ void DraftOptionsBox(
 			const auto small = state->webpage.forceSmallMedia
 				|| (!state->webpage.forceLargeMedia
 					&& state->preview->computeDefaultSmallMedia());
+			const auto hasVideo = state->preview->document
+				&& state->preview->document->isVideoFile();
 			Settings::AddButtonWithIcon(
 				bottom,
 				(small
-					? tr::lng_link_enlarge_photo()
-					: tr::lng_link_shrink_photo()),
+					? (hasVideo
+						? tr::lng_link_enlarge_video()
+						: tr::lng_link_enlarge_photo())
+					: (hasVideo
+						? tr::lng_link_shrink_video()
+						: tr::lng_link_shrink_photo())),
 				st::settingsButton,
 				{ small ? &st::menuIconEnlarge : &st::menuIconShrink }
 			)->setClickedCallback([=] {
@@ -935,20 +1258,48 @@ void DraftOptionsBox(
 
 	const auto setupForwardActions = [=] {
 		using Options = Data::ForwardOptions;
-		const auto now = state->forward.options;
 		const auto &items = state->forward.items;
+		state->forward.options = NormalizeForwardOptions(
+			&show->session(),
+			items,
+			state->forward.options);
+		const auto now = state->forward.options;
 		const auto count = items.size();
 		const auto dropNames = (now != Options::PreserveInfo);
 		const auto sendersCount = ItemsForwardSendersCount(items);
 		const auto captionsCount = ItemsForwardCaptionsCount(items);
-		const auto hasOnlyForcedForwardedInfo = !captionsCount
-			&& HasOnlyForcedForwardedInfo(items);
+		const auto canHideAuthor = CanHideForwardAuthor(
+			&show->session(),
+			items);
+		const auto canDropNames = canHideAuthor
+			&& HasDropForwardedInfoSetting(items);
+		const auto premiumRequiredHide = HideForwardAuthorPremiumRequired(
+			&show->session(),
+			items);
 		const auto dropCaptions = (now == Options::NoNamesAndCaptions);
 
 		AddFilledSkip(bottom);
 
-		if (!hasOnlyForcedForwardedInfo
-			&& !HasOnlyDroppedForwardedInfo(items)) {
+		if (!secret && premiumRequiredHide) {
+			Settings::AddButtonWithIcon(
+				bottom,
+				(sendersCount == 1
+					? tr::lng_forward_action_hide_sender
+					: tr::lng_forward_action_hide_senders)(),
+				st::settingsButtonDisabledWithIcon,
+				{ &st::menuIconUserHideDisabled }
+			)->setClickedCallback([=] {
+				Settings::ShowPremiumPromoToast(
+					show,
+					tr::lng_article_premium_required(
+						tr::now,
+						lt_link,
+						tr::link(tr::bold(
+							tr::lng_article_premium_required_link(tr::now))),
+						tr::marked),
+					u"rich_message"_q);
+			});
+		} else if (!secret && canDropNames) {
 			Settings::AddButtonWithIcon(
 				bottom,
 				(dropNames
@@ -969,7 +1320,7 @@ void DraftOptionsBox(
 				state->shown.force_assign(Section::Forward);
 			});
 		}
-		if (captionsCount) {
+		if (captionsCount && (secret || canHideAuthor)) {
 			Settings::AddButtonWithIcon(
 				bottom,
 				(dropCaptions
@@ -1015,9 +1366,13 @@ void DraftOptionsBox(
 		});
 
 		AddFilledSkip(bottom);
-		Ui::AddDividerText(bottom, (count == 1
-			? tr::lng_forward_about()
-			: tr::lng_forward_many_about()));
+		if (canDropNames) {
+			Ui::AddDividerText(bottom, (count == 1
+				? tr::lng_forward_about()
+				: tr::lng_forward_many_about()));
+		} else {
+			Ui::AddDivider(bottom);
+		}
 	};
 
 	const auto &resolver = args.resolver;
@@ -1029,12 +1384,12 @@ void DraftOptionsBox(
 			const auto delay = std::max(page->pendingTill - now, TimeId());
 			base::timer_once(
 				(delay + 1) * crl::time(1000)
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				state->requestAndSwitch(link, true);
 			}, state->resolveLifetime);
 
 			page->owner().webPageUpdates(
-			) | rpl::start_with_next([=](not_null<WebPageData*> updated) {
+			) | rpl::on_next([=](not_null<WebPageData*> updated) {
 				if (updated == page && !updated->pendingTill) {
 					state->resolveLifetime.destroy();
 					state->performSwitch(link, page);
@@ -1053,7 +1408,7 @@ void DraftOptionsBox(
 		resolver->request(link, force);
 
 		state->resolveLifetime = resolver->resolved(
-		) | rpl::start_with_next([=](const QString &resolved) {
+		) | rpl::on_next([=](const QString &resolved) {
 			if (resolved == link) {
 				state->resolveLifetime.destroy();
 				state->performSwitch(
@@ -1074,14 +1429,14 @@ void DraftOptionsBox(
 
 	state->wrap = box->addRow(
 		object_ptr<PreviewWrap>(box, args.history),
-		{});
+		style::margins());
 	state->wrap->draggingScrollDelta(
-	) | rpl::start_with_next([=](int delta) {
+	) | rpl::on_next([=](int delta) {
 		box->scrollByDraggingDelta(delta);
 	}, state->wrap->lifetime());
 
 	const auto &linkRanges = args.links;
-	state->shown.value() | rpl::start_with_next([=](Section shown) {
+	const auto rebuildBottom = [=](Section shown) {
 		bottom->clear();
 		state->shownLifetime.destroy();
 		switch (shown) {
@@ -1096,7 +1451,7 @@ void DraftOptionsBox(
 					state->webpage,
 					linkRanges,
 					state->link
-				) | rpl::start_with_next([=](QString link) {
+				) | rpl::on_next([=](QString link) {
 					switchTo(link);
 				}, state->shownLifetime);
 				setupLinkActions();
@@ -1106,15 +1461,27 @@ void DraftOptionsBox(
 				setupForwardActions();
 			} break;
 		}
+	};
+	state->shown.value() | rpl::on_next([=](Section shown) {
+		if (!bottom->count()) {
+			rebuildBottom(shown);
+		} else if (!state->rebuildScheduled) {
+			state->wrap->cancelRichSelection();
+			state->rebuildScheduled = true;
+			crl::on_main(bottom, [=] {
+				state->rebuildScheduled = false;
+				rebuildBottom(state->shown.current());
+			});
+		}
 	}, box->lifetime());
 
 	auto save = rpl::combine(
 		state->quote.value(),
 		state->shown.value()
 	) | rpl::map([=](const SelectedQuote &quote, Section shown) {
-		return (quote.text.empty() || shown != Section::Reply)
-			? tr::lng_settings_save()
-			: tr::lng_reply_quote_selected();
+		return (quote && shown == Section::Reply)
+			? tr::lng_reply_quote_selected()
+			: tr::lng_settings_save();
 	}) | rpl::flatten_latest();
 	const auto submit = [=] {
 		if (state->quote.current().overflown) {
@@ -1123,7 +1490,10 @@ void DraftOptionsBox(
 				.text = { tr::lng_reply_quote_long_text(tr::now) },
 			});
 		} else {
-			const auto options = state->forward.options;
+			const auto options = NormalizeForwardOptions(
+				&show->session(),
+				state->forward.items,
+				state->forward.options);
 			finish(resolveReply(), state->webpage, options);
 		}
 	};
@@ -1133,7 +1503,7 @@ void DraftOptionsBox(
 		box->closeBox();
 	});
 
-	box->events() | rpl::start_with_next([=](not_null<QEvent*> e) {
+	box->events() | rpl::on_next([=](not_null<QEvent*> e) {
 		if (e->type() == QEvent::KeyPress) {
 			const auto key = static_cast<QKeyEvent*>(e.get())->key();
 			if (key == Qt::Key_Enter || key == Qt::Key_Return) {
@@ -1143,7 +1513,7 @@ void DraftOptionsBox(
 	}, box->lifetime());
 
 	args.show->session().data().itemRemoved(
-	) | rpl::start_with_next([=](not_null<const HistoryItem*> removed) {
+	) | rpl::on_next([=](not_null<const HistoryItem*> removed) {
 		const auto inReply = (state->quote.current().item == removed);
 		if (inReply) {
 			state->quote = SelectedQuote();
@@ -1159,10 +1529,21 @@ void DraftOptionsBox(
 	}, box->lifetime());
 
 	args.show->session().data().itemViewRefreshRequest(
-	) | rpl::start_with_next([=](not_null<const HistoryItem*> item) {
-		if (state->wrap->hasViewForItem(item)) {
+	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
+		const auto dropped = state->wrap->dropGoneStory(item);
+		const auto &quote = state->quote.current();
+		const auto richReply = (quote.item == item)
+			&& (quote.highlight.richQuote || item->richPage());
+		if (dropped || richReply || state->wrap->hasViewForItem(item)) {
+			state->wrap->cancelRichSelection();
 			state->rebuild();
 		}
+	}, box->lifetime());
+
+	Data::AmPremiumValue(
+		&args.show->session()
+	) | rpl::skip(1) | rpl::on_next([=] {
+		state->shown.force_assign(state->shown.current());
 	}, box->lifetime());
 
 }
@@ -1175,20 +1556,24 @@ struct AuthorSelector {
 [[nodiscard]] AuthorSelector AuthorRowSelector(
 		not_null<Main::Session*> session,
 		FullReplyTo reply,
-		Fn<void(not_null<Data::Thread*>)> chosen) {
+		Fn<void(not_null<PeerListRow*>)> clicked) {
 	const auto item = session->data().message(reply.messageId);
 	if (!item) {
 		return {};
 	}
-	const auto displayFrom = item->displayFrom();
-	const auto from = displayFrom ? displayFrom : item->from().get();
-	if (!from->isUser() || from == item->history()->peer || from->isSelf()) {
+	const auto from = item->displayFrom();
+	if (!from
+		|| !from->isUser()
+		|| from == item->history()->peer
+		|| from->isSelf()) {
 		return {};
 	}
 
 	class AuthorController final : public PeerListController {
 	public:
-		AuthorController(not_null<PeerData*> peer, Fn<void()> click)
+		AuthorController(
+			not_null<PeerData*> peer,
+			Fn<void(not_null<PeerListRow*>)> click)
 		: _peer(peer)
 		, _click(std::move(click)) {
 		}
@@ -1204,13 +1589,8 @@ struct AuthorSelector {
 		void loadMoreRows() override {
 		}
 		void rowClicked(not_null<PeerListRow*> row) override {
-			if (RecipientRow::ShowLockedError(
-					this,
-					row,
-					WriteMoneyRestrictionError)) {
-				return;
-			} else if (const auto onstack = _click) {
-				onstack();
+			if (const auto onstack = _click) {
+				onstack(row);
 			}
 		}
 		Main::Session &session() const override {
@@ -1219,7 +1599,7 @@ struct AuthorSelector {
 
 	private:
 		const not_null<PeerData*> _peer;
-		Fn<void()> _click;
+		Fn<void(not_null<PeerListRow*>)> _click;
 		rpl::lifetime _lifetime;
 
 	};
@@ -1232,15 +1612,12 @@ struct AuthorSelector {
 		tr::lng_reply_in_author()));
 	Ui::AddSkip(container);
 
-	const auto activate = [=] {
-		chosen(from->owner().history(from));
-	};
 	const auto delegate = container->lifetime().make_state<
 		PeerListContentDelegateSimple
 	>();
 	const auto controller = container->lifetime().make_state<
 		AuthorController
-	>(from, activate);
+	>(from, std::move(clicked));
 	controller->setStyleOverrides(&st::peerListSingleRow);
 	const auto content = container->add(object_ptr<PeerListContent>(
 		container,
@@ -1281,7 +1658,7 @@ struct AuthorSelector {
 	return {
 		.content = std::move(result),
 		.overrideKey = overrideKey,
-		.activate = activate,
+		.activate = [=] { controller->rowClicked(content->rowAt(0)); },
 	};
 }
 
@@ -1306,7 +1683,12 @@ void ShowReplyToChatBox(
 			_authorRow = AuthorRowSelector(
 				session,
 				reply,
-				[=](Chosen thread) { _singleChosen.fire_copy(thread); });
+				[=](not_null<PeerListRow*> row) {
+					if (!showLockedError(row)) {
+						const auto peer = row->peer();
+						_singleChosen.fire_copy(peer->owner().history(peer));
+					}
+				});
 			if (_authorRow.content) {
 				setStyleOverrides(&st::peerListSmallSkips);
 			}
@@ -1362,7 +1744,7 @@ void ShowReplyToChatBox(
 				not_null<PeerListBox*> box) {
 			box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
 
-			box->noSearchSubmits() | rpl::start_with_next([=] {
+			box->noSearchSubmits() | rpl::on_next([=] {
 				controllerRaw->noSearchSubmit();
 			}, box->lifetime());
 		});
@@ -1376,6 +1758,9 @@ void ShowReplyToChatBox(
 		const auto history = thread->owningHistory();
 		const auto topicRootId = thread->topicRootId();
 		const auto monoforumPeerId = thread->monoforumPeerId();
+		// Clear first: the read may restore a stored edit to keep open.
+		history->clearLocalEditDraft(topicRootId, monoforumPeerId);
+		history->session().local().readDraftsWithCursors(history);
 		const auto draft = history->localDraft(topicRootId, monoforumPeerId);
 		const auto textWithTags = draft
 			? draft->textWithTags
@@ -1383,13 +1768,14 @@ void ShowReplyToChatBox(
 		const auto cursor = draft ? draft->cursor : MessageCursor();
 		reply.topicRootId = topicRootId;
 		reply.monoforumPeerId = monoforumPeerId;
-		history->setLocalDraft(std::make_unique<Data::Draft>(
+		auto replacement = std::make_unique<Data::Draft>(
 			textWithTags,
 			reply,
-			SuggestPostOptions(),
+			SuggestOptions(),
 			cursor,
-			Data::WebPageDraft()));
-		history->clearLocalEditDraft(topicRootId, monoforumPeerId);
+			draft ? draft->webpage : Data::WebPageDraft());
+		replacement->aiApplied = draft && draft->aiApplied;
+		history->setLocalDraft(std::move(replacement));
 		history->session().changes().entryUpdated(
 			thread,
 			Data::EntryUpdate::Flag::LocalDraftSet);
@@ -1401,15 +1787,15 @@ void ShowReplyToChatBox(
 	};
 	auto callback = [=, chosen = std::move(chosen)](
 			Controller::Chosen thread) mutable {
-		const auto weak = Ui::MakeWeak(state->box);
+		const auto weak = base::make_weak(state->box);
 		if (!chosen(thread)) {
 			return;
-		} else if (const auto strong = weak.data()) {
+		} else if (const auto strong = weak.get()) {
 			strong->closeBox();
 		}
 	};
 	state->controller->singleChosen(
-	) | rpl::start_with_next(std::move(callback), state->box->lifetime());
+	) | rpl::on_next(std::move(callback), state->box->lifetime());
 }
 
 void EditDraftOptions(EditDraftOptionsArgs &&args) {

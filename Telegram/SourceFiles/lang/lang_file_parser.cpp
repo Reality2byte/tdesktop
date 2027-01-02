@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/parse_helper.h"
 #include "base/debug_log.h"
 
+#include "lang_auto_counts.h" // kKeysCount.
+
 #include <QtCore/QTextStream>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
@@ -17,7 +19,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Lang {
 namespace {
 
-constexpr auto kLangFileLimit = 1024 * 1024;
+// A full pack in a script of three-byte letters is over 1 MB.
+constexpr auto kLangFileLimit = 4 * 1024 * 1024;
 
 } // namespace
 
@@ -174,11 +177,7 @@ QByteArray FileParser::ReadFile(const QString &absolutePath, const QString &rela
 
 	QByteArray data;
 	auto readUtf16Stream = [relativePath, absolutePath](auto &&stream) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 		stream.setEncoding(QStringConverter::Utf16);
-#else // Qt >= 6.0.0
-		stream.setCodec("UTF-16");
-#endif // Qt < 6.0.0
 		auto string = stream.readAll();
 		if (stream.status() != QTextStream::Ok) {
 			LOG(("Lang Error: Could not read UTF-16 data from '%1' ('%2')").arg(relativePath, absolutePath));

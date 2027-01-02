@@ -7,23 +7,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_sets_manager.h"
 
-#include "mtproto/dedicated_file_loader.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/effects/animations.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/emoji_config.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
 #include "core/application.h"
 #include "lang/lang_keys.h"
 #include "main/main_account.h"
+#include "mtproto/dedicated_file_loader.h"
 #include "storage/storage_cloud_blob.h"
-#include "styles/style_layers.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/radial_animation.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/emoji_config.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
+#include "styles/style_layers.h"
 
 namespace Ui {
 namespace Emoji {
@@ -41,9 +41,9 @@ inline auto PreviewPath(int i) {
 
 const auto kSets = {
 	Set{ { 0,    0,         0, "Mac" },       PreviewPath(0) },
-	Set{ { 1, 2290, 8'306'943, "Android" },   PreviewPath(1) },
-	Set{ { 2, 2291, 5'694'303, "Twemoji" },   PreviewPath(2) },
-	Set{ { 3, 2292, 7'261'223, "JoyPixels" }, PreviewPath(3) },
+	Set{ { 1, 3223, 7'854'643, "Android" },   PreviewPath(1) },
+	Set{ { 2, 3224, 6'072'532, "Twemoji" },   PreviewPath(2) },
+	Set{ { 3, 3225, 7'805'861, "JoyPixels" }, PreviewPath(3) },
 };
 
 using Loading = MTP::DedicatedLoader::Progress;
@@ -134,7 +134,10 @@ int64 GetDownloadSize(int id) {
 MTP::DedicatedLoader::Location GetDownloadLocation(int id) {
 	const auto username = kCloudLocationUsername.utf16();
 	const auto i = ranges::find(kSets, id, &Set::id);
-	return MTP::DedicatedLoader::Location{ username, i->postId };
+	return MTP::DedicatedLoader::Location{
+		.username = username,
+		.postId = i->postId,
+	};
 }
 
 SetState ComputeState(int id) {
@@ -173,7 +176,7 @@ Loader::Loader(
 
 void Loader::unpack(const QString &path) {
 	const auto folder = internal::SetDataPath(id());
-	const auto weak = Ui::MakeWeak(this);
+	const auto weak = base::make_weak(this);
 	crl::async([=] {
 		if (UnpackSet(path, folder)) {
 			QFile(path).remove();
@@ -269,7 +272,7 @@ void Row::paintRadio(QPainter &p) {
 	const auto active = _active.value(isActiveSet ? 1. : 0.);
 	const auto _st = &st::defaultRadio;
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 
 	const auto left = width()
 		- st::manageEmojiMarginRight
@@ -391,7 +394,7 @@ void Row::setupHandler() {
 		const auto &state = _state.current();
 		return !_switching && (v::is<Ready>(state)
 			|| v::is<Available>(state));
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		if (v::is<Available>(_state.current())) {
 			load();
 			return;
@@ -410,7 +413,7 @@ void Row::setupHandler() {
 	_state.value(
 	) | rpl::map([=](const SetState &state) {
 		return v::is<Ready>(state) || v::is<Available>(state);
-	}) | rpl::start_with_next([=](bool active) {
+	}) | rpl::on_next([=](bool active) {
 		setDisabled(!active);
 		setPointerCursor(active);
 	}, lifetime());
@@ -435,7 +438,7 @@ void Row::setupLabels(const Set &set) {
 	_status->setAttribute(Qt::WA_TransparentForMouseEvents);
 
 	sizeValue(
-	) | rpl::start_with_next([=](QSize size) {
+	) | rpl::on_next([=](QSize size) {
 		const auto left = st::manageEmojiPreviewPadding.left()
 			+ st::manageEmojiPreviewWidth
 			+ st::manageEmojiPreviewPadding.right();
@@ -487,7 +490,7 @@ void Row::setupAnimation() {
 	using namespace rpl::mappers;
 
 	_state.value(
-	) | rpl::start_with_next([=](const SetState &state) {
+	) | rpl::on_next([=](const SetState &state) {
 		update();
 	}, lifetime());
 
@@ -495,7 +498,7 @@ void Row::setupAnimation() {
 	) | rpl::map(
 		_1 == SetState{ Active() }
 	) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](bool toggled) {
+	) | rpl::on_next([=](bool toggled) {
 		_toggled.start(
 			[=] { updateStatusColorOverride(); update(); },
 			toggled ? 0. : 1.,
@@ -507,7 +510,7 @@ void Row::setupAnimation() {
 	) | rpl::map([](const SetState &state) {
 		return v::is<Loading>(state) || v::is<Active>(state);
 	}) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](bool active) {
+	) | rpl::on_next([=](bool active) {
 		_active.start(
 			[=] { update(); },
 			active ? 0. : 1.,
@@ -519,7 +522,7 @@ void Row::setupAnimation() {
 	) | rpl::map([](const SetState &state) {
 		return std::get_if<Loading>(&state);
 	}) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](const Loading *loading) {
+	) | rpl::on_next([=](const Loading *loading) {
 		if (loading && !_loading) {
 			_loading = std::make_unique<Ui::RadialAnimation>(
 				[=](crl::time now) { radialAnimationCallback(now); });
@@ -561,6 +564,17 @@ void LoadAndSwitchTo(not_null<Main::Session*> session, int id) {
 		GetDownloadLocation(id),
 		internal::SetDataPath(id),
 		GetDownloadSize(id)));
+}
+
+QString SetName(int id) {
+	const auto i = ranges::find(kSets, id, &Set::id);
+	return (i != std::end(kSets)) ? i->name : QString();
+}
+
+rpl::producer<QString> CurrentSetValue() {
+	return rpl::single() | rpl::then(Updated()) | rpl::map([] {
+		return SetName(CurrentSetId());
+	}) | rpl::distinct_until_changed();
 }
 
 } // namespace Emoji

@@ -7,12 +7,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/object_ptr.h"
 #include "ui/chat/attach/attach_controls.h"
 #include "ui/chat/attach/attach_send_files_way.h"
 #include "ui/effects/animations.h"
+#include "ui/effects/round_checkbox.h"
 #include "ui/grouped_layout.h"
 #include "ui/round_rect.h"
-#include "base/object_ptr.h"
+
+class QPainter;
 
 namespace style {
 struct ComposeControls;
@@ -29,17 +32,27 @@ public:
 	AlbumThumbnail(
 		const style::ComposeControls &st,
 		const PreparedFile &file,
+		const Text::MarkedContext &captionContext,
 		const GroupMediaLayout &layout,
 		QWidget *parent,
 		Fn<void()> repaint,
+		Fn<void(QRect)> repaintRect,
 		Fn<void()> editCallback,
 		Fn<void()> deleteCallback);
 
+	void setReorderOnly();
+	void setAlbumImage(QImage image);
 	void moveToLayout(const GroupMediaLayout &layout);
 	void animateLayoutToInitial();
 	void resetLayoutAnimation();
 
 	void setSpoiler(bool spoiler);
+	void setSelected(
+		bool selected,
+		anim::type animated = anim::type::normal);
+	[[nodiscard]] bool selected() const;
+	[[nodiscard]] bool selectable() const;
+	void setCaption(const TextWithTags &caption);
 	[[nodiscard]] bool hasSpoiler() const;
 
 	[[nodiscard]] int photoHeight() const;
@@ -50,9 +63,15 @@ public:
 		int left,
 		int top,
 		float64 shrinkProgress,
-		float64 moveProgress);
-	void paintPhoto(Painter &p, int left, int top, int outerWidth);
-	void paintFile(Painter &p, int left, int top, int outerWidth);
+		float64 moveProgress,
+		bool showHighQualityBadge);
+	void paintPhoto(
+		QPainter &p,
+		int left,
+		int top,
+		int outerWidth,
+		bool showHighQualityBadge);
+	void paintFile(QPainter &p, int left, int top, int outerWidth);
 
 	[[nodiscard]] QRect geometry() const;
 	[[nodiscard]] bool containsPoint(QPoint position) const;
@@ -67,13 +86,16 @@ public:
 	void finishAnimations();
 
 	void setButtonVisible(bool value);
+	void setModifyAllowed(bool value);
 	void moveButtons(int thumbTop);
 
 	[[nodiscard]] bool isCompressedSticker() const;
+	[[nodiscard]] bool canEditVideo() const;
 
 	static constexpr auto kShrinkDuration = crl::time(150);
 
 private:
+	void prepareAlbumImage();
 	QRect countRealGeometry() const;
 	QRect countCurrentGeometry(float64 progress) const;
 	void prepareCache(QSize size, int shrink);
@@ -83,14 +105,22 @@ private:
 		QRect geometry,
 		float64 shrinkProgress);
 	void paintPlayVideo(QPainter &p, QRect geometry);
+	[[nodiscard]] bool canModify() const;
 
 	const style::ComposeControls &_st;
 	GroupMediaLayout _layout;
 	std::optional<QRect> _animateFromGeometry;
-	const QImage _fullPreview;
+	QImage _fullPreview;
+	bool _reorderOnly = false;
 	const int _shrinkSize;
 	const bool _isPhoto;
 	const bool _isVideo;
+	const bool _canEditVideo;
+	bool _modifyAllowed = false;
+	const bool _canShowHighQualityBadge;
+	const bool _canShowAnimatedBadge;
+	const int _videoQuality = 0;
+	const crl::time _ttlSeconds = 0;
 	QPixmap _albumImage;
 	QPixmap _albumImageBlurred;
 	QImage _albumCache;
@@ -101,8 +131,11 @@ private:
 	QPixmap _fileThumb;
 	QString _name;
 	QString _status;
+	Text::String _caption;
+	Text::MarkedContext _captionContext;
 	int _nameWidth = 0;
 	int _statusWidth = 0;
+	int _captionAvailableWidth = 0;
 	float64 _suggestedMove = 0.;
 	Animations::Simple _suggestedMoveAnimation;
 	int _lastShrinkValue = 0;
@@ -112,9 +145,13 @@ private:
 	std::unique_ptr<SpoilerAnimation> _spoiler;
 	QImage _cornerCache;
 	Fn<void()> _repaint;
+	Fn<void(QRect)> _repaintRect;
+	RoundCheckbox _selectCheck;
+	const bool _selectable = false;
 
 	QRect _lastRectOfModify;
 	QRect _lastRectOfButtons;
+	QRect _lastRectOfCaption;
 
 	object_ptr<IconButton> _editMedia = { nullptr };
 	object_ptr<IconButton> _deleteMedia = { nullptr };

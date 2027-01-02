@@ -7,33 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-#include "ui/abstract_button.h"
-#include "ui/cached_round_corners.h"
-#include "ui/widgets/tooltip.h"
+#include "base/timer.h"
+#include "inline_bots/inline_bot_layout_item.h"
+#include "mtproto/sender.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/panel_animation.h"
-#include "base/timer.h"
-#include "mtproto/sender.h"
-#include "inline_bots/inline_bot_layout_item.h"
-
-namespace Api {
-struct SendOptions;
-} // namespace Api
+#include "ui/widgets/shadow.h"
+#include "ui/widgets/tooltip.h"
+#include "ui/abstract_button.h"
+#include "ui/cached_round_corners.h"
+#include "ui/rp_widget.h"
 
 namespace Ui {
 class ScrollArea;
-class IconButton;
-class LinkButton;
-class RoundButton;
-class FlatLabel;
-class RippleAnimation;
-class PopupMenu;
 } // namespace Ui
-
-namespace Dialogs {
-struct EntryState;
-} // namespace Dialogs
 
 namespace Window {
 class SessionController;
@@ -85,7 +72,6 @@ protected:
 	void paintEvent(QPaintEvent *e) override;
 
 private:
-	void moveByBottom();
 	void paintContent(QPainter &p);
 
 	style::margins innerPadding() const;
@@ -109,7 +95,6 @@ private:
 	void startOpacityAnimation(bool hiding);
 	void prepareCache();
 
-	class Container;
 	void opacityAnimationCallback();
 
 	void hideFinished();
@@ -129,8 +114,6 @@ private:
 	int _contentMaxHeight = 0;
 	int _contentHeight = 0;
 
-	int _width = 0;
-	int _height = 0;
 	int _bottom = 0;
 
 	std::unique_ptr<Ui::PanelAnimation> _showAnimation;
@@ -140,6 +123,7 @@ private:
 	QPixmap _cache;
 	Ui::Animations::Simple _a_opacity;
 	bool _inPanelGrab = false;
+	Ui::BoxShadow _shadow;
 
 	object_ptr<Ui::ScrollArea> _scroll;
 	QPointer<Inner> _inner;
@@ -150,10 +134,11 @@ private:
 
 	UserData *_inlineBot = nullptr;
 	PeerData *_inlineQueryPeer = nullptr;
-	QString _inlineQuery, _inlineNextQuery, _inlineNextOffset;
+	QString _inlineQuery, _inlineNextQuery;
 	mtpRequestId _inlineRequestId = 0;
 
 	rpl::event_stream<bool> _requesting;
+	rpl::lifetime _gifPauseLifetime;
 
 };
 

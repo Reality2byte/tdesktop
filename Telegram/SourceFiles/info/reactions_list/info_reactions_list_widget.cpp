@@ -9,14 +9,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_who_reacted.h"
 #include "boxes/peer_list_box.h"
-#include "data/data_channel.h"
 #include "history/view/reactions/history_view_reactions_list.h"
 #include "history/view/reactions/history_view_reactions_tabs.h"
 #include "info/info_controller.h"
+#include "lang/lang_keys.h"
 #include "ui/controls/who_reacted_context_action.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/ui_utility.h"
-#include "lang/lang_keys.h"
+
 #include "styles/style_info.h"
 
 namespace Info::ReactionsList {
@@ -107,7 +107,7 @@ InnerWidget::InnerWidget(
 	setContent(_list.data());
 	_full.controller->setDelegate(static_cast<PeerListDelegate*>(this));
 	_tabs->changes(
-	) | rpl::start_with_next([=](Data::ReactionId reaction) {
+	) | rpl::on_next([=](Data::ReactionId reaction) {
 		_selected = reaction;
 		_full.switchTab(reaction);
 	}, _list->lifetime());
@@ -146,7 +146,7 @@ rpl::producer<Ui::ScrollToRequest> InnerWidget::scrollToRequests() const {
 int InnerWidget::desiredHeight() const {
 	auto desired = 0;
 	desired += _list->fullRowsCount() * st::infoMembersList.item.height;
-	return qMax(height(), desired);
+	return std::max(height(), desired);
 }
 
 object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
@@ -156,7 +156,7 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 	const auto raw = result.data();
 
 	raw->scrollToRequests(
-	) | rpl::start_with_next([this](Ui::ScrollToRequest request) {
+	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		const auto skip = _tabsHeight.current()
 			+ st::infoCommonGroupsMargin.top();
 		auto addmin = (request.ymin < 0) ? 0 : skip;
@@ -167,12 +167,12 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 	}, raw->lifetime());
 
 	_tabs->move(0, 0);
-	_tabsHeight.value() | rpl::start_with_next([=](int tabs) {
+	_tabsHeight.value() | rpl::on_next([=](int tabs) {
 		raw->moveToLeft(0, tabs + st::infoCommonGroupsMargin.top());
 	}, raw->lifetime());
 
 	parent->widthValue(
-	) | rpl::start_with_next([=](int newWidth) {
+	) | rpl::on_next([=](int newWidth) {
 		_tabs->resizeToWidth(newWidth);
 		raw->resizeToWidth(newWidth);
 	}, raw->lifetime());
@@ -180,7 +180,7 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 	rpl::combine(
 		_tabsHeight.value(),
 		raw->heightValue()
-	) | rpl::start_with_next([parent](int tabsHeight, int listHeight) {
+	) | rpl::on_next([parent](int tabsHeight, int listHeight) {
 		const auto newHeight = tabsHeight
 			+ st::infoCommonGroupsMargin.top()
 			+ listHeight

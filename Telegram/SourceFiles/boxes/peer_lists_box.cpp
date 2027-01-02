@@ -7,17 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peer_lists_box.h"
 
+#include "data/data_peer.h"
+#include "data/data_session.h"
 #include "lang/lang_keys.h"
-#include "ui/wrap/slide_wrap.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/widgets/multi_select.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/ui_utility.h"
 #include "main/session/session_show.h"
 #include "main/main_session.h"
-#include "data/data_session.h"
-#include "data/data_peer.h"
-#include "styles/style_boxes.h"
+#include "ui/widgets/multi_select.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_layers.h"
 
 PeerListsBox::PeerListsBox(
@@ -90,10 +90,16 @@ void PeerListsBox::createMultiSelect() {
 		tr::lng_participant_filter());
 	_select.create(this, std::move(entity));
 	_select->heightValue(
-	) | rpl::start_with_next(
+	) | rpl::on_next(
 		[this] { updateScrollSkips(); },
 		lifetime());
 	_select->entity()->setSubmittedCallback([=](Qt::KeyboardModifiers) {
+		for (const auto &list : _lists) {
+			if (list.content->hasSelection()) {
+				list.content->submitted();
+				return;
+			}
+		}
 		for (const auto &list : _lists) {
 			if (list.content->submitted()) {
 				break;
@@ -146,19 +152,19 @@ void PeerListsBox::updateScrollSkips() {
 }
 
 void PeerListsBox::prepare() {
-	auto rows = setInnerWidget(
+	_rows = setInnerWidget(
 		object_ptr<Ui::VerticalLayout>(this),
 		st::boxScroll);
 	for (auto &list : _lists) {
-		const auto content = rows->add(object_ptr<PeerListContent>(
-			rows,
+		const auto content = _rows->add(object_ptr<PeerListContent>(
+			_rows,
 			list.controller.get()));
 		list.content = content;
 		list.delegate->setContent(content);
 		list.controller->setDelegate(list.delegate.get());
 
 		content->scrollToRequests(
-		) | rpl::start_with_next([=](Ui::ScrollToRequest request) {
+		) | rpl::on_next([=](Ui::ScrollToRequest request) {
 			const auto skip = content->y();
 			scrollToY(
 				skip + request.ymin,
@@ -168,7 +174,7 @@ void PeerListsBox::prepare() {
 		content->selectedIndexValue(
 		) | rpl::filter([=](int index) {
 			return (index >= 0);
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			for (const auto &list : _lists) {
 				if (list.content && list.content != content) {
 					list.content->clearSelection();
@@ -176,9 +182,16 @@ void PeerListsBox::prepare() {
 			}
 		}, lifetime());
 	}
-	rows->resizeToWidth(firstController()->contentWidth());
+	_rows->resizeToWidth(firstController()->contentWidth());
 
-	setDimensions(firstController()->contentWidth(), st::boxMaxListHeight);
+	{
+		setDimensions(
+			firstController()->contentWidth(),
+			std::clamp(
+				_rows->height(),
+				st::boxMaxListHeight,
+				st::boxMaxListHeight * 3));
+	}
 	if (_select) {
 		_select->finishAnimating();
 		Ui::SendPendingMoveResizeEvents(_select);
@@ -275,7 +288,9 @@ void PeerListsBox::resizeEvent(QResizeEvent *e) {
 	}
 
 	for (const auto &list : _lists) {
-		list.content->resizeToWidth(width());
+		if (list.content) {
+			list.content->resizeToWidth(width());
+		}
 	}
 }
 
@@ -341,6 +356,23 @@ void PeerListsBox::Delegate::peerListSetForeignRowChecked(
 		// The itemRemovedCallback will call changeCheckState() here.
 		_box->_select->entity()->removeItem(row->id());
 	}
+}
+
+not_null<Ui::RpWidget*> PeerListsBox::addSeparatorBefore(
+		int listIndex,
+		object_ptr<Ui::RpWidget> widget) {
+	Assert(!(listIndex < 0 || listIndex >= int(_lists.size()) || !_rows));
+	const auto position = listIndex * 2;
+	auto wrapped = object_ptr<Ui::SlideWrap<>>(
+		_rows,
+		std::move(widget));
+	_lists[listIndex].content->heightValue(
+	) | rpl::on_next([=, separator = wrapped.data()](int h) {
+		separator->toggle(h > 0, anim::type::instant);
+	}, wrapped->lifetime());
+	_lists[listIndex].separator = wrapped.data();
+	_rows->insert(position, std::move(wrapped));
+	return _lists[listIndex].separator;
 }
 
 void PeerListsBox::Delegate::peerListScrollToTop() {

@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "base/weak_ptr.h"
 #include "base/object_ptr.h"
+#include "base/weak_ptr.h"
 #include "calls/group/calls_group_common.h"
 
 class PeerData;
@@ -64,7 +64,7 @@ private:
 		std::shared_ptr<Ui::Show> show;
 		Fn<void(JoinInfo)> done;
 		base::has_weak_ptr guard;
-		QPointer<Ui::BoxContent> box;
+		base::weak_qptr<Ui::BoxContent> box;
 		rpl::lifetime lifetime;
 		mtpRequestId id = 0;
 	};

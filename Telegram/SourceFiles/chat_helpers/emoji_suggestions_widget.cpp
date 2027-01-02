@@ -7,26 +7,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_suggestions_widget.h"
 
-#include "chat_helpers/emoji_keywords.h"
-#include "core/core_settings.h"
-#include "core/application.h"
-#include "emoji_suggestions_helper.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/inner_dropdown.h"
-#include "ui/widgets/fields/input_field.h"
-#include "ui/emoji_config.h"
-#include "ui/ui_utility.h"
-#include "ui/cached_round_corners.h"
-#include "ui/round_rect.h"
-#include "platform/platform_specific.h"
-#include "core/application.h"
 #include "base/event_filter.h"
-#include "main/main_session.h"
-#include "data/data_session.h"
-#include "data/data_document.h"
+#include "base/integration.h"
+#include "chat_helpers/emoji_keywords.h"
+#include "core/application.h"
+#include "core/core_settings.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "data/stickers/data_stickers.h"
+#include "data/data_document.h"
+#include "data/data_session.h"
+#include "emoji_suggestions_helper.h"
+#include "main/main_session.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/inner_dropdown.h"
+#include "ui/emoji_config.h"
+#include "ui/round_rect.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_chat_helpers.h"
 
 #include <QtWidgets/QApplication>
@@ -54,6 +51,7 @@ public:
 	void showWithQuery(SuggestionsQuery query, bool force = false);
 	void selectFirstResult();
 	bool handleKeyEvent(int key);
+	[[nodiscard]] bool consumesEnter() const;
 
 	[[nodiscard]] rpl::producer<bool> toggleAnimated() const;
 
@@ -116,7 +114,6 @@ private:
 
 	[[nodiscard]] int scrollCurrent() const;
 	void scrollTo(int value, anim::type animated = anim::type::instant);
-	void stopAnimations();
 
 	[[nodiscard]] not_null<Ui::Text::CustomEmoji*> resolveCustomEmoji(
 		not_null<DocumentData*> document);
@@ -167,7 +164,7 @@ SuggestionsWidget::SuggestionsWidget(
 , _session(session)
 , _suggestCustomEmoji(suggestCustomEmoji)
 , _allowCustomWithoutPremium(std::move(allowCustomWithoutPremium))
-, _overRect(st::roundRadiusSmall, _st.overBg)
+, _overRect(st::roundRadiusLarge, _st.overBg)
 , _oneWidth(st::emojiSuggestionSize)
 , _padding(st::emojiSuggestionsPadding) {
 	resize(
@@ -566,11 +563,6 @@ void SuggestionsWidget::scrollTo(int value, anim::type animated) {
 	update();
 }
 
-void SuggestionsWidget::stopAnimations() {
-	_scrollValue = _scrollAnimation.value(_scrollValue);
-	_scrollAnimation.stop();
-}
-
 void SuggestionsWidget::setPressed(int pressed) {
 	if (pressed >= _rows.size()) {
 		pressed = -1;
@@ -622,7 +614,7 @@ QPoint SuggestionsWidget::mapToInner(QPoint globalPosition) const {
 }
 
 void SuggestionsWidget::mouseMoveEvent(QMouseEvent *e) {
-	const auto globalPosition = e->globalPos();
+	const auto globalPosition = e->globalPosition().toPoint();
 	if (_dragScrollStart >= 0) {
 		const auto delta = (_mousePressPosition.x() - globalPosition.x());
 		const auto scroll = std::clamp(
@@ -665,7 +657,7 @@ void SuggestionsWidget::selectByMouse(QPoint globalPosition) {
 }
 
 void SuggestionsWidget::mousePressEvent(QMouseEvent *e) {
-	selectByMouse(e->globalPos());
+	selectByMouse(e->globalPosition().toPoint());
 	if (_selected >= 0) {
 		setPressed(_selected);
 	}
@@ -681,6 +673,10 @@ void SuggestionsWidget::mouseReleaseEvent(QMouseEvent *e) {
 			triggerRow(_rows[_selected]);
 		}
 	}
+}
+
+bool SuggestionsWidget::consumesEnter() const {
+	return (_selected >= 0) && (_selected < int(_rows.size()));
 }
 
 bool SuggestionsWidget::triggerSelectedRow() const {
@@ -704,12 +700,12 @@ void SuggestionsWidget::enterEventHook(QEnterEvent *e) {
 	if (!inner().contains(mapToInner(QCursor::pos()))) {
 		clearMouseSelection();
 	}
-	return TWidget::enterEventHook(e);
+	return RpWidget::enterEventHook(e);
 }
 
 void SuggestionsWidget::leaveEventHook(QEvent *e) {
 	clearMouseSelection();
-	return TWidget::leaveEventHook(e);
+	return RpWidget::leaveEventHook(e);
 }
 
 SuggestionsController::SuggestionsController(
@@ -750,11 +746,11 @@ SuggestionsController::SuggestionsController(
 	};
 	_outerFilter.reset(base::install_event_filter(outer, outerCallback));
 
-	QObject::connect(
-		_field,
-		&QTextEdit::textChanged,
-		_container,
-		[=] { handleTextChange(); });
+	QObject::connect(_field, &QTextEdit::textChanged, _container, [=] {
+		base::Integration::Instance().enterFromEventLoop([&] {
+			handleTextChange();
+		});
+	});
 	QObject::connect(
 		_field,
 		&QTextEdit::cursorPositionChanged,
@@ -762,15 +758,15 @@ SuggestionsController::SuggestionsController(
 		[=] { handleCursorPositionChange(); });
 
 	_suggestions->toggleAnimated(
-	) | rpl::start_with_next([=](bool visible) {
+	) | rpl::on_next([=](bool visible) {
 		suggestionsUpdated(visible);
 	}, _lifetime);
 	_suggestions->triggered(
-	) | rpl::start_with_next([=](const SuggestionsWidget::Chosen &chosen) {
+	) | rpl::on_next([=](const SuggestionsWidget::Chosen &chosen) {
 		replaceCurrent(chosen.emoji, chosen.customData);
 	}, _lifetime);
 	Core::App().emojiKeywords().refreshed(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_keywordsRefreshed = true;
 		if (!_showExactTimer.isActive()) {
 			showWithQuery(_lastShownQuery);
@@ -782,7 +778,7 @@ SuggestionsController::SuggestionsController(
 	_container->shownValue(
 	) | rpl::filter([=](bool shown) {
 		return shown && !_shown;
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		_container->hide();
 	}, _container->lifetime());
 
@@ -869,6 +865,10 @@ void SuggestionsController::handleTextChange() {
 	}
 }
 
+bool SuggestionsController::consumesEnter() const {
+	return shown() && _suggestions && _suggestions->consumesEnter();
+}
+
 void SuggestionsController::showWithQuery(SuggestionsQuery query) {
 	_showExactTimer.cancel();
 	const auto force = base::take(_keywordsRefreshed);
@@ -947,7 +947,10 @@ SuggestionsQuery SuggestionsController::getEmojiQuery() {
 	for (auto i = length; i != 0;) {
 		if (text[--i] == ':') {
 			const auto previous = (i > 0) ? text[i - 1] : QChar(0);
-			if (i > 0 && (previous.isLetter() || previous.isDigit())) {
+			if (i > 0
+				&& (previous.isLetter()
+					|| previous.isDigit()
+					|| previous == ':')) {
 				return QString();
 			} else if (i + 1 == length || text[i + 1].isSpace()) {
 				return QString();
@@ -984,7 +987,7 @@ void SuggestionsController::replaceCurrent(
 	const auto position = cursor.position();
 	const auto suggestion = getEmojiQuery();
 	if (v::is<EmojiPtr>(suggestion)) {
-		const auto weak = Ui::MakeWeak(_container.get());
+		const auto weak = base::make_weak(_container.get());
 		const auto count = std::max(_emojiQueryLength, 1);
 		for (auto i = 0; i != count; ++i) {
 			const auto start = position - count + i;

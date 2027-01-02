@@ -30,6 +30,8 @@ struct PasswordCheckState {
 	bool hasPassword = false;
 	bool checked = false;
 	MTPInputPeer singlePeer = MTP_inputPeerEmpty();
+	int32 singleTopicRootId = 0;
+	QString singleTopicTitle;
 };
 
 struct ProcessingState {
@@ -39,16 +41,19 @@ struct ProcessingState {
 		PersonalInfo,
 		Userpics,
 		Stories,
+		ProfileMusic,
 		Contacts,
 		Sessions,
 		OtherData,
 		Dialogs,
+		Topic,
 	};
 	enum class EntityType {
 		Chat,
 		SavedMessages,
 		RepliesMessages,
 		VerifyCodes,
+		Topic,
 		Other,
 	};
 
@@ -114,6 +119,12 @@ public:
 	Controller(
 		QPointer<MTP::Instance> mtproto,
 		const MTPInputPeer &peer);
+	Controller(
+		QPointer<MTP::Instance> mtproto,
+		const MTPInputPeer &peer,
+		int32 topicRootId,
+		uint64 peerId,
+		const QString &topicTitle);
 
 	rpl::producer<State> state() const;
 

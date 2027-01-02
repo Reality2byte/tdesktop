@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/layers/layer_widget.h"
 #include "media/player/media_player_float.h"
+#include "ui/layers/layer_widget.h"
 
 namespace Window {
 class SessionController;
@@ -19,7 +19,8 @@ namespace Info {
 class Memento;
 class MoveMemento;
 class WrapWidget;
-class TopBar;
+class SettingsTransition;
+class WideSettings;
 
 class LayerWidget
 	: public Ui::LayerWidget
@@ -41,8 +42,10 @@ public:
 		const Window::SectionShow &params) override;
 
 	bool closeByOutsideClick() const override;
+	bool closeByBackButton() override;
 
 	static int MinimalSupportedWidth();
+	[[nodiscard]] static QSize MaxVisibleSize(QSize parent);
 
 	~LayerWidget();
 
@@ -70,10 +73,14 @@ private:
 
 	void setupHeightConsumers();
 	void setContentHeight(int height);
+	void unregisterActiveLayerSection();
 	[[nodiscard]] QRect countGeometry(int newWidth);
 
 	not_null<Window::SessionController*> _controller;
 	object_ptr<WrapWidget> _contentWrap;
+	std::unique_ptr<WideSettings> _wide;
+	std::unique_ptr<SettingsTransition> _transition;
+	rpl::lifetime _heightLifetime;
 
 	int _desiredHeight = 0;
 	int _contentWrapHeight = 0;

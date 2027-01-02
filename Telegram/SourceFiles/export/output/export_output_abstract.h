@@ -16,6 +16,8 @@ struct UserpicsInfo;
 struct UserpicsSlice;
 struct StoriesInfo;
 struct StoriesSlice;
+struct ProfileMusicInfo;
+struct ProfileMusicSlice;
 struct ContactsList;
 struct SessionsList;
 struct DialogsInfo;
@@ -64,6 +66,12 @@ public:
 		const Data::StoriesSlice &data) = 0;
 	[[nodiscard]] virtual Result writeStoriesEnd() = 0;
 
+	[[nodiscard]] virtual Result writeProfileMusicStart(
+		const Data::ProfileMusicInfo &data) = 0;
+	[[nodiscard]] virtual Result writeProfileMusicSlice(
+		const Data::ProfileMusicSlice &data) = 0;
+	[[nodiscard]] virtual Result writeProfileMusicEnd() = 0;
+
 	[[nodiscard]] virtual Result writeContactsList(
 		const Data::ContactsList &data) = 0;
 
@@ -87,10 +95,6 @@ public:
 	[[nodiscard]] virtual QString mainFilePath() = 0;
 
 	virtual ~AbstractWriter() = default;
-
-	Stats produceTestExample(
-		const QString &path,
-		const Environment &environment);
 
 };
 

@@ -9,23 +9,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_premium_subscription_option.h"
 #include "lang/lang_keys.h"
-#include "ui/abstract_button.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/credits_graphics.h"
 #include "ui/effects/gradient.h"
 #include "ui/effects/numbers_animation.h"
 #include "ui/effects/premium_bubble.h"
-#include "ui/text/text_utilities.h"
 #include "ui/layers/generic_box.h"
 #include "ui/text/text_options.h"
+#include "ui/text/text_utilities.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/abstract_button.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_premium.h"
+#include "styles/style_premium_limits.h"
 #include "styles/style_settings.h"
 #include "styles/style_window.h"
 
@@ -202,8 +204,8 @@ Line::Line(
 : Line(
 	parent,
 	st,
-	max ? textFactory(max) : QString(),
-	min ? textFactory(min) : QString(),
+	max ? textFactory(max).counter : QString(),
+	min ? textFactory(min).counter : QString(),
 	ratio) {
 }
 
@@ -233,7 +235,7 @@ Line::Line(
 	const auto set = [&](
 			Ui::Text::String &label,
 			rpl::producer<QString> &text) {
-		std::move(text) | rpl::start_with_next([=, &label](QString text) {
+		std::move(text) | rpl::on_next([=, &label](QString text) {
 			label = { st::semiboldTextStyle, text };
 			_recaches.fire({});
 		}, lifetime());
@@ -243,19 +245,23 @@ Line::Line(
 	set(_rightLabel, labels.rightLabel);
 	set(_rightText, labels.rightCount);
 
-	std::move(state) | rpl::start_with_next([=](LimitRowState state) {
-		_dynamic = state.dynamic;
-		if (width() > 0) {
-			const auto from = state.animateFromZero
-				? 0.
-				: _animation.value(_ratio);
-			const auto duration = Bubble::SlideNoDeflectionDuration();
-			_animation.start([=] {
-				update();
-			}, from, state.ratio, duration, anim::easeOutCirc);
-		}
-		_ratio = state.ratio;
-	}, lifetime());
+	std::move(state) | rpl::on_next(
+		[=](LimitRowState state) {
+			_dynamic = state.dynamic;
+			if (width() > 0) {
+				const auto from = state.animateFromZero
+					? 0.
+					: _animation.value(_ratio);
+				_animation.start(
+					[=] { update(); },
+					from,
+					state.ratio,
+					kLimitSlideDuration,
+					LimitSlideProgress);
+			}
+			_ratio = state.ratio;
+		},
+		lifetime());
 
 	rpl::combine(
 		sizeValue(),
@@ -263,7 +269,7 @@ Line::Line(
 		_recaches.events_starting_with({})
 	) | rpl::filter([](const QSize &size, int parentWidth, auto) {
 		return !size.isEmpty() && parentWidth;
-	}) | rpl::start_with_next([=](const QSize &size, auto, auto) {
+	}) | rpl::on_next([=](const QSize &size, auto, auto) {
 		recache(size);
 		update();
 	}, lifetime());
@@ -279,7 +285,7 @@ void Line::setColorOverride(QBrush brush) {
 }
 
 void Line::paintEvent(QPaintEvent *event) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto ratio = _animation.value(_ratio);
 	const auto left = int(base::SafeRound(ratio * width()));
@@ -372,34 +378,37 @@ void Line::recache(const QSize &s) {
 		}
 	};
 	const auto textPadding = st::premiumLineTextSkip;
-	const auto textTop = (s.height() - _leftLabel.minHeight()) / 2;
 	const auto rwidth = _rightLabel.maxWidth();
 	const auto pen = [&](bool gradient) {
 		return gradient ? st::activeButtonFg : _st.nonPremiumFg;
 	};
 	{
 		auto leftPixmap = pixmap(width);
-		auto p = Painter(&leftPixmap);
+		auto p = QPainter(&leftPixmap);
 		auto hq = PainterHighQualityEnabler(p);
 		fill(p, pathRound(width), _st.gradientFromLeft);
 		if (_dynamic) {
 			p.setFont(st::normalFont);
 			p.setPen(pen(_st.gradientFromLeft));
-			_leftLabel.drawLeft(p, textPadding, textTop, width, width);
-			_rightLabel.drawRight(p, textPadding, textTop, rwidth, width);
+			const auto leftTop = (s.height() - _leftLabel.minHeight()) / 2;
+			_leftLabel.drawLeft(p, textPadding, leftTop, width, width);
+			const auto rightTop = (s.height() - _rightLabel.minHeight()) / 2;
+			_rightLabel.drawRight(p, textPadding, rightTop, rwidth, width);
 		}
 		_leftPixmap = std::move(leftPixmap);
 	}
 	{
 		auto rightPixmap = pixmap(width);
-		auto p = Painter(&rightPixmap);
+		auto p = QPainter(&rightPixmap);
 		auto hq = PainterHighQualityEnabler(p);
 		fill(p, pathRound(width), !_st.gradientFromLeft);
 		if (_dynamic) {
 			p.setFont(st::normalFont);
 			p.setPen(pen(!_st.gradientFromLeft));
-			_leftLabel.drawLeft(p, textPadding, textTop, width, width);
-			_rightLabel.drawRight(p, textPadding, textTop, rwidth, width);
+			const auto leftTop = (s.height() - _leftLabel.minHeight()) / 2;
+			_leftLabel.drawLeft(p, textPadding, leftTop, width, width);
+			const auto rightTop = (s.height() - _rightLabel.minHeight()) / 2;
+			_rightLabel.drawRight(p, textPadding, rightTop, rwidth, width);
 		}
 		_rightPixmap = std::move(rightPixmap);
 	}
@@ -493,8 +502,8 @@ void AddLimitRow(
 	AddLimitRow(
 		parent,
 		st,
-		max ? factory(max) : QString(),
-		min ? factory(min) : QString(),
+		max ? factory(max).counter : QString(),
+		min ? factory(min).counter : QString(),
 		ratio);
 }
 
@@ -504,9 +513,17 @@ void AddLimitRow(
 		LimitRowLabels labels,
 		rpl::producer<LimitRowState> state,
 		const style::margins &padding) {
-	parent->add(
+	const auto color = std::move(labels.activeLineBg);
+	const auto line = parent->add(
 		object_ptr<Line>(parent, st, std::move(labels), std::move(state)),
 		padding);
+	if (color) {
+		line->setColorOverride(color());
+
+		style::PaletteChanged() | rpl::on_next([=] {
+			line->setColorOverride(color());
+		}, line->lifetime());
+	}
 }
 
 void AddAccountsRow(
@@ -582,8 +599,8 @@ void AddAccountsRow(
 			anim::type::instant);
 
 		widget->paintRequest(
-		) | rpl::start_with_next([=] {
-			Painter p(widget);
+		) | rpl::on_next([=] {
+			auto p = QPainter(widget);
 			const auto width = widget->width();
 			const auto photoLeft = (width - (imageRadius * 2)) / 2;
 			const auto photoTop = checkSelectWidth;
@@ -619,8 +636,8 @@ void AddAccountsRow(
 	}
 
 	container->sizeValue(
-	) | rpl::start_with_next([=](const QSize &size) {
-		const auto count = state->accounts.size();
+	) | rpl::on_next([=](const QSize &size) {
+		const auto count = int(state->accounts.size());
 		const auto columnWidth = size.width() / count;
 		for (auto i = 0; i < count; i++) {
 			auto &account = state->accounts[i];
@@ -662,10 +679,6 @@ QGradientStops ButtonGradientStops() {
 	};
 }
 
-QGradientStops LockGradientStops() {
-	return ButtonGradientStops();
-}
-
 QGradientStops FullHeightGradientStops() {
 	return {
 		{ 0.0, st::premiumIconBg1->c },
@@ -705,20 +718,21 @@ QLinearGradient ComputeGradient(
 		int width) {
 	// Take a full width of parent box without paddings.
 	const auto fullGradientWidth = content->parentWidget()->width();
-	auto fullGradient = QLinearGradient(0, 0, fullGradientWidth, 0);
-	fullGradient.setStops(ButtonGradientStops());
+	const auto stops = ButtonGradientStops();
+	const auto fullWidth = float64(std::max(fullGradientWidth, 1));
+	const auto colorAt = [&](float64 position) {
+		if (position <= 0.) {
+			return stops.front().second;
+		} else if (position >= fullWidth) {
+			return stops.back().second;
+		}
+		return anim::gradient_color_at(stops, position / fullWidth);
+	};
 
 	auto gradient = QLinearGradient(0, 0, width, 0);
-	const auto fullFinal = float64(fullGradient.finalStop().x());
 	left += ((fullGradientWidth - content->width()) / 2);
-	gradient.setColorAt(
-		.0,
-		anim::gradient_color_at(fullGradient, left / fullFinal));
-	gradient.setColorAt(
-		1.,
-		anim::gradient_color_at(
-			fullGradient,
-			std::min(1., (left + width) / fullFinal)));
+	gradient.setColorAt(0., colorAt(left));
+	gradient.setColorAt(1., colorAt(left + width));
 
 	return gradient;
 }
@@ -729,7 +743,6 @@ void ShowListBox(
 		std::vector<ListEntry> entries) {
 	box->setWidth(st::boxWideWidth);
 
-	const auto &stLabel = st::defaultFlatLabel;
 	const auto &titlePadding = st::settingsPremiumPreviewTitlePadding;
 	const auto &aboutPadding = st::settingsPremiumPreviewAboutPadding;
 	const auto iconTitlePadding = st::settingsPremiumPreviewIconTitlePadding;
@@ -745,14 +758,14 @@ void ShowListBox(
 		const auto title = content->add(
 			object_ptr<Ui::FlatLabel>(
 				content,
-				base::take(entry.title) | Ui::Text::ToBold(),
-				stLabel),
+				base::take(entry.title) | rpl::map(tr::bold),
+				st.listTitle),
 			entry.icon ? iconTitlePadding : titlePadding);
 		content->add(
 			object_ptr<Ui::FlatLabel>(
 				content,
 				base::take(entry.about),
-				st::boxDividerLabel),
+				st.listAbout),
 			entry.icon ? iconAboutPadding : aboutPadding);
 		if (const auto outlined = entry.icon) {
 			if (!icons) {
@@ -762,11 +775,11 @@ void ShowListBox(
 			icons->push_back(QColor());
 			const auto icon = Ui::CreateChild<Ui::RpWidget>(content.get());
 			icon->resize(outlined->size());
-			title->topValue() | rpl::start_with_next([=](int y) {
+			title->topValue() | rpl::on_next([=](int y) {
 				const auto shift = st::settingsPremiumPreviewIconPosition;
 				icon->move(QPoint(0, y) + shift);
 			}, icon->lifetime());
-			icon->paintRequest() | rpl::start_with_next([=] {
+			icon->paintRequest() | rpl::on_next([=] {
 				auto p = QPainter(icon);
 				outlined->paintInCenter(p, icon->rect(), (*icons)[index]);
 			}, icon->lifetime());
@@ -774,9 +787,9 @@ void ShowListBox(
 		if (entry.leftNumber || entry.rightNumber) {
 			auto factory = [=, text = ProcessTextFactory({})](int n) {
 				if (entry.customRightText && (n == entry.rightNumber)) {
-					return *entry.customRightText;
+					return Ui::Premium::BubbleText{ *entry.customRightText };
 				} else {
-					return text(n);
+					return Ui::Premium::BubbleText{ text(n) };
 				}
 			};
 			const auto limitRow = content->add(
@@ -890,7 +903,7 @@ void AddGiftOptions(
 		}
 
 		row->sizeValue(
-		) | rpl::start_with_next([=, margins = stCheckbox.margin](
+		) | rpl::on_next([=, margins = stCheckbox.margin](
 				const QSize &s) {
 			const auto radioHeight = radio->height()
 				- margins.top()
@@ -905,7 +918,7 @@ void AddGiftOptions(
 			row->paintRequest(
 			) | rpl::take(
 				1
-			) | rpl::start_with_next([=]() mutable {
+			) | rpl::on_next([=]() mutable {
 				const auto from = edges->top->y();
 				const auto to = edges->bottom->y() + edges->bottom->height();
 				auto partialGradient = PartialGradient(from, to, stops);
@@ -923,31 +936,37 @@ void AddGiftOptions(
 			return s.replace(kStar, QChar());
 		};
 		const auto &costPerMonthFont = st::shareBoxListItem.nameStyle.font;
-		const auto &costTotalFont = st::normalFont;
+		const auto &costPerYearFont = st::normalFont;
 		const auto costPerMonthIcon = info.costPerMonth.startsWith(kStar)
 			? GenerateStars(costPerMonthFont->height, 1)
 			: QImage();
+		auto leftText = TextWithEntities();
+		if (!info.costNoDiscount.isEmpty()) {
+			leftText.append(Ui::Text::Wrapped(
+				TextWithEntities{ info.costNoDiscount },
+				EntityType::StrikeOut));
+			leftText.append(' ');
+		}
+		leftText.append(costPerMonthIcon.isNull()
+			? info.costPerMonth
+			: removedStar(info.costPerMonth));
 		const auto costPerMonthLabel
 			= row->lifetime().make_state<Ui::Text::String>();
 		costPerMonthLabel->setMarkedText(
 			st::shareBoxListItem.nameStyle,
-			TextWithEntities()
-				.append(Ui::Text::Wrapped(
-					TextWithEntities{ info.costNoDiscount },
-					EntityType::StrikeOut))
-				.append(' ')
-				.append(costPerMonthIcon.isNull()
-					? info.costPerMonth
-					: removedStar(info.costPerMonth)));
+			std::move(leftText));
+		const auto rightText = info.total.isEmpty()
+			? info.costPerYear
+			: info.total;
 
-		const auto costTotalEntry = [&] {
-			if (!info.costTotal.startsWith(kStar)) {
+		const auto costPerYearEntry = [&] {
+			if (!rightText.startsWith(kStar)) {
 				return QImage();
 			}
-			const auto text = removedStar(info.costTotal);
-			const auto icon = GenerateStars(costTotalFont->height, 1);
+			const auto text = removedStar(rightText);
+			const auto icon = GenerateStars(costPerYearFont->height, 1);
 			auto result = QImage(
-				QSize(costTotalFont->spacew + costTotalFont->width(text), 0)
+				QSize(costPerYearFont->spacew + costPerYearFont->width(text), 0)
 					* style::DevicePixelRatio()
 					+ icon.size(),
 				QImage::Format_ARGB32_Premultiplied);
@@ -957,8 +976,7 @@ void AddGiftOptions(
 				auto p = QPainter(&result);
 				p.drawImage(0, 0, icon);
 				p.setPen(st::windowSubTextFg);
-				p.setFont(costTotalFont);
-				auto copy = info.costTotal;
+				p.setFont(costPerYearFont);
 				p.drawText(
 					Rect(result.size() / style::DevicePixelRatio()),
 					text,
@@ -968,7 +986,7 @@ void AddGiftOptions(
 		}();
 
 		row->paintRequest(
-		) | rpl::start_with_next([=](const QRect &r) {
+		) | rpl::on_next([=](const QRect &r) {
 			auto p = QPainter(row);
 			auto hq = PainterHighQualityEnabler(p);
 
@@ -1066,12 +1084,12 @@ void AddGiftOptions(
 					: (costPerMonthFont->spacew
 						+ costPerMonthIcon.width()
 							/ style::DevicePixelRatio());
-				const auto costTotalWidth = costTotalFont->width(
-					info.costTotal);
+				const auto costPerYearWidth = costPerYearFont->width(
+					rightText);
 				const auto pos = perRect.translated(left, 0).topLeft();
 				const auto availableWidth = row->width()
 					- pos.x()
-					- costTotalWidth;
+					- costPerYearWidth;
 				costPerMonthLabel->draw(p, {
 					.position = pos,
 					.outerWidth = availableWidth,
@@ -1083,16 +1101,16 @@ void AddGiftOptions(
 
 			const auto totalRect = row->rect()
 				- QMargins(0, 0, st.rowMargins.right(), 0);
-			if (costTotalEntry.isNull()) {
-				p.setFont(costTotalFont);
-				p.drawText(totalRect, info.costTotal, style::al_right);
+			if (costPerYearEntry.isNull()) {
+				p.setFont(costPerYearFont);
+				p.drawText(totalRect, rightText, style::al_right);
 			} else {
-				const auto size = costTotalEntry.size()
+				const auto size = costPerYearEntry.size()
 					/ style::DevicePixelRatio();
 				p.drawImage(
 					totalRect.width() - size.width(),
 					(row->height() - size.height()) / 2,
-					costTotalEntry);
+					costPerYearEntry);
 			}
 		}, row->lifetime());
 

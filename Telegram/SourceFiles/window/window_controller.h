@@ -32,12 +32,21 @@ namespace Media::Player {
 class FloatDelegate;
 } // namespace Media::Player
 
+namespace Settings {
+struct HighlightArgs;
+} // namespace Settings
+
 namespace Window {
+
+class Columns;
 
 class Controller final : public base::has_weak_ptr {
 public:
 	Controller();
-	Controller(SeparateId id, MsgId showAtMsgId);
+	Controller(
+		SeparateId id,
+		MsgId showAtMsgId,
+		const MessageHighlightId &highlight);
 	~Controller();
 
 	Controller(const Controller &other) = delete;
@@ -57,19 +66,22 @@ public:
 	}
 	[[nodiscard]] auto sessionControllerValue() const
 		-> rpl::producer<SessionController*>;
-	[[nodiscard]] auto sessionControllerChanges() const
-		-> rpl::producer<SessionController*>;
 	[[nodiscard]] bool locked() const;
 
 	[[nodiscard]] Adaptive &adaptive() const;
+	[[nodiscard]] Columns &columns() const;
 
 	void firstShow();
 	void finishFirstShow();
 
 	void setupPasscodeLock();
 	void clearPasscodeLock();
+	void setupSetupEmailLock();
+	void clearSetupEmailLock();
 
+	void showLogoutOptions();
 	void showLogoutConfirmation();
+	void showPasscodeClearFailed(Fn<void(Fn<void()>)> retry);
 
 	void showSettings();
 
@@ -79,7 +91,7 @@ public:
 	void showToast(TextWithEntities &&text, crl::time duration = 0);
 	void showToast(const QString &text, crl::time duration = 0);
 
-	void showRightColumn(object_ptr<TWidget> widget);
+	void showRightColumn(object_ptr<Ui::RpWidget> widget);
 
 	void showBox(
 		object_ptr<Ui::BoxContent> content,
@@ -92,17 +104,20 @@ public:
 
 	void hideLayer(anim::type animated = anim::type::normal);
 	void hideSettingsAndLayer(anim::type animated = anim::type::normal);
+	bool closeLayerByBackButton();
 	[[nodiscard]] bool isLayerShown() const;
+	[[nodiscard]] rpl::producer<bool> layerShownValue() const;
+	[[nodiscard]] rpl::producer<bool> boxShownValue() const;
 
 	template <
 		typename BoxType,
 		typename = std::enable_if_t<
 			std::is_base_of_v<Ui::BoxContent, BoxType>>>
-	QPointer<BoxType> show(
+		base::weak_qptr<BoxType> show(
 			object_ptr<BoxType> content,
 			Ui::LayerOptions options = Ui::LayerOption::KeepOther,
 			anim::type animated = anim::type()) {
-		auto result = QPointer<BoxType>(content.data());
+		auto result = base::weak_qptr<BoxType>(content.data());
 		showBox(std::move(content), options, animated);
 		return result;
 	}
@@ -140,6 +155,15 @@ public:
 
 	[[nodiscard]] std::shared_ptr<Ui::Show> uiShow();
 
+	void setHighlightControlId(const QString &id);
+	[[nodiscard]] QString highlightControlId() const;
+	[[nodiscard]] bool takeHighlightControlId(const QString &id);
+	void checkHighlightControl(
+		const QString &id,
+		QWidget *widget,
+		Settings::HighlightArgs &&args);
+	void checkHighlightControl(const QString &id, QWidget *widget);
+
 	[[nodiscard]] rpl::lifetime &lifetime();
 
 private:
@@ -148,12 +172,16 @@ private:
 	};
 	explicit Controller(CreateArgs &&args);
 
-	void setupIntro(QPixmap oldContentCache);
-	void setupMain(MsgId singlePeerShowAtMsgId, QPixmap oldContentCache);
+	void setupIntro(Main::Account *accountBeforeIntro, QPixmap oldContentCache);
+	void setupMain(
+		MsgId singlePeerShowAtMsgId,
+		const MessageHighlightId &highlight,
+		QPixmap oldContentCache);
 
 	void showAccount(
 		not_null<Main::Account*> account,
-		MsgId singlePeerShowAtMsgId);
+		MsgId singlePeerShowAtMsgId,
+		const MessageHighlightId &highlight);
 	void setupSideBar();
 	void sideBarChanged();
 
@@ -166,9 +194,11 @@ private:
 	base::Timer _isActiveTimer;
 	::MainWindow _widget;
 	const std::unique_ptr<Adaptive> _adaptive;
+	const std::unique_ptr<Columns> _columns;
 	std::unique_ptr<SessionController> _sessionController;
 	rpl::variable<SessionController*> _sessionControllerValue;
-	QPointer<Ui::BoxContent> _termsBox;
+	base::weak_qptr<Ui::BoxContent> _termsBox;
+	base::weak_qptr<Ui::BoxContent> _passcodeClearFailedBox;
 
 	rpl::event_stream<Media::View::OpenRequest> _openInMediaViewRequests;
 
@@ -176,9 +206,16 @@ private:
 	FloatDelegate *_replacementFloatPlayerDelegate = nullptr;
 	rpl::variable<FloatDelegate*> _floatPlayerDelegate = nullptr;
 
+	QString _highlightControlId;
+
 	rpl::lifetime _accountLifetime;
 	rpl::lifetime _lifetime;
 
 };
+
+[[nodiscard]] QString LogoutConfirmationText(Main::Account *account);
+
+[[nodiscard]] not_null<Controller*> EnsurePrimaryWindowFor(
+	not_null<Main::Account*> account);
 
 } // namespace Window

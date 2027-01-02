@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "media/clip/media_clip_implementation.h"
 #include "ffmpeg/ffmpeg_utility.h"
+#include "media/clip/media_clip_implementation.h"
 
 extern "C" {
 #include <libswscale/swscale.h>
@@ -23,6 +23,10 @@ namespace Clip {
 namespace internal {
 
 constexpr auto kMaxInMemory = 10 * 1024 * 1024;
+
+[[nodiscard]] QImage RasterFrame(
+	not_null<AVFrame*> frame,
+	QSize size = {});
 
 class FFMpegReaderImplementation : public ReaderImplementation {
 public:
@@ -42,12 +46,16 @@ public:
 	crl::time durationMs() const override;
 
 	bool start(Mode mode, crl::time &positionMs) override;
+	[[nodiscard]] std::shared_ptr<AVFrame> takeVideoFrame(
+		int &index,
+		QSize size);
 	bool inspectAt(crl::time &positionMs);
 
 	QString logData() const;
 
 	bool isGifv() const;
 	bool isWebmSticker() const;
+	bool hasAudio() const;
 
 	~FFMpegReaderImplementation();
 
@@ -103,8 +111,7 @@ private:
 
 	int _width = 0;
 	int _height = 0;
-	SwsContext *_swsContext = nullptr;
-	QSize _swsSize;
+	FFmpeg::SwscalePointer _swsContext;
 
 	crl::time _frameMs = 0;
 	int _nextFrameDelay = 0;

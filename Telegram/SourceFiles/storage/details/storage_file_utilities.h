@@ -27,8 +27,30 @@ void ClearKey(const FileKey &key, const QString &basePath);
 	const QByteArray &passcode,
 	const QByteArray &salt);
 
+struct PasscodeKdf final {
+	quint32 kind = 0;
+	quint32 memory = 0;
+	quint32 time = 0;
+	quint32 parallel = 0;
+
+	[[nodiscard]] bool valid() const;
+	[[nodiscard]] bool costWithinLimits() const;
+};
+
+inline constexpr auto kPasscodeKdfArgon2id = quint32(1);
+inline constexpr auto kPasscodeKdfScrypt = quint32(2);
+inline constexpr auto kPasscodeSaltMinSize = 8;
+
+[[nodiscard]] PasscodeKdf DefaultPasscodeKdf();
+[[nodiscard]] MTP::AuthKeyPtr CreatePasscodeKey(
+	const QByteArray &passcode,
+	const QByteArray &salt,
+	const PasscodeKdf &kdf);
+
 struct FileReadDescriptor final {
 	~FileReadDescriptor();
+
+	void setData(QByteArray bytes, qint64 position);
 
 	int32 version = 0;
 	QByteArray data;
@@ -69,9 +91,16 @@ public:
 		EncryptedDescriptor &data,
 		const MTP::AuthKeyPtr &key);
 
+	// Commits the buffered bytes: sync descriptors report whether the
+	// record durably reached disk, async writes are fire-and-forget and
+	// report true. Idempotent - a repeated call (as from the destructor)
+	// returns the remembered result.
+	bool finish();
+	void finishAsync(FnMut<void(bool)> done);
+
 private:
+	bool finishWith(FnMut<void(bool)> done);
 	void init(const QString &name);
-	void finish();
 
 	const QString _basePath;
 	QBuffer _buffer;
@@ -81,8 +110,21 @@ private:
 	HashMd5 _md5;
 	int _fullSize = 0;
 	bool _sync = false;
+	bool _result = true;
 
 };
+
+enum class FileReadOutcome {
+	Success,
+	OpenFailed,
+	Corrupt,
+	NotFound,
+};
+
+[[nodiscard]] FileReadOutcome ReadFileClassified(
+	FileReadDescriptor &result,
+	const QString &name,
+	const QString &basePath);
 
 bool ReadFile(
 	FileReadDescriptor &result,
@@ -106,7 +148,11 @@ bool ReadEncryptedFile(
 	const QString &basePath,
 	const MTP::AuthKeyPtr &key);
 
+void ScheduleRemoveFiles(std::vector<QString> paths);
+void ScheduleRemoveFolder(const QString &path);
+
 void Sync();
+void SyncAsync(FnMut<void()> done);
 void Finish();
 
 } // namespace details

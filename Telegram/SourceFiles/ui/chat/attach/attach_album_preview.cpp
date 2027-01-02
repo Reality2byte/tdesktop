@@ -10,13 +10,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/attach/attach_album_thumbnail.h"
 #include "ui/chat/attach/attach_prepare.h"
 #include "ui/effects/spoiler_mess.h"
-#include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
-#include "lang/lang_keys.h"
-#include "styles/style_chat.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_chat.h"
 #include "styles/style_layers.h"
-#include "styles/style_menu_icons.h"
 
 #include <QtWidgets/QApplication>
 
@@ -37,12 +35,12 @@ AlbumPreview::AlbumPreview(
 	QWidget *parent,
 	const style::ComposeControls &st,
 	gsl::span<Ui::PreparedFile> items,
-	SendFilesWay way,
-	Fn<bool(int, AttachActionType)> actionAllowed)
+	const Text::MarkedContext &captionContext,
+	SendFilesWay way)
 : RpWidget(parent)
 , _st(st)
+, _captionContext(captionContext)
 , _sendWay(way)
-, _actionAllowed(std::move(actionAllowed))
 , _dragTimer([=] { switchToDrag(); }) {
 	setMouseTracking(true);
 	prepareThumbs(items);
@@ -51,6 +49,17 @@ AlbumPreview::AlbumPreview(
 }
 
 AlbumPreview::~AlbumPreview() = default;
+
+void AlbumPreview::setReorderOnly() {
+	for (const auto &thumb : _thumbs) {
+		thumb->setReorderOnly();
+	}
+}
+
+void AlbumPreview::setThumbnail(int index, QImage image) {
+	_thumbs[index]->setAlbumImage(std::move(image));
+	update();
+}
 
 void AlbumPreview::setSendWay(SendFilesWay way) {
 	if (_sendWay != way) {
@@ -62,6 +71,37 @@ void AlbumPreview::setSendWay(SendFilesWay way) {
 	update();
 }
 
+void AlbumPreview::setCaption(int index, const TextWithTags &caption) {
+	if (index < 0 || index >= _thumbs.size()) {
+		return;
+	}
+	const auto realIndex = _order[index];
+	const auto oldHeight = _thumbs[realIndex]->fileHeight();
+	_thumbs[realIndex]->setCaption(caption);
+	const auto newHeight = _thumbs[realIndex]->fileHeight();
+	if (oldHeight == newHeight) {
+		return;
+	}
+	const auto firstFileHeight = _thumbs.front()->fileHeight();
+	_hasMixedFileHeights = ranges::any_of(
+		_thumbs,
+		[=](const auto &thumb) {
+			return thumb->fileHeight() != firstFileHeight;
+		});
+	_filesHeight = ranges::accumulate(ranges::views::all(
+		_thumbs
+	) | ranges::views::transform([](const auto &thumb) {
+		return thumb->fileHeight();
+	}), 0) + (int(_thumbs.size()) - 1) * st::sendMediaRowSkip;
+	updateSize();
+	updateFileRows();
+}
+
+int AlbumPreview::indexFromPoint(QPoint position) const {
+	const auto thumb = findThumb(position);
+	return thumb ? orderIndex(thumb) : -1;
+}
+
 void AlbumPreview::updateFileRows() {
 	Expects(_order.size() == _thumbs.size());
 
@@ -70,6 +110,8 @@ void AlbumPreview::updateFileRows() {
 	for (auto i = 0; i < _order.size(); i++) {
 		const auto &thumb = _thumbs[_order[i]];
 		thumb->setButtonVisible(isFile && !thumb->isCompressedSticker());
+		// Video edits only apply when the file is sent as a video.
+		thumb->setModifyAllowed(!isFile && thumb->canEditVideo());
 		thumb->moveButtons(top);
 		top += thumb->fileHeight() + st::sendMediaRowSkip;
 	}
@@ -98,30 +140,56 @@ void AlbumPreview::toggleSpoilers(bool enabled) {
 	}
 }
 
+void AlbumPreview::setSelectionMode(bool enabled) {
+	_selectionMode = enabled;
+}
+
+void AlbumPreview::setSelected(int index, bool selected) {
+	if (index >= 0 && index < _order.size()) {
+		_thumbs[_order[index]]->setSelected(selected);
+	}
+}
+
 std::vector<int> AlbumPreview::takeOrder() {
 	//Expects(_thumbs.size() == _order.size());
-	//Expects(_itemsShownDimensions.size() == _order.size());
+	//Expects(_itemDimensions.size() == _order.size());
 
 	auto reordered = std::vector<std::unique_ptr<AlbumThumbnail>>();
-	auto reorderedShownDimensions = std::vector<QSize>();
+	auto reorderedDimensions = std::vector<QSize>();
 	reordered.reserve(_thumbs.size());
-	reorderedShownDimensions.reserve(_itemsShownDimensions.size());
+	reorderedDimensions.reserve(_itemDimensions.size());
 	for (auto index : _order) {
 		reordered.push_back(std::move(_thumbs[index]));
-		reorderedShownDimensions.push_back(_itemsShownDimensions[index]);
+		reorderedDimensions.push_back(_itemDimensions[index]);
 	}
 	_thumbs = std::move(reordered);
-	_itemsShownDimensions = std::move(reorderedShownDimensions);
+	_itemDimensions = std::move(reorderedDimensions);
 	return std::exchange(_order, defaultOrder());
 }
 
 auto AlbumPreview::generateOrderedLayout() const
 -> std::vector<GroupMediaLayout> {
+	auto sizes = std::vector<QSize>();
+	sizes.reserve(_order.size());
+	for (const auto index : _order) {
+		sizes.push_back(_itemDimensions[index]);
+	}
 	auto layout = LayoutMediaGroup(
-		_itemsShownDimensions,
-		st::sendMediaPreviewSize,
-		st::historyGroupWidthMin / 2,
-		st::historyGroupSkip / 2);
+		sizes,
+		st::historyGroupWidthMax,
+		st::historyGroupWidthMin,
+		st::historyGroupSkip);
+	auto width = 0;
+	for (const auto &part : layout) {
+		accumulate_max(width, part.geometry.right() + 1);
+	}
+	const auto factor = st::sendMediaPreviewSize / float64(width);
+	for (auto &part : layout) {
+		part.geometry = ScaleGroupMediaGeometry(
+			part,
+			factor,
+			st::historyGroupSkip);
+	}
 	Assert(layout.size() == _order.size());
 	return layout;
 }
@@ -135,24 +203,31 @@ std::vector<int> AlbumPreview::defaultOrder(int count) const {
 
 void AlbumPreview::prepareThumbs(gsl::span<Ui::PreparedFile> items) {
 	_order = defaultOrder(items.size());
-	_itemsShownDimensions = ranges::views::all(
+	_itemDimensions = ranges::views::all(
 		_order
 	) | ranges::views::transform([&](int index) {
-		return items[index].shownDimensions;
+		const auto &item = items[index];
+		return item.originalDimensions.isEmpty()
+			? item.shownDimensions
+			: item.originalDimensions;
 	}) | ranges::to_vector;
 
 	const auto count = int(_order.size());
 	const auto layout = generateOrderedLayout();
 	_thumbs.reserve(count);
 	for (auto i = 0; i != count; ++i) {
+		const auto self = std::make_shared<AlbumThumbnail*>(nullptr);
 		_thumbs.push_back(std::make_unique<AlbumThumbnail>(
 			_st,
 			items[i],
+			_captionContext,
 			layout[i],
 			this,
 			[=] { update(); },
-			[=] { changeThumbByIndex(orderIndex(thumbUnderCursor())); },
-			[=] { deleteThumbByIndex(orderIndex(thumbUnderCursor())); }));
+			[=](QRect rect) { update(rect); },
+			[=] { changeThumbByIndex(orderIndex(*self)); },
+			[=] { deleteThumbByIndex(orderIndex(*self)); }));
+		*self = _thumbs.back().get();
 		if (_thumbs.back()->isCompressedSticker()) {
 			_hasMixedFileHeights = true;
 		}
@@ -164,16 +239,17 @@ void AlbumPreview::prepareThumbs(gsl::span<Ui::PreparedFile> items) {
 		return thumb->photoHeight();
 	}), 0) + (count - 1) * st::sendMediaRowSkip;
 
-	if (!_hasMixedFileHeights) {
-		_filesHeight = count * _thumbs.front()->fileHeight()
-			+ (count - 1) * st::sendMediaRowSkip;
-	} else {
-		_filesHeight = ranges::accumulate(ranges::views::all(
-			_thumbs
-		) | ranges::views::transform([](const auto &thumb) {
-			return thumb->fileHeight();
-		}), 0) + (count - 1) * st::sendMediaRowSkip;
-	}
+	const auto firstFileHeight = _thumbs.front()->fileHeight();
+	_hasMixedFileHeights = _hasMixedFileHeights || ranges::any_of(
+		_thumbs,
+		[=](const auto &thumb) {
+			return thumb->fileHeight() != firstFileHeight;
+		});
+	_filesHeight = ranges::accumulate(ranges::views::all(
+		_thumbs
+	) | ranges::views::transform([](const auto &thumb) {
+		return thumb->fileHeight();
+	}), 0) + (count - 1) * st::sendMediaRowSkip;
 }
 
 int AlbumPreview::contentLeft() const {
@@ -327,7 +403,7 @@ void AlbumPreview::updateSize() {
 }
 
 void AlbumPreview::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	if (!_sendWay.sendImagesAsPhotos()) {
 		paintFiles(p, e->rect());
@@ -338,22 +414,34 @@ void AlbumPreview::paintEvent(QPaintEvent *e) {
 	}
 }
 
-void AlbumPreview::paintAlbum(Painter &p) const {
+void AlbumPreview::paintAlbum(QPainter &p) const {
 	const auto shrink = _shrinkAnimation.value(_draggedThumb ? 1. : 0.);
 	const auto moveProgress = _finishDragAnimation.value(1.);
 	const auto left = contentLeft();
 	const auto top = contentTop();
 	for (const auto &thumb : _thumbs) {
 		if (thumb.get() != _paintedAbove) {
-			thumb->paintInAlbum(p, left, top, shrink, moveProgress);
+			thumb->paintInAlbum(
+				p,
+				left,
+				top,
+				shrink,
+				moveProgress,
+				_sendWay.sendLargePhotos());
 		}
 	}
 	if (_paintedAbove) {
-		_paintedAbove->paintInAlbum(p, left, top, shrink, moveProgress);
+		_paintedAbove->paintInAlbum(
+			p,
+			left,
+			top,
+			shrink,
+			moveProgress,
+			_sendWay.sendLargePhotos());
 	}
 }
 
-void AlbumPreview::paintPhotos(Painter &p, QRect clip) const {
+void AlbumPreview::paintPhotos(QPainter &p, QRect clip) const {
 	const auto left = (st::boxWideWidth - st::sendMediaPreviewSize) / 2;
 	auto top = 0;
 	const auto outerWidth = width();
@@ -367,15 +455,20 @@ void AlbumPreview::paintPhotos(Painter &p, QRect clip) const {
 		} else if (bottom <= clip.y()) {
 			continue;
 		}
-		thumb->paintPhoto(p, left, top, outerWidth);
+		thumb->paintPhoto(
+			p,
+			left,
+			top,
+			outerWidth,
+			_sendWay.sendLargePhotos());
 	}
 }
 
-void AlbumPreview::paintFiles(Painter &p, QRect clip) const {
+void AlbumPreview::paintFiles(QPainter &p, QRect clip) const {
 	const auto left = (st::boxWideWidth - st::sendMediaPreviewSize) / 2;
 	const auto outerWidth = width();
 	if (!_hasMixedFileHeights) {
-		const auto fileHeight = st::attachPreviewThumbLayout.thumbSize
+		const auto fileHeight = _thumbs.front()->fileHeight()
 			+ st::sendMediaRowSkip;
 		const auto bottom = clip.y() + clip.height();
 		const auto from = std::clamp(
@@ -407,10 +500,6 @@ void AlbumPreview::paintFiles(Painter &p, QRect clip) const {
 			thumb->paintFile(p, left, top, outerWidth);
 		}
 	}
-}
-
-AlbumThumbnail *AlbumPreview::thumbUnderCursor() {
-	return findThumb(mapFromGlobal(QCursor::pos()));
 }
 
 void AlbumPreview::deleteThumbByIndex(int index) {
@@ -457,6 +546,10 @@ void AlbumPreview::mousePressEvent(QMouseEvent *e) {
 	const auto position = e->pos();
 	cancelDrag();
 	if (const auto thumb = findThumb(position)) {
+		if (selectingByClick(e, thumb)) {
+			_selectPressedThumb = thumb;
+			return;
+		}
 		_draggedStartPosition = position;
 		_pressedThumb = thumb;
 		_pressedButtonType = thumb->buttonTypeFromPoint(position);
@@ -557,6 +650,12 @@ void AlbumPreview::updateSuggestedDrag(QPoint position) {
 }
 
 void AlbumPreview::mouseReleaseEvent(QMouseEvent *e) {
+	if (const auto thumb = base::take(_selectPressedThumb)) {
+		if (e->button() == Qt::LeftButton && findThumb(e->pos()) == thumb) {
+			_thumbSelected.fire(orderIndex(thumb));
+		}
+		return;
+	}
 	if (_draggedThumb) {
 		finishDrag();
 		_shrinkAnimation.start(
@@ -570,49 +669,21 @@ void AlbumPreview::mouseReleaseEvent(QMouseEvent *e) {
 	} else if (const auto thumb = base::take(_pressedThumb)) {
 		const auto was = _pressedButtonType;
 		const auto now = thumb->buttonTypeFromPoint(e->pos());
-		if (e->button() == Qt::RightButton) {
-			showContextMenu(thumb, e->globalPos());
-		} else if (was == now) {
+		if (e->button() == Qt::LeftButton && was == now) {
 			thumbButtonsCallback(thumb, now);
 		}
 	}
 	_pressedButtonType = AttachButtonType::None;
 }
 
-void AlbumPreview::showContextMenu(
-		not_null<AlbumThumbnail*> thumb,
-		QPoint position) {
-	_menu = base::make_unique_q<Ui::PopupMenu>(
-		this,
-		st::popupMenuWithIcons);
-
-	const auto index = orderIndex(thumb);
-	if (_actionAllowed(index, AttachActionType::ToggleSpoiler)
-		&& _sendWay.sendImagesAsPhotos()) {
-		const auto spoilered = thumb->hasSpoiler();
-		_menu->addAction(spoilered
-			? tr::lng_context_disable_spoiler(tr::now)
-			: tr::lng_context_spoiler_effect(tr::now), [=] {
-			thumb->setSpoiler(!spoilered);
-		}, spoilered ? &st::menuIconSpoilerOff : &st::menuIconSpoiler);
-	}
-	if (_actionAllowed(index, AttachActionType::EditCover)) {
-		_menu->addAction(tr::lng_context_edit_cover(tr::now), [=] {
-			_thumbEditCoverRequested.fire_copy(index);
-		}, &st::menuIconEdit);
-
-		if (_actionAllowed(index, AttachActionType::ClearCover)) {
-			_menu->addAction(tr::lng_context_clear_cover(tr::now), [=] {
-				_thumbClearCoverRequested.fire_copy(index);
-			}, &st::menuIconCancel);
-		}
-	}
-
-	if (_menu->empty()) {
-		_menu = nullptr;
-	} else {
-		_menu->popup(position);
-	}
+bool AlbumPreview::selectingByClick(
+		QMouseEvent *e,
+		not_null<AlbumThumbnail*> thumb) const {
+	return !_sendWay.sendImagesAsPhotos()
+		&& thumb->selectable()
+		&& (e->button() == Qt::LeftButton)
+		&& (_selectionMode
+			|| e->modifiers().testFlag(Qt::ControlModifier));
 }
 
 void AlbumPreview::switchToDrag() {
@@ -662,7 +733,7 @@ QImage AlbumPreview::generatePriceTagBackground() const {
 		p.translate(geometry.center());
 		p.scale(wscale, hscale);
 		p.translate(-geometry.center());
-		thumb->paintInAlbum(p, 0, 0, 1., 1.);
+		thumb->paintInAlbum(p, 0, 0, 1., 1., _sendWay.sendLargePhotos());
 		p.restore();
 	}
 	p.end();

@@ -7,31 +7,25 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/media/info_media_widget.h"
 
+#include "data/data_forum_topic.h"
+#include "data/data_peer.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history.h"
 #include "info/media/info_media_inner_widget.h"
+#include "info/media/info_media_voice_filter.h"
 #include "info/info_controller.h"
-#include "main/main_session.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/search_field_controller.h"
-#include "ui/ui_utility.h"
-#include "data/data_peer.h"
-#include "data/data_user.h"
-#include "data/data_channel.h"
-#include "data/data_forum_topic.h"
-#include "data/data_saved_sublist.h"
 #include "lang/lang_keys.h"
-#include "styles/style_info.h"
+#include "main/main_session.h"
+#include "ui/widgets/menu/menu_add_action_callback.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/ui_utility.h"
+#include "window/window_session_controller.h"
+
+#include "styles/style_menu_icons.h"
 
 namespace Info::Media {
-
-std::optional<int> TypeToTabIndex(Type type) {
-	switch (type) {
-	case Type::Photo: return 0;
-	case Type::Video: return 1;
-	case Type::File: return 2;
-	}
-	return std::nullopt;
-}
 
 Type TabIndexToType(int index) {
 	switch (index) {
@@ -44,6 +38,8 @@ Type TabIndexToType(int index) {
 
 tr::phrase<> SharedMediaTitle(Type type) {
 	switch (type) {
+	case Type::PhotoVideo:
+		return tr::lng_media_type_media;
 	case Type::Photo:
 		return tr::lng_media_type_photos;
 	case Type::GIF:
@@ -58,8 +54,8 @@ tr::phrase<> SharedMediaTitle(Type type) {
 		return tr::lng_media_type_audios;
 	case Type::Link:
 		return tr::lng_media_type_links;
-	case Type::RoundFile:
-		return tr::lng_media_type_rounds;
+	case Type::Poll:
+		return tr::lng_media_type_polls;
 	}
 	Unexpected("Bad media type in Info::TitleValue()");
 }
@@ -70,6 +66,8 @@ Memento::Memento(not_null<Controller*> controller)
 		? controller->peer()
 		: controller->storiesPeer()
 		? controller->storiesPeer()
+		: controller->musicPeer()
+		? controller->musicPeer()
 		: controller->parentController()->session().user()),
 	controller->topic(),
 	controller->sublist(),
@@ -78,6 +76,8 @@ Memento::Memento(not_null<Controller*> controller)
 		? Type::File
 		: controller->section().type() == Section::Type::Stories
 		? Type::PhotoVideo
+		: controller->section().type() == Section::Type::SavedMusic
+		? Type::MusicFile
 		: controller->section().mediaType())) {
 }
 
@@ -86,7 +86,7 @@ Memento::Memento(not_null<PeerData*> peer, PeerId migratedPeerId, Type type)
 }
 
 Memento::Memento(not_null<Data::ForumTopic*> topic, Type type)
-: Memento(topic->channel(), topic, nullptr, PeerId(), type) {
+: Memento(topic->peer(), topic, nullptr, PeerId(), type) {
 }
 
 Memento::Memento(not_null<Data::SavedSublist*> sublist, Type type)
@@ -135,9 +135,14 @@ Widget::Widget(QWidget *parent, not_null<Controller*> controller)
 		controller));
 	_inner->setScrollHeightValue(scrollHeightValue());
 	_inner->scrollToRequests(
-	) | rpl::start_with_next([this](Ui::ScrollToRequest request) {
+	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		scrollTo(request);
 	}, _inner->lifetime());
+
+	scroll()->setCustomWheelProcess([this](not_null<QWheelEvent*> e) {
+		return (e->modifiers() & Qt::ControlModifier)
+			&& _inner->processZoomWheel(e);
+	});
 }
 
 rpl::producer<SelectedItems> Widget::selectedListValue() const {
@@ -146,6 +151,62 @@ rpl::producer<SelectedItems> Widget::selectedListValue() const {
 
 void Widget::selectionAction(SelectionAction action) {
 	_inner->selectionAction(action);
+}
+
+void Widget::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
+	const auto type = controller()->section().mediaType();
+	if (HasVoiceFilter(type)) {
+		FillVoiceFilterMenu(
+			addAction,
+			controller()->mediaSourceType(),
+			[=](Type sourceType) {
+				controller()->setMediaSourceType(sourceType);
+			});
+		return;
+	} else if (type != Type::Photo
+		&& type != Type::Video
+		&& type != Type::PhotoVideo) {
+		return;
+	}
+	if (_inner->canZoomIn()) {
+		addAction(tr::lng_media_zoom_in(tr::now), [=] {
+			_inner->zoomIn();
+		}, &st::menuIconZoomIn);
+	}
+	if (_inner->canZoomOut()) {
+		addAction(tr::lng_media_zoom_out(tr::now), [=] {
+			_inner->zoomOut();
+		}, &st::menuIconZoomOut);
+	}
+	addAction(tr::lng_calendar(tr::now), [=] {
+		controller()->parentController()->showCalendar({
+			.chat = Dialogs::Key(
+				controller()->session().data().history(
+					controller()->key().peer())),
+			.date = QDate::currentDate(),
+			.mediaPhoto = (type != Type::Video),
+			.mediaVideo = (type != Type::Photo),
+			.customJump = [=](FullMsgId id, Fn<void()> close) {
+				_inner->jumpToMessage(id.msg);
+				close();
+			},
+		});
+	}, &st::menuIconSchedule);
+}
+
+bool Widget::processZoomKey(not_null<QKeyEvent*> e) {
+	if (!(e->modifiers() & Qt::ControlModifier)) {
+		return false;
+	}
+	const auto key = e->key();
+	if (key == Qt::Key_Plus || key == Qt::Key_Equal) {
+		_inner->zoomIn();
+		return true;
+	} else if (key == Qt::Key_Minus || key == Qt::Key_Underscore) {
+		_inner->zoomOut();
+		return true;
+	}
+	return false;
 }
 
 rpl::producer<QString> Widget::title() {

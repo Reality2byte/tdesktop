@@ -7,9 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/effects/toggle_arrow.h"
 
-#include "ui/rp_widget.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
+#include "ui/rp_widget.h"
+
 #include "styles/style_statistics.h"
 #include "styles/style_window.h"
 
@@ -58,7 +59,7 @@ namespace Ui {
 
 void AddToggleUpDownArrowToMoreButton(not_null<Ui::RpWidget*> parent) {
 	const auto arrow = Ui::CreateChild<Ui::RpWidget>(parent.get());
-	arrow->paintRequest() | rpl::start_with_next([=](const QRect &r) {
+	arrow->paintRequest() | rpl::on_next([=](const QRect &r) {
 		auto p = QPainter(arrow);
 
 		const auto path = ToggleUpDownArrowPath(

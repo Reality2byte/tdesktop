@@ -22,13 +22,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/settings_common.h"
 #include "storage/storage_account.h"
 #include "ui/controls/location_picker.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -37,7 +37,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Settings {
 namespace {
 
-class Location : public BusinessSection<Location> {
+class Location : public Section<Location> {
 public:
 	Location(
 		QWidget *parent,
@@ -52,6 +52,7 @@ public:
 
 private:
 	void setupContent(not_null<Window::SessionController*> controller);
+	[[nodiscard]] Data::BusinessLocation collect() const;
 	void save();
 
 	void setupPicker(not_null<Ui::VerticalLayout*> content);
@@ -61,6 +62,7 @@ private:
 	void chooseOnMap();
 
 	const Ui::LocationPickerConfig _config;
+	Data::BusinessLocation _initial;
 	rpl::variable<Data::BusinessLocation> _data;
 	rpl::variable<Data::CloudImage*> _map = nullptr;
 	base::weak_ptr<Ui::LocationPicker> _picker;
@@ -84,7 +86,7 @@ private:
 Location::Location(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
-: BusinessSection(parent, controller)
+: Section(parent, controller)
 , _config(ResolveBusinessMapsConfig(&controller->session()))
 , _bottomSkipRounding(st::boxRadius, st::boxDividerBg) {
 	setupContent(controller);
@@ -111,6 +113,7 @@ void Location::setupContent(
 	} else {
 		setupUnsupported(content);
 	}
+	_initial = collect();
 
 	Ui::ResizeFitChild(this, content);
 }
@@ -123,7 +126,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 		.lottieSize = st::settingsCloudPasswordIconSize,
 		.lottieMargins = st::peerAppearanceIconPadding,
 		.showFinished = showFinishes(),
-		.about = tr::lng_location_about(Ui::Text::WithEntities),
+		.about = tr::lng_location_about(tr::marked),
 		.aboutMargins = st::peerAppearanceCoverLabelMargin,
 	});
 
@@ -137,11 +140,13 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 		st::settingsChatbotsUsernameMargins);
 
 	_data.value(
-	) | rpl::start_with_next([=](const Data::BusinessLocation &location) {
-		address->setText(location.address);
+	) | rpl::on_next([=](const Data::BusinessLocation &location) {
+		if (address->getLastText() != location.address) {
+			address->setText(location.address);
+		}
 	}, address->lifetime());
 
-	address->changes() | rpl::start_with_next([=] {
+	address->changes() | rpl::on_next([=] {
 		auto copy = _data.current();
 		copy.address = address->getLastText();
 		_data = std::move(copy);
@@ -160,7 +165,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 		return location.point.has_value();
 	}));
 
-	maptoggle->toggledValue() | rpl::start_with_next([=](bool toggled) {
+	maptoggle->toggledValue() | rpl::on_next([=](bool toggled) {
 		if (!toggled) {
 			auto copy = _data.current();
 			if (copy.point.has_value()) {
@@ -185,7 +190,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 	map->resize(map->width(), st::locationSize.height());
 
 	_data.value(
-	) | rpl::start_with_next([=](const Data::BusinessLocation &location) {
+	) | rpl::on_next([=](const Data::BusinessLocation &location) {
 		const auto image = location.point.has_value()
 			? controller()->session().data().location(*location.point).get()
 			: nullptr;
@@ -197,7 +202,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 		_map = image;
 	}, mapWrap->lifetime());
 
-	map->paintRequest() | rpl::start_with_next([=] {
+	map->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(map);
 
 		const auto left = (map->width() - st::locationSize.width()) / 2;
@@ -219,7 +224,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 	}, map->lifetime());
 
 	controller()->session().downloaderTaskFinished(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		map->update();
 	}, map->lifetime());
 
@@ -227,7 +232,7 @@ void Location::setupPicker(not_null<Ui::VerticalLayout*> content) {
 		chooseOnMap();
 	});
 
-	showFinishes() | rpl::start_with_next([=] {
+	showFinishes() | rpl::on_next([=] {
 		address->setFocus();
 	}, address->lifetime());
 }
@@ -237,13 +242,12 @@ void Location::chooseOnMap() {
 		strong->activate();
 		return;
 	}
-	const auto callback = [=](Data::InputVenue venue) {
+	const auto callback = [=](
+			Data::LocationPoint point,
+			Core::GeoAddress address) {
 		auto copy = _data.current();
-		copy.point = Data::LocationPoint(
-			venue.lat,
-			venue.lon,
-			Data::LocationPoint::NoAccessHash);
-		copy.address = venue.address;
+		copy.point = point;
+		copy.address = std::move(address.name);
 		_data = std::move(copy);
 	};
 	const auto session = &controller()->session();
@@ -258,7 +262,6 @@ void Location::chooseOnMap() {
 		.parent = controller()->widget(),
 		.config = _config,
 		.chooseLabel = tr::lng_maps_point_set(),
-		.session = session,
 		.initial = initial,
 		.callback = crl::guard(this, callback),
 		.quit = [] { Shortcuts::Launch(Shortcuts::Command::Quit); },
@@ -273,17 +276,25 @@ void Location::setupUnsupported(not_null<Ui::VerticalLayout*> content) {
 		.lottieSize = st::settingsCloudPasswordIconSize,
 		.lottieMargins = st::peerAppearanceIconPadding,
 		.showFinished = showFinishes(),
-		.about = tr::lng_location_fallback(Ui::Text::WithEntities),
+		.about = tr::lng_location_fallback(tr::marked),
 		.aboutMargins = st::peerAppearanceCoverLabelMargin,
 		.parts = RectPart::Top,
 	});
 }
 
+Data::BusinessLocation Location::collect() const {
+	auto result = _data.current();
+	result.address = result.address.trimmed();
+	return result;
+}
+
 void Location::save() {
+	const auto value = collect();
+	if (value == _initial) {
+		return;
+	}
 	const auto fail = [=](QString error) {
 	};
-	auto value = _data.current();
-	value.address = value.address.trimmed();
 	controller()->session().data().businessInfo().saveLocation(value, fail);
 }
 

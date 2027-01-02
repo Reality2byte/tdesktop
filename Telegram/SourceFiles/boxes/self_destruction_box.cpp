@@ -14,16 +14,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/passcode_box.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/labels.h"
 #include "ui/text/text_utilities.h"
 #include "ui/widgets/menu/menu_add_action_callback.h"
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/rect.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
+#include "styles/style_passcode_box.h"
 #include "styles/style_widgets.h"
 
 namespace {
@@ -47,16 +50,16 @@ void AddDeleteAccount(
 		session->api().cloudPassword().state(
 		) | rpl::take(
 			1
-		) | rpl::start_with_next([=](const Core::CloudPasswordState &state) {
+		) | rpl::on_next([=](const Core::CloudPasswordState &state) {
 			auto fields = PasscodeBox::CloudFields::From(state);
 			fields.customTitle = tr::lng_settings_destroy_title();
 			fields.customDescription = tr::lng_context_mark_read_all_sure_2(
 				tr::now,
-				Ui::Text::RichLangValue).text;
+				tr::rich).text;
 			fields.customSubmitButton = tr::lng_theme_delete();
 			fields.customCheckCallback = [=](
 					const Core::CloudPasswordResult &result,
-					QPointer<PasscodeBox> box) {
+					base::weak_qptr<PasscodeBox> box) {
 				session->api().request(MTPaccount_DeleteAccount(
 					MTP_flags(MTPaccount_DeleteAccount::Flag::f_password),
 					MTP_string("Manual"),
@@ -116,7 +119,7 @@ SelfDestructionBox::SelfDestructionBox(
 		preloaded
 	) | rpl::take(
 		1
-	) | rpl::start_with_next([=](int days) {
+	) | rpl::on_next([=](int days) {
 		gotCurrent(days);
 	}, lifetime());
 }
@@ -128,7 +131,7 @@ void SelfDestructionBox::gotCurrent(int days) {
 
 	auto daysAdjusted = _ttlValues[0];
 	for (const auto value : _ttlValues) {
-		if (qAbs(days - value) < qAbs(days - daysAdjusted)) {
+		if (std::abs(days - value) < std::abs(days - daysAdjusted)) {
 			daysAdjusted = value;
 		}
 	}
@@ -148,6 +151,8 @@ void SelfDestructionBox::showContent() {
 			: tr::lng_self_destruct_sessions_description(tr::now)),
 		st::boxLabel);
 	_description->moveToLeft(st::boxPadding.left(), y);
+	_description->resizeToWidth(st::boxWidth
+		- rect::m::sum::h(st::boxPadding));
 	y += _description->height() + st::boxMediumSkip;
 
 	for (const auto value : _ttlValues) {
@@ -200,6 +205,8 @@ void SelfDestructionBox::prepare() {
 			? tr::lng_self_destruct_description(tr::now)
 			: tr::lng_self_destruct_sessions_description(tr::now)),
 		st::boxLabel);
+	fake->resizeToWidth(st::boxWidth
+		- rect::m::sum::h(st::boxPadding));
 	const auto boxHeight = st::boxOptionListPadding.top()
 		+ fake->height() + st::boxMediumSkip
 		+ (_ttlValues.size()

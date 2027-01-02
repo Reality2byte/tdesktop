@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/cloud_password/settings_cloud_password_email_confirm.h"
 
-#include "apiwrap.h"
 #include "api/api_cloud_password.h"
+#include "apiwrap.h"
 #include "base/unixtime.h"
 #include "core/core_cloud_password.h"
 #include "lang/lang_keys.h"
@@ -20,7 +20,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/cloud_password/settings_cloud_password_manage.h"
 #include "settings/cloud_password/settings_cloud_password_start.h"
 #include "settings/cloud_password/settings_cloud_password_step.h"
-#include "ui/vertical_list.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
@@ -29,7 +28,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/widgets/sent_code_field.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -124,7 +125,7 @@ void EmailConfirm::setupContent() {
 		return;
 	}
 	cloudPassword().state(
-	) | rpl::start_with_next([=](const Core::CloudPasswordState &state) {
+	) | rpl::on_next([=](const Core::CloudPasswordState &state) {
 		if (!_requestLifetime
 			&& state.unconfirmedPattern.isEmpty()
 			&& recoverEmailPattern.isEmpty()) {
@@ -155,15 +156,13 @@ void EmailConfirm::setupContent() {
 		content,
 		st::settingLocalPasscodeInputField,
 		tr::lng_change_phone_code_title());
-	const auto newInput = objectInput.data();
-	const auto wrap = content->add(
-		object_ptr<Ui::CenterWrap<Ui::InputField>>(
-			content,
-			std::move(objectInput)));
+	const auto newInput = content->add(
+		std::move(objectInput),
+		style::al_top);
 
 	const auto error = AddError(content, nullptr);
 	newInput->changes(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		error->hide();
 	}, newInput->lifetime());
 	AddSkipInsteadOfField(content);
@@ -174,23 +173,25 @@ void EmailConfirm::setupContent() {
 		st::changePhoneLabel);
 	resendInfo->hide();
 	error->geometryValue(
-	) | rpl::start_with_next([=](const QRect &r) {
+	) | rpl::on_next([=](const QRect &r) {
 		resendInfo->setGeometry(r);
 	}, resendInfo->lifetime());
 	error->shownValue(
-	) | rpl::start_with_next([=](bool shown) {
+	) | rpl::on_next([=](bool shown) {
 		if (shown) {
 			resendInfo->hide();
 		}
 	}, resendInfo->lifetime());
 
-	const auto resend = AddLinkButton(wrap, tr::lng_cloud_password_resend());
+	const auto resend = AddLinkButton(
+		newInput,
+		tr::lng_cloud_password_resend());
 	resend->setClickedCallback([=] {
 		if (_requestLifetime) {
 			return;
 		}
 		_requestLifetime = cloudPassword().resendEmailCode(
-		) | rpl::start_with_error_done([=](const QString &type) {
+		) | rpl::on_error_done([=](const QString &type) {
 			_requestLifetime.destroy();
 
 			error->show();
@@ -213,7 +214,7 @@ void EmailConfirm::setupContent() {
 					return;
 				}
 				_requestLifetime = cloudPassword().resetPassword(
-				) | rpl::start_with_next_error_done([=](
+				) | rpl::on_next_error_done([=](
 						Api::CloudPassword::ResetRetryDate retryDate) {
 					_requestLifetime.destroy();
 					const auto left = std::max(
@@ -236,7 +237,7 @@ void EmailConfirm::setupContent() {
 						return s.pendingResetDate != 0;
 					}) | rpl::take(
 						1
-					) | rpl::start_with_next([=](const PasswordState &s) {
+					) | rpl::on_next([=](const PasswordState &s) {
 						const auto left = (s.pendingResetDate
 							- base::unixtime::now());
 						if (left > 0) {
@@ -247,7 +248,8 @@ void EmailConfirm::setupContent() {
 									lt_duration,
 									Ui::FormatResetCloudPasswordIn(left))));
 							setStepData(StepData());
-							showBack();
+							// Finish assigning _requestLifetime first.
+							crl::on_main(this, [=] { showBack(); });
 						}
 					});
 				});
@@ -276,7 +278,7 @@ void EmailConfirm::setupContent() {
 		} else if (!_requestLifetime && recoverEmailPattern.isEmpty()) {
 			_requestLifetime = cloudPassword().confirmEmail(
 				newText
-			) | rpl::start_with_error_done([=](const QString &type) {
+			) | rpl::on_error_done([=](const QString &type) {
 				_requestLifetime.destroy();
 
 				newInput->setFocus();
@@ -313,7 +315,7 @@ void EmailConfirm::setupContent() {
 		} else if (!_requestLifetime) {
 			_requestLifetime = cloudPassword().checkRecoveryEmailAddressCode(
 				newText
-			) | rpl::start_with_error_done([=](const QString &type) {
+			) | rpl::on_error_done([=](const QString &type) {
 				_requestLifetime.destroy();
 
 				newInput->setFocus();
@@ -353,7 +355,7 @@ void EmailConfirm::setupContent() {
 
 	const auto submit = [=] { button->clicked({}, Qt::LeftButton); };
 	newInput->setAutoSubmit(currentStepDataCodeLength, submit);
-	newInput->submits() | rpl::start_with_next(submit, newInput->lifetime());
+	newInput->submits() | rpl::on_next(submit, newInput->lifetime());
 
 	setFocusCallback([=] { newInput->setFocus(); });
 

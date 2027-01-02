@@ -13,22 +13,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_session.h"
-#include "history/history_item.h"
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "settings/settings_common.h" // IconDescriptor.
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
-#include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_info.h"
 #include "styles/style_menu_icons.h"
-#include "styles/style_settings.h"
 
 namespace AntiSpamMenu {
 namespace {
@@ -93,26 +91,43 @@ object_ptr<Ui::RpWidget> AntiSpamValidator::createButton() const {
 	_channel->session().changes().peerUpdates(
 		_channel,
 		UpdateFlag::Members | UpdateFlag::Admins
-	) | rpl::start_with_next(updateLocked, button->lifetime());
+	) | rpl::on_next(updateLocked, button->lifetime());
 	updateLocked();
-	button->toggledValue(
-	) | rpl::start_with_next([=, controller = _controller](bool toggled) {
+	button->addClickHandler([=, controller = _controller] {
+		const auto toggled = button->toggled();
 		if (state->locked.current() && toggled) {
 			state->toggled.fire(false);
 			controller->showToast(tr::lng_manage_peer_antispam_not_enough(
 				tr::now,
 				lt_count,
 				EnableAntiSpamMinMembers(channel),
-				Ui::Text::RichLangValue));
+				tr::rich));
 		} else {
+			const auto saved = [=] {
+				if (toggled) {
+					channel->addFlags(ChannelDataFlag::AntiSpam);
+				} else {
+					channel->removeFlags(ChannelDataFlag::AntiSpam);
+				}
+			};
+			const auto refused = crl::guard(button, [=] {
+				state->toggled.fire(channel->antiSpamMode());
+			});
 			channel->session().api().request(MTPchannels_ToggleAntiSpam(
-				channel->inputChannel,
+				channel->inputChannel(),
 				MTP_bool(toggled)
 			)).done([=](const MTPUpdates &result) {
 				channel->session().api().applyUpdates(result);
+				saved();
+			}).fail([=](const MTP::Error &error) {
+				if (error.type() == u"CHAT_NOT_MODIFIED"_q) {
+					saved();
+				} else {
+					refused();
+				}
 			}).send();
 		}
-	}, button->lifetime());
+	});
 
 	return container;
 }
@@ -157,11 +172,11 @@ void AntiSpamValidator::addAction(
 		const auto text = tr::lng_admin_log_antispam_menu_report_toast(
 			tr::now,
 			lt_link,
-			Ui::Text::Link(
+			tr::link(
 				tr::lng_admin_log_antispam_menu_report_toast_link(
 					tr::now),
 				"internal:show"),
-			Ui::Text::RichLangValue);
+			tr::rich);
 		const auto showToast = [=,
 				window = _controller,
 				channel = _channel] {
@@ -184,7 +199,7 @@ void AntiSpamValidator::addAction(
 			[=, channel = _channel] {
 				_channel->session().api().request(
 					MTPchannels_ReportAntiSpamFalsePositive(
-						channel->inputChannel,
+						channel->inputChannel(),
 						MTP_int(eventId)
 				)).done(showToast).send();
 			},

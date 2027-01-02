@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/message_bubble.h"
 #include "ui/rect_part.h"
 
+class QPainter;
 class History;
 struct HistoryMessageEdited;
 struct TextSelection;
@@ -137,11 +138,14 @@ public:
 	virtual void refreshParentId(not_null<HistoryItem*> realParent) {
 	}
 	virtual void drawHighlight(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		int top) const {
 	}
-	virtual void draw(Painter &p, const PaintContext &context) const = 0;
+	[[nodiscard]] virtual QRect groupItemRect(int index) const {
+		return {};
+	}
+	virtual void draw(QPainter &p, const PaintContext &context) const = 0;
 	[[nodiscard]] virtual PointState pointState(QPoint point) const;
 	[[nodiscard]] virtual TextState textState(
 		QPoint point,
@@ -156,7 +160,8 @@ public:
 	[[nodiscard]] virtual bool toggleSelectionByHandlerClick(
 		const ClickHandlerPtr &p) const = 0;
 	[[nodiscard]] virtual bool allowTextSelectionByHandler(
-		const ClickHandlerPtr &p) const;
+		const ClickHandlerPtr &p,
+		bool fromTouch) const;
 
 	[[nodiscard]] virtual TextSelection adjustSelection(
 			TextSelection selection,
@@ -178,10 +183,20 @@ public:
 	// if we press and drag this link should we drag the item
 	[[nodiscard]] virtual bool dragItemByHandler(
 		const ClickHandlerPtr &p) const = 0;
+	[[nodiscard]] virtual bool keepFocusByHandler(
+			const ClickHandlerPtr &p) const {
+		return false;
+	}
 
 	virtual void clickHandlerActiveChanged(const ClickHandlerPtr &p, bool active) {
 	}
 	virtual void clickHandlerPressedChanged(const ClickHandlerPtr &p, bool pressed) {
+	}
+
+	[[nodiscard]] virtual QRect addOptionRect(int innerWidth) const {
+		return {};
+	}
+	virtual void setAddOptionActive(bool active) {
 	}
 
 	[[nodiscard]] virtual bool uploading() const {
@@ -220,6 +235,9 @@ public:
 	virtual void checkAnimation() {
 	}
 
+	[[nodiscard]] virtual QMargins paddingForGrouping() const {
+		return {};
+	}
 	[[nodiscard]] virtual QSize sizeForGroupingOptimal(
 			int maxWidth,
 			bool last) const {
@@ -229,7 +247,7 @@ public:
 		Unexpected("Grouping method call.");
 	}
 	virtual void drawGrouped(
-			Painter &p,
+			QPainter &p,
 			const PaintContext &context,
 			const QRect &geometry,
 			RectParts sides,
@@ -246,7 +264,7 @@ public:
 		StateRequest request) const;
 
 	virtual void drawSpoilerTag(
-			Painter &p,
+			QPainter &p,
 			QRect rthumb,
 			const PaintContext &context,
 			Fn<QImage()> generateBackground) const {
@@ -267,6 +285,9 @@ public:
 	}
 	[[nodiscard]] virtual bool needsBubble() const = 0;
 	[[nodiscard]] virtual bool unwrapped() const {
+		return false;
+	}
+	[[nodiscard]] virtual bool drawsOwnEphemeralBadge() const {
 		return false;
 	}
 	[[nodiscard]] virtual bool customInfoLayout() const = 0;
@@ -331,6 +352,24 @@ public:
 		return false;
 	}
 
+	[[nodiscard]] virtual int bubbleWidthLimit() const {
+		return 0;
+	}
+	[[nodiscard]] virtual bool allowsNarrowBubble() const {
+		return false;
+	}
+	[[nodiscard]] virtual int minBubbleWidthForNarrowBubble() const {
+		return 0;
+	}
+
+	[[nodiscard]] virtual int contributedMaxMonospaceWidth() const {
+		return 0;
+	}
+
+	virtual int widenGroupingMaxWidth(int current, bool last) {
+		return current;
+	}
+
 	// Sometimes click on media in message is overloaded by the message:
 	// (for example it can open a link or a game instead of opening media)
 	// But the overloading click handler should be used only when media
@@ -354,8 +393,11 @@ public:
 	[[nodiscard]] virtual QMargins bubbleRollRepaintMargins() const {
 		return QMargins();
 	}
+	virtual bool updateItemData() {
+		return false;
+	}
 	virtual void paintBubbleFireworks(
-		Painter &p,
+		QPainter &p,
 		const QRect &bubble,
 		crl::time ms) const {
 	}
@@ -381,7 +423,7 @@ public:
 
 	[[nodiscard]] bool hasPurchasedTag() const;
 	void drawPurchasedTag(
-		Painter &p,
+		QPainter &p,
 		QRect outer,
 		const PaintContext &context) const;
 
@@ -396,6 +438,7 @@ protected:
 	}
 
 	[[nodiscard]] bool usesBubblePattern(const PaintContext &context) const;
+	[[nodiscard]] bool tooNarrowToPaint() const;
 
 	void fillImageShadow(
 		QPainter &p,
@@ -413,7 +456,7 @@ protected:
 		QRect rect,
 		const PaintContext &context) const;
 	void drawSpoilerTag(
-		Painter &p,
+		QPainter &p,
 		not_null<MediaSpoiler*> spoiler,
 		std::unique_ptr<MediaSpoilerTag> &tag,
 		QRect rthumb,

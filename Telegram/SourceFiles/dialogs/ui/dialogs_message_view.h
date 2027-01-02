@@ -9,8 +9,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <any>
 
+class QPainter;
 class Image;
 class HistoryItem;
+class SecretChatData;
 enum class ImageRoundRadius;
 
 namespace style {
@@ -66,10 +68,20 @@ public:
 		Fn<void()> customEmojiRepaint,
 		ToPreviewOptions options);
 
+	void prepare(
+		not_null<const SecretChatData*> secretChat,
+		Fn<void()> customEmojiRepaint);
+
 	void paint(
-		Painter &p,
+		QPainter &p,
 		const QRect &geometry,
 		const PaintContext &context) const;
+
+	[[nodiscard]] bool hasAnimatedContent() const;
+	[[nodiscard]] QRect lastPaintGeometry() const {
+		return _lastPaintGeometry;
+	}
+	void resetLastPaintGeometry();
 
 	[[nodiscard]] bool isInTopicJump(int x, int y) const;
 	void addTopicJumpRipple(
@@ -84,12 +96,14 @@ private:
 
 	[[nodiscard]] int countWidth() const;
 	void paintJumpToLast(
-		Painter &p,
+		QPainter &p,
 		const QRect &rect,
 		const PaintContext &context,
 		int width1) const;
 
 	mutable const HistoryItem *_textCachedFor = nullptr;
+	mutable int _secretChatStateCached = -1;
+	mutable int _secretChatNameVersionCached = -1;
 	mutable Text::String _senderCache;
 	mutable std::unique_ptr<TopicsView> _topics;
 	mutable Text::String _textCache;
@@ -98,7 +112,10 @@ private:
 	mutable std::unique_ptr<LoadingContext> _loadingContext;
 	mutable const style::DialogsMiniIcon *_leftIcon = nullptr;
 	mutable QImage _cornersCache;
+	mutable QRect _lastPaintGeometry;
 	mutable bool _hasPlainLinkAtBegin = false;
+	mutable bool _unreadMedia = false;
+	mutable bool _quoteTargetMissing = false;
 
 };
 

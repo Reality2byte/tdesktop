@@ -9,10 +9,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "data/data_file_origin.h"
 #include "data/data_session.h"
+#include "main/main_session.h"
 #include "storage/cache/storage_cache_database.h"
 #include "storage/file_download.h"
 #include "ui/image/image.h"
-#include "main/main_session.h"
 
 namespace Data {
 
@@ -58,7 +58,7 @@ void CloudImage::set(
 	UpdateCloudFile(
 		_file,
 		data,
-		session->data().cache(),
+		&session->data().mediaCache(),
 		kImageCacheTag,
 		[=](FileOrigin origin) { load(session, origin); },
 		[=](QImage preloaded, QByteArray) {
@@ -72,7 +72,7 @@ void CloudImage::update(
 	UpdateCloudFile(
 		_file,
 		data,
-		session->data().cache(),
+		&session->data().mediaCache(),
 		kImageCacheTag,
 		[=](FileOrigin origin) { load(session, origin); },
 		[=](QImage preloaded, QByteArray) {
@@ -120,6 +120,10 @@ void CloudImage::load(not_null<Main::Session*> session, FileOrigin origin) {
 		done);
 }
 
+void CloudImage::cancel() {
+	base::take(_file.loader);
+}
+
 const ImageLocation &CloudImage::location() const {
 	return _file.location;
 }
@@ -162,7 +166,7 @@ void CloudImage::setToActive(
 void UpdateCloudFile(
 		CloudFile &file,
 		const ImageWithLocation &data,
-		Storage::Cache::Database &cache,
+		Storage::MediaCache *cache,
 		uint8 cacheTag,
 		Fn<void(FileOrigin)> restartLoader,
 		Fn<void(QImage, QByteArray)> usePreloaded) {
@@ -206,9 +210,9 @@ void UpdateCloudFile(
 		: v::is<InMemoryLocation>(file.location.file().data)
 		? v::get<InMemoryLocation>(file.location.file().data).bytes
 		: QByteArray();
-	if (!cacheBytes.isEmpty()) {
+	if (!cacheBytes.isEmpty() && cache) {
 		if (const auto cacheKey = data.location.file().cacheKey()) {
-			cache.putIfEmpty(
+			cache->putIfEmpty(
 				cacheKey,
 				Storage::Cache::Database::TaggedValue(
 					std::move(cacheBytes),
@@ -241,8 +245,9 @@ void LoadCloudFile(
 		Fn<void(CloudFile&)> done,
 		Fn<void(bool)> fail,
 		Fn<void()> progress,
+		bool decodeImage,
 		int downloadFrontPartSize = 0) {
-	const auto loadSize = downloadFrontPartSize
+	const auto loadSize = (downloadFrontPartSize > 0)
 		? std::min(downloadFrontPartSize, file.byteSize)
 		: file.byteSize;
 	if (file.loader) {
@@ -258,6 +263,13 @@ void LoadCloudFile(
 		|| (finalCheck && !finalCheck())) {
 		return;
 	}
+	if (file.byteSize < 0 || file.byteSize > Storage::kMaxFileInMemory) {
+		file.flags |= CloudFile::Flag::Failed;
+		if (const auto onstack = fail) {
+			onstack(false);
+		}
+		return;
+	}
 	file.flags &= ~CloudFile::Flag::Cancelled;
 	file.loader = CreateFileLoader(
 		session,
@@ -271,6 +283,9 @@ void LoadCloudFile(
 		fromCloud,
 		autoLoading,
 		cacheTag);
+	if (decodeImage) {
+		file.loader->decodeImageInBackground();
+	}
 
 	const auto finish = [done](CloudFile &file) {
 		if (!file.loader || file.loader->cancelled()) {
@@ -289,7 +304,7 @@ void LoadCloudFile(
 	};
 
 	file.loader->updates(
-	) | rpl::start_with_next_error_done([=] {
+	) | rpl::on_next_error_done([=] {
 		if (const auto onstack = progress) {
 			onstack();
 		}
@@ -339,6 +354,7 @@ void LoadCloudFile(
 		callback,
 		std::move(fail),
 		std::move(progress),
+		true,
 		downloadFrontPartSize);
 }
 
@@ -373,7 +389,8 @@ void LoadCloudFile(
 		finalCheck,
 		callback,
 		std::move(fail),
-		std::move(progress));
+		std::move(progress),
+		false);
 }
 
 } // namespace Data

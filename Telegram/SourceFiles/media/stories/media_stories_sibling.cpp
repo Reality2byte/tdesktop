@@ -21,7 +21,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/stories/media_stories_view.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
+#include "platform/platform_specific.h"
 #include "ui/painter.h"
+
+#include "styles/style_basic.h"
 #include "styles/style_media_view.h"
 
 namespace Media::Stories {
@@ -43,6 +46,14 @@ constexpr auto kSiblingScaleOver = 0.05;
 	return (i != end(source.ids) && i->id == suggestedId)
 		? suggestedId
 		: source.toOpen().id;
+}
+
+[[nodiscard]] bool HidesPreview(not_null<PeerData*> peer, FullStoryId id) {
+	if (!Platform::ScreenshotProtectionSupported()) {
+		return false;
+	}
+	const auto maybeStory = peer->owner().stories().lookup(id);
+	return !maybeStory || (*maybeStory)->forbidsForward();
 }
 
 } // namespace
@@ -128,7 +139,7 @@ QImage Sibling::LoaderPhoto::good() {
 		return image->original();
 	} else if (!_waitingLoading) {
 		_photo->session().downloaderTaskFinished(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			if (_media->loaded()) {
 				_update();
 			}
@@ -184,7 +195,7 @@ void Sibling::LoaderVideo::createStreamedPlayer() {
 		[] {}); // waitingCallback
 	_streamed->lockPlayer();
 	_streamed->player().updates(
-	) | rpl::start_with_next_error([=](Streaming::Update &&update) {
+	) | rpl::on_next_error([=](Streaming::Update &&update) {
 		v::match(update.data, [&](Streaming::Information &update) {
 			_update();
 		}, [](const auto &update) {
@@ -219,7 +230,7 @@ void Sibling::LoaderVideo::waitForGoodThumbnail() {
 			if (const auto strong = weak.get()) {
 				if (!strong->updateAfterGoodCheck()) {
 					strong->_video->session().downloaderTaskFinished(
-					) | rpl::start_with_next([=] {
+					) | rpl::on_next([=] {
 						strong->updateAfterGoodCheck();
 					}, strong->_waitingGoodGeneration);
 				}
@@ -275,6 +286,8 @@ void Sibling::checkStory() {
 		_loader = std::make_unique<LoaderVideo>(document, origin, [=] {
 			check();
 		});
+	}, [&](const std::shared_ptr<Data::GroupCall> &call) {
+		_loader = nullptr;
 	}, [&](v::null_t) {
 		_loader = nullptr;
 	});
@@ -314,7 +327,11 @@ bool Sibling::shows(
 SiblingView Sibling::view(const SiblingLayout &layout, float64 over) {
 	const auto name = nameImage(layout);
 	return {
-		.image = _good.isNull() ? _blurred : _good,
+		.image = (HidesPreview(_peer, _id)
+			? Image::BlankMedia()->original()
+			: _good.isNull()
+			? _blurred
+			: _good),
 		.layout = {
 			.geometry = layout.geometry,
 			.fade = kSiblingFade * (1 - over) + kSiblingFadeOver * over,
@@ -352,7 +369,7 @@ QImage Sibling::nameImage(const SiblingLayout &layout) {
 		const auto family = 0; // Default font family.
 		const auto font = style::font(
 			_nameFontSize,
-			style::FontFlag::Semibold,
+			style::FontFlag::Bold,
 			family);
 		_name.reset();
 		_nameStyle = std::make_unique<style::TextStyle>(style::TextStyle{
@@ -383,9 +400,14 @@ QImage Sibling::nameImage(const SiblingLayout &layout) {
 			_nameImage = QImage(
 				QSize(w, h) * ratio,
 				QImage::Format_ARGB32_Premultiplied);
+			if (_nameImage.isNull()) {
+				// Zero or negative available width, a painter on a null
+				// image has no paint engine and text drawing crashes.
+				return _nameImage;
+			}
 			_nameImage.setDevicePixelRatio(ratio);
 			_nameImage.fill(Qt::transparent);
-			auto p = Painter(&_nameImage);
+			auto p = QPainter(&_nameImage);
 			auto hq = PainterHighQualityEnabler(p);
 			p.setFont(_nameStyle->font);
 			p.setPen(Qt::white);

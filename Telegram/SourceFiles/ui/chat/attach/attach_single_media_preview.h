@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/chat/attach/attach_abstract_single_media_preview.h"
 #include "media/clip/media_clip_reader.h"
+#include "ui/chat/attach/attach_abstract_single_media_preview.h"
 
 namespace Lottie {
 class SinglePlayer;
@@ -25,7 +25,6 @@ public:
 		const style::ComposeControls &st,
 		Fn<bool()> gifPaused,
 		const PreparedFile &file,
-		Fn<bool(AttachActionType)> actionAllowed,
 		AttachControls::Type type = AttachControls::Type::Full);
 
 	SingleMediaPreview(
@@ -37,8 +36,7 @@ public:
 		bool sticker,
 		bool spoiler,
 		const QString &animatedPreviewPath,
-		AttachControls::Type type,
-		Fn<bool(AttachActionType)> actionAllowed);
+		AttachControls::Type type);
 
 protected:
 	bool supportsSpoilers() const override;

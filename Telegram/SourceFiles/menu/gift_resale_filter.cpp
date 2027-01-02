@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/ripple_animation.h"
 #include "ui/text/text_custom_emoji.h"
 #include "ui/painter.h"
+
 #include "styles/style_credits.h" // giftBoxResaleColorSize
 #include "styles/style_media_player.h" // mediaPlayerMenuCheck
 
@@ -51,13 +52,13 @@ namespace {
 } // namespace
 
 GiftResaleFilterAction::GiftResaleFilterAction(
-	not_null<RpWidget*> parent,
+	not_null<Menu::Menu*> parent,
 	const style::Menu &st,
 	const TextWithEntities &text,
 	const Text::MarkedContext &context,
 	QString iconEmojiData,
 	const style::icon *icon)
-: Action(parent, st, new QAction(parent), icon, icon)
+: Action(parent, st, QString(), nullptr, icon, icon)
 , _iconEmoji(iconEmojiData.isEmpty()
 	? nullptr
 	: context.customEmojiFactory(
@@ -69,7 +70,7 @@ GiftResaleFilterAction::GiftResaleFilterAction(
 void GiftResaleFilterAction::paintEvent(QPaintEvent *e) {
 	Action::paintEvent(e);
 
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto enabled = isEnabled();
 	const auto selected = isSelected();

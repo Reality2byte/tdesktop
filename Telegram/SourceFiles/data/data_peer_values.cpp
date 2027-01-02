@@ -7,18 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_peer_values.h"
 
-#include "lang/lang_keys.h"
+#include "base/unixtime.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
-#include "data/data_user.h"
-#include "data/data_changes.h"
 #include "data/data_forum_topic.h"
+#include "data/data_secret_chat.h"
 #include "data/data_session.h"
-#include "data/data_message_reactions.h"
-#include "main/main_session.h"
+#include "data/data_user.h"
+#include "lang/lang_keys.h"
 #include "main/main_app_config.h"
-#include "ui/image/image_prepare.h"
-#include "base/unixtime.h"
+#include "main/main_session.h"
 
 namespace Data {
 namespace {
@@ -30,7 +29,11 @@ constexpr auto kSecondsInDay = 86400;
 int OnlinePhraseChangeInSeconds(LastseenStatus status, TimeId now) {
 	const auto till = status.onlineTill();
 	if (till > now) {
-		return till - now;
+		// base::unixtime::now() may wrap negative after a huge local clock
+		// jump while the app is running, then till - now overflows int32.
+		return int(std::min(
+			int64(till) - int64(now),
+			int64(std::numeric_limits<int>::max())));
 	} else if (status.isHidden()) {
 		return std::numeric_limits<int>::max();
 	}
@@ -59,7 +62,7 @@ std::optional<QString> OnlineTextSpecial(not_null<UserData*> user) {
 				lt_count_decimal,
 				count);
 		}
-		return tr::lng_status_bot(tr::now);
+		return BotStatusText(user);
 	} else if (user->isServiceUser()) {
 		return tr::lng_status_support(tr::now);
 	}
@@ -131,12 +134,6 @@ inline auto RestrictionsValue(
 	return FlagsValueWithMask(RestrictionsValue(channel), mask);
 }
 
-inline auto RestrictionValue(
-		not_null<ChannelData*> channel,
-		ChatRestriction flag) {
-	return SingleFlagValue(RestrictionsValue(channel), flag);
-}
-
 inline auto DefaultRestrictionsValue(not_null<ChannelData*> channel) {
 	return channel->defaultRestrictionsValue();
 }
@@ -175,37 +172,17 @@ inline auto DefaultRestrictionValue(
 		ChatRestrictions rights,
 		bool forbidInForums) {
 	if (const auto topic = thread->asTopic()) {
-		using Flag = ChannelDataFlag;
-		const auto mask = Flag()
-			| Flag::Left
-			| Flag::JoinToWrite
-			| Flag::HasLink
-			| Flag::Forbidden
-			| Flag::Creator;
-		const auto channel = topic->channel();
-		return rpl::combine(
-			PeerFlagsValue(channel.get(), mask),
-			RestrictionsValue(channel, rights),
-			DefaultRestrictionsValue(channel, rights),
-			AdminRightsValue(channel, ChatAdminRight::ManageTopics),
-			topic->session().changes().topicFlagsValue(
-				topic,
-				TopicUpdate::Flag::Closed),
-			[=](
-					ChannelDataFlags flags,
-					ChatRestrictions sendRestriction,
-					ChatRestrictions defaultSendRestriction,
-					auto,
-					auto) {
-				const auto notAmInFlags = Flag::Left | Flag::Forbidden;
-				const auto allowed = !(flags & notAmInFlags)
-					|| ((flags & Flag::HasLink)
-						&& !(flags & Flag::JoinToWrite));
-				return allowed
-					&& ((flags & Flag::Creator)
-						|| (!sendRestriction && !defaultSendRestriction))
-					&& (!topic->closed() || topic->canToggleClosed());
-			});
+		if (topic->channel()) {
+			return rpl::combine(
+				CanSendAnyOfValue(thread->peer(), rights, false),
+				topic->session().changes().topicFlagsValue(
+					topic,
+					TopicUpdate::Flag::Closed),
+				[=](bool can, auto) {
+					return can
+						&& (!topic->closed() || topic->canToggleClosed());
+				});
+		}
 	}
 	return CanSendAnyOfValue(thread->peer(), rights, forbidInForums);
 }
@@ -215,7 +192,16 @@ inline auto DefaultRestrictionValue(
 		not_null<PeerData*> peer,
 		ChatRestrictions rights,
 		bool forbidInForums) {
-	if (const auto user = peer->asUser()) {
+	if (const auto secretChat = peer->asSecretChat()) {
+		using namespace rpl::mappers;
+		if (!(rights & kSecretChatSendRights)) {
+			return rpl::single(false);
+		}
+		return PeerFlagsValue(
+			secretChat,
+			SecretChatDataFlag::Ready
+		) | rpl::map(_1 != SecretChatDataFlag(0));
+	} else if (const auto user = peer->asUser()) {
 		if (user->isRepliesChat() || user->isVerifyCodes()) {
 			return rpl::single(false);
 		}
@@ -277,15 +263,13 @@ inline auto DefaultRestrictionValue(
 			| Flag::MonoforumDisabled;
 		return rpl::combine(
 			PeerFlagsValue(channel, mask),
-			AdminRightValue(
-				channel,
-				ChatAdminRight::PostMessages),
+			AdminRightsValue(channel),
 			channel->unrestrictedByBoostsValue(),
 			RestrictionsValue(channel, rights),
 			DefaultRestrictionsValue(channel, rights),
 			[=](
 					ChannelDataFlags flags,
-					bool postMessagesRight,
+					Data::Flags<ChatAdminRights>::Change adminRights,
 					bool unrestrictedByBoosts,
 					ChatRestrictions sendRestriction,
 					ChatRestrictions defaultSendRestriction) {
@@ -300,13 +284,16 @@ inline auto DefaultRestrictionValue(
 						&& !(flags & Flag::JoinToWrite))
 					|| (flags & Flag::Monoforum);
 				const auto restricted = sendRestriction
-					| (defaultSendRestriction && !unrestrictedByBoosts);
+					| (unrestrictedByBoosts
+						? ChatRestrictions()
+						: defaultSendRestriction);
 				return allowed
 					&& !forumRestriction
-					&& (postMessagesRight
-						|| (flags & Flag::Creator)
+					&& ((flags & Flag::Creator)
+						|| (adminRights.value & ChatAdminRight::PostMessages)
 						|| (!(flags & Flag::Broadcast)
-							&& (rights & ~restricted)));
+							&& ((adminRights.value != ChatAdminRights(0))
+								|| (rights & ~restricted))));
 			});
 	}
 	Unexpected("Peer type in Data::CanSendAnyOfValue.");
@@ -315,7 +302,9 @@ inline auto DefaultRestrictionValue(
 // This is duplicated in PeerData::canPinMessages().
 rpl::producer<bool> CanPinMessagesValue(not_null<PeerData*> peer) {
 	using namespace rpl::mappers;
-	if (const auto user = peer->asUser()) {
+	if (peer->isSecretChat()) {
+		return rpl::single(false);
+	} else if (const auto user = peer->asUser()) {
 		return PeerFlagsValue(
 			user,
 			UserDataFlag::CanPinMessages
@@ -373,15 +362,39 @@ rpl::producer<bool> CanPinMessagesValue(not_null<PeerData*> peer) {
 	Unexpected("Peer type in CanPinMessagesValue.");
 }
 
+rpl::producer<bool> AllowsForwardingValue(not_null<PeerData*> peer) {
+	if (const auto user = peer->asUser()) {
+		return rpl::combine(
+			PeerFlagValue(user, UserDataFlag::NoForwardsMyEnabled),
+			PeerFlagValue(user, UserDataFlag::NoForwardsPeerEnabled)
+		) | rpl::map([](bool my, bool peer) {
+			return !my && !peer;
+		});
+	} else if (const auto chat = peer->asChat()) {
+		return PeerFlagValue(
+			chat,
+			ChatDataFlag::NoForwards
+		) | rpl::map(!rpl::mappers::_1);
+	} else if (const auto channel = peer->asChannel()) {
+		return PeerFlagValue(
+			channel,
+			ChannelDataFlag::NoForwards
+		) | rpl::map(!rpl::mappers::_1);
+	}
+	return rpl::single(true);
+}
+
 rpl::producer<bool> CanManageGroupCallValue(not_null<PeerData*> peer) {
 	const auto flag = ChatAdminRight::ManageCall;
-	if (const auto chat = peer->asChat()) {
+	if (const auto user = peer->asUser()) {
+		return rpl::single(user->isSelf());
+	} else if (const auto chat = peer->asChat()) {
 		return chat->amCreator()
-			? (rpl::single(true) | rpl::type_erased())
+			? (rpl::single(true) | rpl::type_erased)
 			: AdminRightValue(chat, flag);
 	} else if (const auto channel = peer->asChannel()) {
 		return channel->amCreator()
-			? (rpl::single(true) | rpl::type_erased())
+			? (rpl::single(true) | rpl::type_erased)
 			: AdminRightValue(channel, flag);
 	}
 	return rpl::single(false);
@@ -402,6 +415,30 @@ rpl::producer<bool> PeerPremiumValue(not_null<PeerData*> peer) {
 
 rpl::producer<bool> AmPremiumValue(not_null<Main::Session*> session) {
 	return PeerPremiumValue(session->user());
+}
+
+QString BotStatusText(not_null<UserData*> user) {
+	struct Suffix {
+		QStringView text;
+		tr::phrase<> phrase;
+	};
+	static constexpr auto kSuffixes = std::array{
+		Suffix{ u"app", tr::lng_status_bot_app },
+		Suffix{ u"agent", tr::lng_status_bot_agent },
+		Suffix{ u"ai", tr::lng_status_bot_ai },
+		Suffix{ u"game", tr::lng_status_bot_game },
+		Suffix{ u"gay", tr::lng_status_bot_gay },
+	};
+	const auto &usernames = user->usernames();
+	if (!usernames.empty()) {
+		const auto &username = usernames.front();
+		for (const auto &suffix : kSuffixes) {
+			if (username.endsWith(suffix.text, Qt::CaseInsensitive)) {
+				return suffix.phrase(tr::now);
+			}
+		}
+	}
+	return tr::lng_status_bot(tr::now);
 }
 
 TimeId SortByOnlineValue(not_null<UserData*> user, TimeId now) {
@@ -518,6 +555,23 @@ bool ChannelHasSubscriptionUntilDate(ChannelData *channel) {
 	return channel && channel->subscriptionUntilDate() > 0;
 }
 
+rpl::producer<Data::StarsRating> StarsRatingValue(
+		not_null<PeerData*> peer) {
+	if (const auto user = peer->asUser()) {
+		return user->session().changes().peerFlagsValue(
+			user,
+			Data::PeerUpdate::Flag::StarsRating
+		) | rpl::map([=] {
+			auto result = user->starsRating();
+			if (!user->isSelf() && result.level < 0) {
+				result.stars = 0;
+			}
+			return result;
+		});
+	}
+	return rpl::single(Data::StarsRating());
+}
+
 rpl::producer<QImage> PeerUserpicImageValue(
 		not_null<PeerData*> peer,
 		int size,
@@ -538,7 +592,7 @@ rpl::producer<QImage> PeerUserpicImageValue(
 
 			if (loading && !state->waiting) {
 				peer->session().downloaderTaskFinished(
-				) | rpl::start_with_next(state->push, state->waiting);
+				) | rpl::on_next(state->push, state->waiting);
 			} else if (!loading && state->waiting) {
 				state->waiting.destroy();
 			}
@@ -558,13 +612,16 @@ rpl::producer<QImage> PeerUserpicImageValue(
 		peer->session().changes().peerFlagsValue(
 			peer,
 			PeerUpdate::Flag::Photo
-		) | rpl::start_with_next(state->push, result);
+		) | rpl::on_next(state->push, result);
 		return result;
 	};
 }
 
 const AllowedReactions &PeerAllowedReactions(not_null<PeerData*> peer) {
-	if (const auto chat = peer->asChat()) {
+	if (peer->isSecretChat()) {
+		static const auto result = AllowedReactions();
+		return result;
+	} else if (const auto chat = peer->asChat()) {
 		return chat->allowedReactions();
 	} else if (const auto channel = peer->asChannel()) {
 		return channel->allowedReactions();

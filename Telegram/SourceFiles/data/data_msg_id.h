@@ -8,8 +8,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/qt/qt_compare.h"
+#include "core/credits_amount.h"
 #include "data/data_peer_id.h"
 #include "ui/text/text_entity.h"
+
+#include <memory>
+
+#ifdef _DEBUG
+#include <QtCore/QDebug>
+#endif // _DEBUG
+
+namespace Iv {
+struct RichQuote;
+} // namespace Iv
 
 struct MsgId {
 	constexpr MsgId() noexcept = default;
@@ -80,6 +91,7 @@ constexpr auto EndStoryMsgId = MsgId(StartStoryMsgId.bare + StoryMsgIds);
 constexpr auto ServerMaxMsgId = MsgId(1LL << 56);
 constexpr auto ScheduledMaxMsgId = MsgId(ServerMaxMsgId + (1LL << 32));
 constexpr auto ShortcutMaxMsgId = MsgId(ScheduledMaxMsgId + (1LL << 32));
+constexpr auto WelcomeMaxMsgId = MsgId(ShortcutMaxMsgId + (1LL << 32));
 constexpr auto ShowAtUnreadMsgId = MsgId(0);
 
 constexpr auto SpecialMsgIdShift = EndStoryMsgId.bare;
@@ -107,7 +119,7 @@ static_assert(-(SpecialMsgIdShift + 0xFF) > ServerMaxMsgId);
 	return MsgId(StartClientMsgId.bare + index);
 }
 
-[[nodiscrd]] constexpr inline bool IsStoryMsgId(MsgId id) noexcept {
+[[nodiscard]] constexpr inline bool IsStoryMsgId(MsgId id) noexcept {
 	return (id >= StartStoryMsgId && id < EndStoryMsgId);
 }
 [[nodiscard]] constexpr inline StoryId StoryIdFromMsgId(MsgId id) noexcept {
@@ -172,6 +184,24 @@ inline QDebug operator<<(QDebug debug, const FullMsgId &fullMsgId) {
 
 Q_DECLARE_METATYPE(FullMsgId);
 
+struct MessageHighlightId {
+	TextWithEntities quote;
+	int quoteOffset = 0;
+	int todoItemId = 0;
+	QByteArray pollOption;
+	std::shared_ptr<const Iv::RichQuote> richQuote;
+
+	[[nodiscard]] bool empty() const {
+		return quote.empty()
+			&& !todoItemId
+			&& pollOption.isEmpty()
+			&& !richQuote;
+	}
+	[[nodiscard]] friend inline bool operator==(
+		const MessageHighlightId &a,
+		const MessageHighlightId &b) = default;
+};
+
 struct FullReplyTo {
 	FullMsgId messageId;
 	TextWithEntities quote;
@@ -179,7 +209,13 @@ struct FullReplyTo {
 	MsgId topicRootId = 0;
 	PeerId monoforumPeerId = 0;
 	int quoteOffset = 0;
+	int todoItemId = 0;
+	QByteArray pollOption;
+	std::shared_ptr<const Iv::RichQuote> richQuote;
 
+	[[nodiscard]] MessageHighlightId highlight() const {
+		return { quote, quoteOffset, todoItemId, pollOption, richQuote };
+	}
 	[[nodiscard]] bool replying() const {
 		return messageId || (storyId && storyId.peer);
 	}
@@ -190,12 +226,13 @@ struct FullReplyTo {
 	friend inline bool operator==(FullReplyTo, FullReplyTo) = default;
 };
 
-struct SuggestPostOptions {
+struct SuggestOptions {
 	uint32 exists : 1 = 0;
 	uint32 priceWhole : 31 = 0;
 	uint32 priceNano : 31 = 0;
 	uint32 ton : 1 = 0;
 	TimeId date = 0;
+	TimeId offerDuration = 0;
 
 	[[nodiscard]] CreditsAmount price() const {
 		return CreditsAmount(
@@ -209,11 +246,11 @@ struct SuggestPostOptions {
 	}
 
 	friend inline auto operator<=>(
-		SuggestPostOptions,
-		SuggestPostOptions) = default;
+		SuggestOptions,
+		SuggestOptions) = default;
 	friend inline bool operator==(
-		SuggestPostOptions,
-		SuggestPostOptions) = default;
+		SuggestOptions,
+		SuggestOptions) = default;
 };
 
 struct GlobalMsgId {
@@ -244,7 +281,7 @@ struct hash<MsgId> : private hash<int64> {
 template <>
 struct hash<FullStoryId> {
 	size_t operator()(FullStoryId value) const {
-		return QtPrivate::QHashCombine().operator()(
+		return qHashMulti(
 			std::hash<BareId>()(value.peer.value),
 			value.story);
 	}
@@ -253,7 +290,7 @@ struct hash<FullStoryId> {
 template <>
 struct hash<FullMsgId> {
 	size_t operator()(FullMsgId value) const {
-		return QtPrivate::QHashCombine().operator()(
+		return qHashMulti(
 			std::hash<BareId>()(value.peer.value),
 			value.msg.bare);
 	}

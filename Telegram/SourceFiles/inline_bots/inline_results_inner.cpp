@@ -9,34 +9,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_common.h"
 #include "chat_helpers/gifs_list_widget.h" // ChatHelpers::AddGifAction
-#include "menu/menu_send.h" // SendMenu::FillSendMenu
 #include "core/click_handler_types.h"
-#include "data/data_document.h"
-#include "data/data_file_origin.h"
-#include "data/data_user.h"
 #include "data/data_changes.h"
 #include "data/data_chat_participant_status.h"
+#include "data/data_document.h"
+#include "data/data_file_origin.h"
 #include "data/data_session.h"
-#include "inline_bots/bot_attach_web_view.h"
-#include "inline_bots/inline_bot_result.h"
-#include "inline_bots/inline_bot_layout_item.h"
-#include "lang/lang_keys.h"
-#include "layout/layout_position.h"
-#include "mainwindow.h"
-#include "main/main_session.h"
-#include "window/window_session_controller.h"
-#include "ui/text/text_utilities.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/effects/path_shift_gradient.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
+#include "data/data_user.h"
 #include "history/view/history_view_cursor_state.h"
 #include "history/history.h"
-#include "styles/style_chat_helpers.h"
-#include "styles/style_menu_icons.h"
+#include "inline_bots/bot_attach_web_view.h"
+#include "inline_bots/inline_bot_layout_item.h"
+#include "inline_bots/inline_bot_result.h"
+#include "lang/lang_keys.h"
+#include "layout/layout_position.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
+#include "menu/menu_send.h" // SendMenu::FillSendMenu
+#include "ui/effects/path_shift_gradient.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/ui_utility.h"
+#include "window/window_session_controller.h"
 
+#include "styles/style_chat_helpers.h"
+
+#include <QtGui/QPainter>
 #include <QtWidgets/QApplication>
 
 namespace InlineBots {
@@ -66,12 +65,12 @@ Inner::Inner(
 	setAttribute(Qt::WA_OpaquePaintEvent);
 
 	_controller->session().downloaderTaskFinished(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updateInlineItems();
 	}, lifetime());
 
 	controller->gifPauseLevelChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (!_controller->isGifPausedAtLeastFor(
 				Window::GifPauseReason::InlineResults)) {
 			updateInlineItems();
@@ -82,7 +81,7 @@ Inner::Inner(
 		Data::PeerUpdate::Flag::Rights
 	) | rpl::filter([=](const Data::PeerUpdate &update) {
 		return (update.peer.get() == _inlineQueryPeer);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		auto isRestricted = (_restrictedLabel != nullptr);
 		if (isRestricted != isRestrictedView()) {
 			auto h = countHeight();
@@ -91,7 +90,7 @@ Inner::Inner(
 	}, lifetime());
 
 	sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		_mosaic.setFullWidth(s.width());
 	}, lifetime());
 
@@ -105,6 +104,10 @@ void Inner::visibleTopBottomUpdated(
 	if (_visibleTop != visibleTop) {
 		_visibleTop = visibleTop;
 		_lastScrolledAt = crl::now();
+		if (_selected >= 0) {
+			Ui::Tooltip::Hide();
+			updateSelected();
+		}
 		update();
 	}
 }
@@ -125,12 +128,18 @@ void Inner::checkRestrictedPeer() {
 			_restrictedLabel.create(
 				this,
 				rpl::single(error.boostsToLift
-					? Ui::Text::Link(error.text)
+					? tr::link(error.text)
 					: TextWithEntities{ error.text }),
 				st::stickersRestrictedLabel);
-			const auto lifting = error.boostsToLift;
 			_restrictedLabel->setClickHandlerFilter([=](auto...) {
-				window->resolveBoostState(peer->asChannel(), lifting);
+				const auto now = Data::RestrictionError(
+					peer,
+					ChatRestriction::SendInline);
+				if (now.boostsToLift) {
+					window->resolveBoostState(
+						peer->asChannel(),
+						now.boostsToLift);
+				}
 				return false;
 			});
 			_restrictedLabel->show();
@@ -187,10 +196,17 @@ int Inner::countHeight() {
 }
 
 QString Inner::tooltipText() const {
-	if (const auto lnk = ClickHandler::getActive()) {
-		return lnk->tooltip();
+	const auto link = ClickHandler::getActive();
+	if (!link) {
+		return {};
 	}
-	return QString();
+	const auto text = link->tooltip();
+	if (!_gallery || !text.isEmpty()) {
+		return text;
+	}
+	const auto item = _mosaic.maybeItemAt(_selected);
+	const auto result = item ? item->getResult() : nullptr;
+	return result ? result->photoTooltip() : QString();
 }
 
 QPoint Inner::tooltipPos() const {
@@ -212,7 +228,7 @@ void Inner::resizeEvent(QResizeEvent *e) {
 }
 
 void Inner::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 	QRect r = e ? e->rect() : rect();
 	if (r != rect()) {
 		p.setClipRect(r);
@@ -222,7 +238,7 @@ void Inner::paintEvent(QPaintEvent *e) {
 	paintInlineItems(p, r);
 }
 
-void Inner::paintInlineItems(Painter &p, const QRect &r) {
+void Inner::paintInlineItems(QPainter &p, const QRect &r) {
 	if (_restrictedLabel) {
 		return;
 	}
@@ -254,10 +270,11 @@ void Inner::mousePressEvent(QMouseEvent *e) {
 	if (e->button() != Qt::LeftButton) {
 		return;
 	}
-	_lastMousePos = e->globalPos();
+	_lastMousePos = e->globalPosition().toPoint();
 	updateSelected();
 
 	_pressed = _selected;
+	Ui::Tooltip::Hide();
 	ClickHandler::pressed();
 	_previewTimer.callOnce(QApplication::startDragTime());
 }
@@ -273,7 +290,7 @@ void Inner::mouseReleaseEvent(QMouseEvent *e) {
 		return;
 	}
 
-	_lastMousePos = e->globalPos();
+	_lastMousePos = e->globalPosition().toPoint();
 	updateSelected();
 
 	if (_selected < 0 || _selected != pressed || !activated) {
@@ -342,13 +359,12 @@ void Inner::selectInlineResult(
 }
 
 void Inner::mouseMoveEvent(QMouseEvent *e) {
-	_lastMousePos = e->globalPos();
+	_lastMousePos = e->globalPosition().toPoint();
 	updateSelected();
 }
 
 void Inner::leaveEventHook(QEvent *e) {
 	clearSelection();
-	Ui::Tooltip::Hide();
 }
 
 void Inner::leaveToChildEvent(QEvent *e, QWidget *child) {
@@ -417,6 +433,7 @@ void Inner::contextMenuEvent(QContextMenuEvent *e) {
 
 void Inner::clearSelection() {
 	if (_selected >= 0) {
+		Ui::Tooltip::Hide();
 		ClickHandler::clearActive(_mosaic.itemAt(_selected));
 		setCursor(style::cur_default);
 	}
@@ -437,10 +454,14 @@ void Inner::clearHeavyData() {
 
 void Inner::inlineBotChanged() {
 	refreshInlineRows(nullptr, nullptr, nullptr, true);
+	checkRestrictedPeer();
 }
 
 void Inner::clearInlineRows(bool resultsDeleted) {
 	if (resultsDeleted) {
+		if (_selected >= 0) {
+			Ui::Tooltip::Hide();
+		}
 		_selected = _pressed = -1;
 	} else {
 		clearSelection();
@@ -455,7 +476,8 @@ ItemBase *Inner::layoutPrepareInlineResult(std::shared_ptr<Result> result) {
 		if (auto layout = ItemBase::createLayout(
 				this,
 				std::move(result),
-				_inlineWithThumb)) {
+				_inlineWithThumb,
+				_gallery)) {
 			it = _inlineLayouts.emplace(raw, std::move(layout)).first;
 			it->second->initDimensions();
 		} else {
@@ -513,7 +535,6 @@ void Inner::refreshSwitchPmButton(const CacheEntry *entry) {
 		if (!_switchPmButton) {
 			_switchPmButton.create(this, nullptr, st::switchPmButton);
 			_switchPmButton->show();
-			_switchPmButton->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 			_switchPmButton->addClickHandler([=] { switchPm(); });
 		}
 		_switchPmButton->setText(rpl::single(entry->switchPmText));
@@ -556,6 +577,8 @@ int Inner::refreshInlineRows(PeerData *queryPeer, UserData *bot, const CacheEntr
 
 	Assert(_inlineBot != 0);
 
+	_gallery = entry->gallery;
+
 	const auto count = int(entry->results.size());
 	const auto from = validateExistingInlineRows(entry->results);
 	auto added = 0;
@@ -570,7 +593,16 @@ int Inner::refreshInlineRows(PeerData *queryPeer, UserData *bot, const CacheEntr
 			return item != nullptr;
 		}) | ranges::to<std::vector<not_null<ItemBase*>>>;
 
-		_mosaic.addItems(resultItems);
+		auto pending = std::vector<not_null<ItemBase*>>();
+		for (const auto &item : resultItems) {
+			if (item->isFullLine()) {
+				_mosaic.addItems(base::take(pending));
+				_mosaic.addItems({ item });
+			} else {
+				pending.push_back(item);
+			}
+		}
+		_mosaic.addItems(pending);
 		added = resultItems.size();
 		preloadImages();
 	}
@@ -681,7 +713,7 @@ void Inner::updateSelected() {
 		setCursor(link ? style::cur_pointer : style::cur_default);
 		Ui::Tooltip::Hide();
 	}
-	if (link) {
+	if (link && _pressed < 0 && !_previewShown) {
 		Ui::Tooltip::Show(1000, this);
 	}
 }
@@ -736,8 +768,8 @@ void Inner::switchPm() {
 		});
 	} else {
 		_inlineBot->botInfo->startToken = _switchPmStartToken;
-		_inlineBot->botInfo->inlineReturnTo
-			= _controller->dialogsEntryStateCurrent();
+		_inlineBot->botInfo->setInlineReturnTo(
+			_controller->dialogsEntryStateCurrent());
 		_controller->showPeerHistory(
 			_inlineBot,
 			Window::SectionShow::Way::ClearStack,

@@ -7,16 +7,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/boxes/calendar_box.h"
 
+#include "base/flat_map.h"
+#include "base/flat_set.h"
+#include "lang/lang_keys.h"
+#include "ui/chat/chat_style.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/layers/generic_box.h"
+#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/scroll_area.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/chat/chat_style.h"
-#include "ui/ui_utility.h"
-#include "ui/painter.h"
+#include "ui/widgets/vertical_drum_picker.h"
 #include "ui/cached_round_corners.h"
-#include "lang/lang_keys.h"
+#include "ui/dynamic_image.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_calendar_box.h"
 #include "styles/style_chat.h"
+#include "styles/style_layers.h"
+#include "styles/style_settings.h"
 
 #include <QtCore/QLocale>
 
@@ -24,6 +35,8 @@ namespace Ui {
 namespace {
 
 constexpr auto kDaysInWeek = 7;
+constexpr auto kThumbnailsPerPaint = 4;
+constexpr auto kKeepMonthsAround = 2;
 constexpr auto kTooltipDelay = crl::time(1000);
 constexpr auto kJumpDelay = 2 * crl::time(1000);
 
@@ -32,19 +45,169 @@ constexpr auto kJumpDelay = 2 * crl::time(1000);
 	return (kDaysInWeek + date.dayOfWeek() - firstDayOfWeek) % kDaysInWeek;
 }
 
+// The month titles the view, even where months are lowercase.
+[[nodiscard]] QString MonthTitle(QDate month) {
+	return Text::Capitalized(
+		langMonthOfYearFull(month.month(), month.year()));
+}
+
+void FillMonthYearPicker(
+		not_null<GenericBox*> box,
+		QDate current,
+		QDate minDate,
+		QDate maxDate,
+		const style::CalendarSizes &st,
+		Fn<void(QDate)> done) {
+	box->setWidth(st::boxWideWidth);
+	const auto content = box->addRow(
+		object_ptr<FixedHeightWidget>(box, st::settingsWorkingHoursPicker));
+
+	const auto font = st::boxTextFont;
+	const auto itemHeight = st::settingsWorkingHoursPickerItemHeight;
+	const auto picker = [=](
+			int count,
+			int startIndex,
+			Fn<void(QPainter&, QRectF, int)> paint) {
+		const auto result = CreateChild<VerticalDrumPicker>(
+			content,
+			VerticalDrumPicker::DefaultPaintCallback(
+				font,
+				itemHeight,
+				paint),
+			count,
+			itemHeight,
+			startIndex);
+		result->show();
+		return result;
+	};
+
+	const auto effectiveMaxDate = maxDate.isValid()
+		? maxDate
+		: QDate::currentDate().addDays(365);
+	const auto minYear = minDate.isValid() ? minDate.year() : 2013;
+	const auto maxYear = effectiveMaxDate.year();
+	const auto yearsCount = maxYear - minYear + 1;
+	const auto yearsStartIndex = current.year() - minYear;
+	const auto yearsPaint = [=](QPainter &p, QRectF rect, int index) {
+		p.drawText(rect, QString::number(minYear + index), style::al_center);
+	};
+	const auto years = picker(yearsCount, yearsStartIndex, yearsPaint);
+
+	const auto monthsRange = [=](int year) {
+		auto minMonth = 1;
+		auto maxMonth = 12;
+		if (minDate.isValid() && minDate.year() == year) {
+			minMonth = minDate.month();
+		}
+		if (maxDate.isValid() && maxDate.year() == year) {
+			maxMonth = maxDate.month();
+		}
+		return std::make_pair(minMonth, maxMonth);
+	};
+
+	struct State {
+		base::unique_qptr<VerticalDrumPicker> months;
+		int currentMinMonth = 0;
+		int currentMaxMonth = 0;
+	};
+	const auto state = box->lifetime().make_state<State>();
+
+	const auto [minMonth, maxMonth] = monthsRange(current.year());
+	const auto monthsCount = maxMonth - minMonth + 1;
+	const auto monthsStartIndex = current.month() - minMonth;
+	const auto monthsPaint = [=, minMonth = minMonth](
+			QPainter &p,
+			QRectF rect,
+			int index) {
+		p.drawText(
+			rect,
+			Lang::Month(minMonth + index)(tr::now),
+			style::al_center);
+	};
+	state->months = base::unique_qptr<VerticalDrumPicker>(
+			picker(monthsCount, monthsStartIndex, monthsPaint));
+	state->currentMinMonth = minMonth;
+	state->currentMaxMonth = maxMonth;
+
+	years->value(
+	) | rpl::skip(1) | rpl::on_next([=](int yearIndex) {
+		const auto year = minYear + yearIndex;
+		const auto [newMinMonth, newMaxMonth] = monthsRange(year);
+
+		if (newMinMonth != state->currentMinMonth
+			|| newMaxMonth != state->currentMaxMonth) {
+			const auto newMonthsCount = newMaxMonth - newMinMonth + 1;
+			const auto oldMonth = state->currentMinMonth
+				+ state->months->index();
+			const auto clampedMonth = std::clamp(
+				oldMonth - newMinMonth,
+				0,
+				newMonthsCount - 1);
+			const auto newMonthsPaint = [=, minMonth = newMinMonth](
+					QPainter &p,
+					QRectF rect,
+					int index) {
+				p.drawText(
+					rect,
+					Lang::Month(minMonth + index)(tr::now),
+					style::al_center);
+			};
+			state->months = base::unique_qptr<VerticalDrumPicker>(
+					picker(newMonthsCount, clampedMonth, newMonthsPaint));
+			state->currentMinMonth = newMinMonth;
+			state->currentMaxMonth = newMaxMonth;
+			const auto s = content->size();
+			if (s.isValid()) {
+				const auto half = s.width() / 2;
+				state->months->setGeometry(0, 0, half, s.height());
+			}
+		}
+	}, box->lifetime());
+
+	content->sizeValue(
+	) | rpl::on_next([=](QSize s) {
+		const auto half = s.width() / 2;
+		state->months->setGeometry(0, 0, half, s.height());
+		years->setGeometry(half, 0, half, s.height());
+	}, content->lifetime());
+
+	content->paintRequest(
+	) | rpl::on_next([=](const QRect &r) {
+		auto p = QPainter(content);
+		p.fillRect(r, Qt::transparent);
+		const auto lineRect = QRect(
+			0,
+			content->height() / 2,
+			content->width(),
+			st::defaultInputField.borderActive);
+		p.fillRect(
+			lineRect.translated(0, itemHeight / 2),
+			st::activeLineFg);
+		p.fillRect(
+			lineRect.translated(0, -itemHeight / 2),
+			st::activeLineFg);
+	}, content->lifetime());
+
+	box->addButton(tr::lng_gift_menu_show(), [=] {
+		const auto year = minYear + years->index();
+		const auto [minMonth, maxMonth] = monthsRange(year);
+		const auto month = minMonth + state->months->index();
+		done(QDate(year, month, 1));
+		box->closeBox();
+	});
+	box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
+}
+
 } // namespace
 
 class CalendarBox::Context {
 public:
-	Context(QDate month, QDate highlighted);
+	Context(QDate month, QDate highlighted, QDate min, QDate max);
 
 	void setAllowsSelection(bool allowsSelection);
 	[[nodiscard]] bool allowsSelection() const {
 		return _allowsSelection;
 	}
-
-	void setMinDate(QDate date);
-	void setMaxDate(QDate date);
 
 	[[nodiscard]] int minDayIndex() const {
 		return _minDayIndex;
@@ -141,24 +304,20 @@ private:
 
 };
 
-CalendarBox::Context::Context(QDate month, QDate highlighted)
+CalendarBox::Context::Context(
+	QDate month,
+	QDate highlighted,
+	QDate min,
+	QDate max)
 : _firstDayOfWeek(static_cast<int>(QLocale().firstDayOfWeek())) // 1..7
+, _min(min)
+, _max(max)
 , _highlighted(highlighted) {
 	showMonth(month);
 }
 
 void CalendarBox::Context::setAllowsSelection(bool allows) {
 	_allowsSelection = allows;
-}
-
-void CalendarBox::Context::setMinDate(QDate date) {
-	_min = date;
-	applyMonth(_month.current(), true);
-}
-
-void CalendarBox::Context::setMaxDate(QDate date) {
-	_max = date;
-	applyMonth(_month.current(), true);
 }
 
 void CalendarBox::Context::showMonth(QDate month) {
@@ -179,8 +338,12 @@ void CalendarBox::Context::applyMonth(const QDate &month, bool forced) {
 	_daysShift = DaysShiftForMonth(month, _min, _firstDayOfWeek);
 	_rowsCount = RowsCountForMonth(month, _min, _max, _firstDayOfWeek);
 	_highlightedIndex = month.daysTo(_highlighted);
-	_minDayIndex = _min.isNull() ? INT_MIN : month.daysTo(_min);
-	_maxDayIndex = _max.isNull() ? INT_MAX : month.daysTo(_max);
+	_minDayIndex = _min.isNull()
+		? std::numeric_limits<int>::min()
+		: month.daysTo(_min);
+	_maxDayIndex = _max.isNull()
+		? std::numeric_limits<int>::max()
+		: month.daysTo(_max);
 	const auto shift = was.isNull() ? 0 : month.daysTo(was);
 	auto updated = false;
 	const auto update = [&](const QDate &date, int &index) {
@@ -371,10 +534,13 @@ public:
 		QWidget *parent,
 		not_null<Context*> context,
 		const style::CalendarSizes &st,
-		const style::CalendarColors &styleColors);
+		const style::CalendarColors &styleColors,
+		Fn<void(QDate, CalendarImageSetter)> dynamicImageForDate);
 
 	[[nodiscard]] int countMaxHeight() const;
 	void setDateChosenCallback(Fn<void(QDate)> callback);
+	void setDynamicImage(QDate date, std::shared_ptr<DynamicImage> image);
+	void setRequireImage(bool require);
 
 	~Inner();
 
@@ -388,6 +554,8 @@ private:
 	void monthChanged(QDate month);
 	void setSelected(int selected);
 	void setPressed(int pressed);
+	void loadDynamicImages();
+	void releaseDistantImages();
 
 	int rowsLeft() const;
 	int rowsTop() const;
@@ -398,12 +566,31 @@ private:
 	const style::CalendarColors &_styleColors;
 	const not_null<Context*> _context;
 	bool _twoPressSelectionStarted = false;
+	bool _requireImage = false;
+	Fn<void(QDate, CalendarImageSetter)> _dynamicImageForDate;
+
+	struct DynamicImageState {
+		std::shared_ptr<DynamicImage> image;
+		bool subscribed = false;
+		bool animationFinished = false;
+		anim::value animation;
+		crl::time animationStart = 0;
+
+		[[nodiscard]] bool animating() const {
+			return animationStart > 0;
+		}
+	};
 
 	std::map<int, std::unique_ptr<RippleAnimation>> _ripples;
+	base::flat_map<QDate, DynamicImageState> _dynamicImageStates;
+	base::flat_set<QDate> _requestedMonths;
+	bool _thumbnailsLoadPending = false;
+	Ui::Animations::Basic _animation;
 
 	Fn<void(QDate)> _dateChosenCallback;
 
-	static constexpr auto kEmptySelection = INT_MIN / 2;
+	static constexpr auto kEmptySelection
+		= std::numeric_limits<int>::min() / 2;
 	int _selected = kEmptySelection;
 	int _pressed = kEmptySelection;
 	bool _pointerCursor = false;
@@ -443,8 +630,8 @@ CalendarBox::FloatingDate::FloatingDate(
 		HistoryServiceMsgRadius(),
 		st::roundedBg)) {
 	_context->monthValue(
-	) | rpl::start_with_next([=](QDate month) {
-		_text = langMonthOfYearFull(month.month(), month.year());
+	) | rpl::on_next([=](QDate month) {
+		_text = MonthTitle(month);
 		const auto width = st::msgServiceFont->width(_text);
 		const auto rect = QRect(0, 0, width, st::msgServiceFont->height);
 		_widget.resize(rect.marginsAdded(st::msgServicePadding).size());
@@ -452,7 +639,7 @@ CalendarBox::FloatingDate::FloatingDate(
 	}, _widget.lifetime());
 
 	_widget.paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		paint();
 	}, _widget.lifetime());
 
@@ -489,20 +676,43 @@ CalendarBox::Inner::Inner(
 	QWidget *parent,
 	not_null<Context*> context,
 	const style::CalendarSizes &st,
-	const style::CalendarColors &styleColors)
+	const style::CalendarColors &styleColors,
+	Fn<void(QDate, CalendarImageSetter)> dynamicImageForDate)
 : RpWidget(parent)
 , _st(st)
 , _styleColors(styleColors)
-, _context(context) {
+, _context(context)
+, _dynamicImageForDate(std::move(dynamicImageForDate))
+, _animation([=](crl::time now) {
+	auto animating = false;
+	for (auto &[date, state] : _dynamicImageStates) {
+		if (!state.animating()) {
+			continue;
+		}
+		const auto dt = std::clamp(
+			(now - state.animationStart) / float64(st::fadeWrapDuration),
+			0.,
+			1.);
+		state.animation.update(dt, anim::easeOutCubic);
+		if (dt >= 1.) {
+			state.animationStart = 0;
+			state.animationFinished = true;
+		} else {
+			animating = true;
+		}
+	}
+	update();
+	return animating;
+}) {
 	setMouseTracking(true);
 
 	context->monthValue(
-	) | rpl::start_with_next([=](QDate month) {
+	) | rpl::on_next([=](QDate month) {
 		monthChanged(month);
 	}, lifetime());
 
 	context->selectionUpdates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		update();
 	}, lifetime());
 }
@@ -510,9 +720,60 @@ CalendarBox::Inner::Inner(
 void CalendarBox::Inner::monthChanged(QDate month) {
 	setSelected(kEmptySelection);
 	_ripples.clear();
+	releaseDistantImages();
+	loadDynamicImages();
 	resizeToCurrent();
 	update();
 	SendSynteticMouseEvent(this, QEvent::MouseMove, Qt::NoButton);
+}
+
+void CalendarBox::Inner::loadDynamicImages() {
+	if (!_dynamicImageForDate) {
+		return;
+	}
+	const auto currentMonth = _context->month();
+	for (const auto shift : { 0, -1, 1 }) {
+		const auto month = currentMonth.addMonths(shift);
+		const auto first = currentMonth.daysTo(month);
+		const auto last = first + month.daysInMonth() - 1;
+		if (last < _context->minDayIndex()
+			|| first > _context->maxDayIndex()) {
+			continue;
+		} else if (!_requestedMonths.emplace(month).second) {
+			continue;
+		}
+		_dynamicImageForDate(
+			month,
+			crl::guard(this, [=](
+					QDate imageDate,
+					std::shared_ptr<DynamicImage> image) {
+				setDynamicImage(imageDate, std::move(image));
+			}));
+	}
+}
+
+void CalendarBox::Inner::releaseDistantImages() {
+	const auto current = _context->month();
+	const auto from = current.addMonths(-kKeepMonthsAround);
+	const auto till = current.addMonths(kKeepMonthsAround + 1);
+	const auto release = [](auto from, auto till) {
+		for (auto i = from; i != till; ++i) {
+			if (i->second.subscribed) {
+				i->second.image->subscribeToUpdates(nullptr);
+			}
+		}
+	};
+	auto outdated = _dynamicImageStates.lower_bound(from);
+	release(begin(_dynamicImageStates), outdated);
+	_dynamicImageStates.erase(begin(_dynamicImageStates), outdated);
+	outdated = _dynamicImageStates.lower_bound(till);
+	release(outdated, end(_dynamicImageStates));
+	_dynamicImageStates.erase(outdated, end(_dynamicImageStates));
+
+	auto months = ranges::lower_bound(_requestedMonths, from);
+	_requestedMonths.erase(begin(_requestedMonths), months);
+	months = ranges::lower_bound(_requestedMonths, till);
+	_requestedMonths.erase(months, end(_requestedMonths));
 }
 
 void CalendarBox::Inner::resizeToCurrent() {
@@ -525,7 +786,11 @@ void CalendarBox::Inner::paintEvent(QPaintEvent *e) {
 
 	auto clip = e->rect();
 
+	_thumbnailsLoadPending = false;
 	paintRows(p, clip);
+	if (_thumbnailsLoadPending) {
+		update();
+	}
 }
 
 int CalendarBox::Inner::rowsLeft() const {
@@ -558,6 +823,21 @@ void CalendarBox::Inner::paintRows(QPainter &p, QRect clip) {
 	index += fromRow * kDaysInWeek;
 	const auto innerSkipLeft = (_st.cellSize.width() - _st.cellInner) / 2;
 	const auto innerSkipTop = (_st.cellSize.height() - _st.cellInner) / 2;
+	auto started = 0;
+	const auto subscribed = [&](DynamicImageState &state) {
+		if (state.subscribed) {
+			return true;
+		} else if (started == kThumbnailsPerPaint) {
+			_thumbnailsLoadPending = true;
+			return false;
+		}
+		++started;
+		state.subscribed = true;
+		state.image->subscribeToUpdates(crl::guard(this, [=] {
+			update();
+		}));
+		return true;
+	};
 	for (auto row = fromRow; row != tillRow; ++row, y += rowHeight) {
 		auto x = rowsLeft();
 		const auto fromIndex = index;
@@ -591,6 +871,49 @@ void CalendarBox::Inner::paintRows(QPainter &p, QRect clip) {
 			const auto enabled = _context->isEnabled(index);
 			const auto innerLeft = x + innerSkipLeft;
 			const auto innerTop = y + innerSkipTop;
+			const auto date = _context->dateFromIndex(index);
+			auto dynamicImageProgress = -1.;
+			if (const auto it = _dynamicImageStates.find(date);
+					it != end(_dynamicImageStates)) {
+				auto &state = it->second;
+				if (state.image && subscribed(state)) {
+					if (!state.animating() && !state.animationFinished) {
+						state.animation = anim::value(0., 1.);
+						state.animationStart = crl::now();
+						if (!_animation.animating()) {
+							_animation.start();
+						}
+					}
+					auto image = state.image->image(_st.cellInner);
+					if (!image.isNull()) {
+						const auto opacity = grayedOut ? 0.5 : 1.;
+						const auto shown = state.animating()
+							? state.animation.current()
+							: 1.;
+						dynamicImageProgress = shown;
+						if (shown > 0.) {
+							auto hq = PainterHighQualityEnabler(p);
+							const auto imgRect = QRectF(myrtlrect(
+								innerLeft,
+								innerTop,
+								_st.cellInner,
+								_st.cellInner));
+							const auto side = _st.cellInner * shown;
+							const auto revealRect = QRectF(
+								imgRect.center()
+									- QPointF(side / 2., side / 2.),
+								QSizeF(side, side));
+							p.setOpacity(opacity);
+							p.drawImage(revealRect, image);
+							p.setPen(Qt::NoPen);
+							p.setBrush(st::songCoverOverlayFg);
+							p.drawEllipse(revealRect);
+							p.setBrush(Qt::NoBrush);
+							p.setOpacity(1.);
+						}
+					}
+				}
+			}
 			if (highlighted) {
 				auto hq = PainterHighQualityEnabler(p);
 				p.setPen(Qt::NoPen);
@@ -600,7 +923,9 @@ void CalendarBox::Inner::paintRows(QPainter &p, QRect clip) {
 			}
 			const auto it = _ripples.find(index);
 			if (it != _ripples.cend() && !selectionMode) {
-				const auto colorOverride = (!highlighted
+				const auto colorOverride = ((dynamicImageProgress != -1)
+					? st::shadowFg
+					: !highlighted
 					? _styleColors.rippleColor
 					: grayedOut
 					? _styleColors.rippleGrayedOutColor
@@ -621,13 +946,38 @@ void CalendarBox::Inner::paintRows(QPainter &p, QRect clip) {
 					? _styleColors.dayTextGrayedOutColor
 					: _styleColors.dayTextColor)
 				: st::windowSubTextFg);
-			p.drawText(rect, _context->labelFromIndex(index), style::al_center);
+			if (dynamicImageProgress != -1) {
+				const auto label = _context->labelFromIndex(index);
+				p.setFont(st::calendarDaysFontOver);
+				p.drawText(rect, label, style::al_center);
+				const auto side = _st.cellInner * dynamicImageProgress;
+				if (side > 0.) {
+					const auto center = QRectF(myrtlrect(
+						innerLeft,
+						innerTop,
+						_st.cellInner,
+						_st.cellInner)).center();
+					auto path = QPainterPath();
+					path.addEllipse(center, side / 2., side / 2.);
+					p.save();
+					p.setClipPath(path);
+					p.setPen(st::activeButtonFg);
+					p.drawText(rect, label, style::al_center);
+					p.restore();
+				}
+				p.setFont(st::calendarDaysFont);
+			} else {
+				p.drawText(
+					rect,
+					_context->labelFromIndex(index),
+					style::al_center);
+			}
 		}
 	}
 }
 
 void CalendarBox::Inner::mouseMoveEvent(QMouseEvent *e) {
-	const auto globalPosition = e->globalPos();
+	const auto globalPosition = e->globalPosition().toPoint();
 	_mouseMoved = (_lastGlobalPosition != globalPosition);
 	_lastGlobalPosition = globalPosition;
 
@@ -665,6 +1015,13 @@ void CalendarBox::Inner::mouseMoveEvent(QMouseEvent *e) {
 void CalendarBox::Inner::setSelected(int selected) {
 	if (selected != kEmptySelection && !_context->isEnabled(selected)) {
 		selected = kEmptySelection;
+	}
+	if (selected != kEmptySelection && _requireImage) {
+		const auto date = _context->dateFromIndex(selected);
+		const auto it = _dynamicImageStates.find(date);
+		if (it == end(_dynamicImageStates) || !it->second.image) {
+			selected = kEmptySelection;
+		}
 	}
 	_selected = selected;
 	const auto pointer = (_selected != kEmptySelection);
@@ -753,9 +1110,31 @@ void CalendarBox::Inner::setDateChosenCallback(Fn<void(QDate)> callback) {
 	_dateChosenCallback = std::move(callback);
 }
 
+void CalendarBox::Inner::setDynamicImage(
+		QDate date,
+		std::shared_ptr<DynamicImage> image) {
+	if (!image) {
+		if (_dynamicImageStates.remove(date)) {
+			update();
+		}
+		return;
+	}
+	auto &state = _dynamicImageStates[date];
+	if (state.image == image) {
+		return;
+	}
+	state.image = std::move(image);
+	state.subscribed = false;
+	update();
+}
+
+void CalendarBox::Inner::setRequireImage(bool require) {
+	_requireImage = require;
+}
+
 CalendarBox::Inner::~Inner() = default;
 
-class CalendarBox::Title final : public RpWidget {
+class CalendarBox::Title final : public AbstractButton {
 public:
 	Title(
 		QWidget *parent,
@@ -769,7 +1148,7 @@ protected:
 private:
 	void setTextFromMonth(QDate month);
 	void setText(QString text);
-	void paintDayNames(Painter &p, QRect clip);
+	void paintDayNames(QPainter &p, QRect clip);
 
 	const style::CalendarSizes &_st;
 	const style::CalendarColors &_styleColors;
@@ -786,7 +1165,7 @@ CalendarBox::Title::Title(
 	not_null<Context*> context,
 	const style::CalendarSizes &st,
 	const style::CalendarColors &styleColors)
-: RpWidget(parent)
+: AbstractButton(parent)
 , _st(st)
 , _styleColors(styleColors)
 , _context(context) {
@@ -796,27 +1175,32 @@ CalendarBox::Title::Title(
 	_context->monthValue(
 	) | rpl::filter([=] {
 		return !_context->selectionMode();
-	}) | rpl::start_with_next([=](QDate date) {
+	}) | rpl::on_next([=](QDate date) {
 		setTextFromMonth(date);
 	}, lifetime());
 
 	_context->selectionUpdates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (!_context->selectionMode()) {
 			setTextFromMonth(_context->month());
-		} else if (!_context->selectedMin()) {
-			setText(tr::lng_calendar_select_days(tr::now));
+			setAttribute(Qt::WA_TransparentForMouseEvents, false);
 		} else {
-			setText(tr::lng_calendar_days(
-				tr::now,
-				lt_count,
-				(1 + *_context->selectedMax() - *_context->selectedMin())));
+			setAttribute(Qt::WA_TransparentForMouseEvents, true);
+			if (!_context->selectedMin()) {
+				setText(tr::lng_calendar_select_days(tr::now));
+			} else {
+				setText(tr::lng_calendar_days(
+					tr::now,
+					lt_count,
+					(1 + *_context->selectedMax()
+						- *_context->selectedMin())));
+			}
 		}
 	}, lifetime());
 }
 
 void CalendarBox::Title::setTextFromMonth(QDate month) {
-	setText(langMonthOfYearFull(month.month(), month.year()));
+	setText(MonthTitle(month));
 }
 
 void CalendarBox::Title::setText(QString text) {
@@ -826,14 +1210,29 @@ void CalendarBox::Title::setText(QString text) {
 }
 
 void CalendarBox::Title::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	const auto clip = e->rect();
 
+	const auto triangleSize = st::lineWidth * 6;
+	const auto triangleX = _textLeft;
+	const auto triangleY = (st::calendarTitleHeight
+		- st::calendarTitleFont->height) / 2
+		+ st::calendarTitleFont->height / 2;
+	auto triangle = QPainterPath();
+	triangle.moveTo(triangleX, triangleY - triangleSize / 2);
+	triangle.lineTo(triangleX + triangleSize, triangleY);
+	triangle.lineTo(triangleX, triangleY + triangleSize / 2);
+	triangle.closeSubpath();
+	p.setPen(Qt::NoPen);
+	p.setBrush(st::windowSubTextFg);
+	p.drawPath(triangle);
+
 	p.setFont(st::calendarTitleFont);
 	p.setPen(_styleColors.titleTextColor);
-	p.drawTextLeft(
-		_textLeft,
+	Ui::DrawTextLeft(
+		p,
+		_textLeft + triangleSize * 2,
 		(st::calendarTitleHeight - st::calendarTitleFont->height) / 2,
 		width(),
 		_text,
@@ -842,7 +1241,7 @@ void CalendarBox::Title::paintEvent(QPaintEvent *e) {
 	paintDayNames(p, clip);
 }
 
-void CalendarBox::Title::paintDayNames(Painter &p, QRect clip) {
+void CalendarBox::Title::paintDayNames(QPainter &p, QRect clip) {
 	p.setFont(st::calendarDaysFont);
 	p.setPen(st::calendarDaysFg);
 	auto y = st::calendarTitleHeight + _st.padding.top();
@@ -865,13 +1264,18 @@ CalendarBox::CalendarBox(QWidget*, CalendarBoxArgs &&args)
 : _st(args.st)
 , _styleColors(args.stColors)
 , _context(
-	std::make_unique<Context>(args.month.value(), args.highlighted.value()))
+	std::make_unique<Context>(
+		args.month.value(),
+		args.highlighted.value(),
+		args.minDate,
+		args.maxDate))
 , _scroll(std::make_unique<ScrollArea>(this, st::calendarScroll))
 , _inner(_scroll->setOwnedWidget(object_ptr<Inner>(
 	this,
 	_context.get(),
 	_st,
-	_styleColors)))
+	_styleColors,
+	std::move(args.dynamicImageForDate))))
 , _title(this, _context.get(), _st, _styleColors)
 , _previous(this, _styleColors.iconButtonPrevious)
 , _next(this, _styleColors.iconButtonNext)
@@ -879,15 +1283,31 @@ CalendarBox::CalendarBox(QWidget*, CalendarBoxArgs &&args)
 , _finalize(std::move(args.finalize))
 , _jumpTimer([=] { jump(_jumpButton); })
 , _selectionChanged(std::move(args.selectionChanged)) {
-	_title->setAttribute(Qt::WA_TransparentForMouseEvents);
+	_inner->setRequireImage(args.requireImage);
 	_context->setAllowsSelection(args.allowsSelection);
-	_context->setMinDate(args.minDate);
-	_context->setMaxDate(args.maxDate);
+
+	_title->setClickedCallback([=,
+			minDate = args.minDate,
+			maxDate = args.maxDate] {
+		BoxContent::uiShow()->show(Box([=](not_null<GenericBox*> box) {
+			FillMonthYearPicker(
+				box,
+				_context->month(),
+				minDate,
+				maxDate,
+				_st,
+				[=](QDate date) {
+					_watchScroll = false;
+					_context->showMonth(date);
+					setExactScroll();
+				});
+		}), LayerOption::KeepOther);
+	});
 
 	_scroll->scrolls(
 	) | rpl::filter([=] {
 		return _watchScroll;
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		processScroll();
 	}, lifetime());
 
@@ -897,7 +1317,7 @@ CalendarBox::CalendarBox(QWidget*, CalendarBoxArgs &&args)
 		button->events(
 		) | rpl::filter([=] {
 			return *enabled;
-		}) | rpl::start_with_next([=](not_null<QEvent*> e) {
+		}) | rpl::on_next([=](not_null<QEvent*> e) {
 			const auto type = e->type();
 			if (type == QEvent::MouseMove
 				&& !(static_cast<QMouseEvent*>(e.get())->buttons()
@@ -920,7 +1340,7 @@ CalendarBox::CalendarBox(QWidget*, CalendarBoxArgs &&args)
 	setupJumps(_next.data(), &_nextEnabled);
 
 	_context->selectionUpdates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (!_context->selectionMode()) {
 			_floatingDate = nullptr;
 		} else if (!_floatingDate) {
@@ -930,7 +1350,7 @@ CalendarBox::CalendarBox(QWidget*, CalendarBoxArgs &&args)
 			rpl::combine(
 				_scroll->geometryValue(),
 				_floatingDate->widthValue()
-			) | rpl::start_with_next([=](QRect scroll, int width) {
+			) | rpl::on_next([=](QRect scroll, int width) {
 				const auto shift = _st.daysHeight
 					- _st.padding.top()
 					- st::calendarDaysFont->height;
@@ -956,6 +1376,12 @@ QDate CalendarBox::selectedFirstDate() const {
 QDate CalendarBox::selectedLastDate() const {
 	const auto max = _context->selectedMax();
 	return max.has_value() ? _context->dateFromIndex(*max) : QDate();
+}
+
+void CalendarBox::setDynamicImage(
+		QDate date,
+		std::shared_ptr<DynamicImage> image) {
+	_inner->setDynamicImage(date, std::move(image));
 }
 
 void CalendarBox::showJumpTooltip(not_null<IconButton*> button) {
@@ -988,16 +1414,19 @@ void CalendarBox::prepare() {
 	_previous->setClickedCallback([=] { goPreviousMonth(); });
 	_next->setClickedCallback([=] { goNextMonth(); });
 
-	_inner->setDateChosenCallback(std::move(_callback));
+	_inner->setDateChosenCallback([=, c = std::move(_callback)](
+			const QDate &date) {
+		c(date, crl::guard(this, [=] { closeBox(); }));
+	});
 
 	_context->monthValue(
-	) | rpl::start_with_next([=](QDate month) {
+	) | rpl::on_next([=](QDate month) {
 		monthChanged(month);
 	}, lifetime());
 	setExactScroll();
 
 	_context->selectionUpdates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_selectionMode = _context->selectionMode();
 		if (_selectionChanged) {
 			const auto count = !_selectionMode

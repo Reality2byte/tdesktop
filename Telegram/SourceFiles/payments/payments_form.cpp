@@ -7,33 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/payments_form.h"
 
-#include "main/main_session.h"
+#include "api/api_text_entities.h"
+#include "apiwrap.h"
+#include "core/core_cloud_password.h"
+#include "countries/countries_instance.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
+#include "data/data_file_origin.h"
 #include "data/data_media_types.h"
-#include "data/data_user.h"
 #include "data/data_photo.h"
 #include "data/data_photo_media.h"
-#include "data/data_file_origin.h"
-#include "countries/countries_instance.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
-#include "stripe/stripe_api_client.h"
-#include "stripe/stripe_error.h"
-#include "stripe/stripe_token.h"
-#include "stripe/stripe_card_validator.h"
+#include "main/main_session.h"
 #include "smartglocal/smartglocal_api_client.h"
 #include "smartglocal/smartglocal_error.h"
 #include "smartglocal/smartglocal_token.h"
 #include "storage/storage_account.h"
+#include "stripe/stripe_api_client.h"
+#include "stripe/stripe_card_validator.h"
+#include "stripe/stripe_error.h"
+#include "stripe/stripe_token.h"
 #include "ui/image/image.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_entity.h"
-#include "apiwrap.h"
-#include "api/api_text_entities.h"
-#include "core/core_cloud_password.h"
 #include "window/themes/window_theme.h"
-#include "webview/webview_interface.h"
+
 #include "styles/style_payments.h" // paymentsThumbnailSize.
 
 #include <QtCore/QJsonDocument>
@@ -98,6 +98,24 @@ constexpr auto kPasswordPeriod = 15 * TimeId(60);
 			MTP_string(information.shippingAddress.postcode)));
 }
 
+[[nodiscard]] Ui::RequestedInformation OnlyRequested(
+		Ui::RequestedInformation information,
+		const Ui::Invoice &invoice) {
+	if (!invoice.isNameRequested) {
+		information.name = QString();
+	}
+	if (!invoice.isPhoneRequested) {
+		information.phone = QString();
+	}
+	if (!invoice.isEmailRequested) {
+		information.email = QString();
+	}
+	if (!invoice.isShippingAddressRequested) {
+		information.shippingAddress = Ui::Address();
+	}
+	return information;
+}
+
 [[nodiscard]] QString CardTitle(const Stripe::Card &card) {
 	// Like server stores saved_credentials title.
 	return Stripe::CardBrandToString(card.brand()).toLower()
@@ -158,11 +176,11 @@ MTPinputStorePaymentPurpose InvoicePremiumGiftCodeGiveawayToTL(
 			| (giveaway.additionalPrize.isEmpty()
 				? Flag()
 				: Flag::f_prize_description)),
-		giveaway.boostPeer->input,
+		giveaway.boostPeer->input(),
 		MTP_vector_from_range(ranges::views::all(
 			giveaway.additionalChannels
 		) | ranges::views::transform([](not_null<ChannelData*> c) {
-			return MTPInputPeer(c->input);
+			return MTPInputPeer(c->input());
 		})),
 		MTP_vector_from_range(ranges::views::all(
 			giveaway.countries
@@ -200,11 +218,11 @@ MTPinputStorePaymentPurpose InvoiceCreditsGiveawayToTL(
 				? Flag()
 				: Flag::f_prize_description)),
 		MTP_long(*invoice.giveawayCredits),
-		giveaway.boostPeer->input,
+		giveaway.boostPeer->input(),
 		MTP_vector_from_range(ranges::views::all(
 			giveaway.additionalChannels
 		) | ranges::views::transform([](not_null<ChannelData*> c) {
-			return MTPInputPeer(c->input);
+			return MTPInputPeer(c->input());
 		})),
 		MTP_vector_from_range(ranges::views::all(
 			giveaway.countries
@@ -296,7 +314,7 @@ void Form::loadThumbnail(not_null<PhotoData*> photo) {
 	_thumbnailLoadProcess->view = std::move(view);
 	photo->load(Data::PhotoSize::Thumbnail, thumbnailFileOrigin());
 	_session->downloaderTaskFinished(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		const auto &view = _thumbnailLoadProcess->view;
 		if (auto good = prepareGoodThumbnail(view); !good.isNull()) {
 			_invoice.cover.thumbnail = std::move(good);
@@ -366,7 +384,7 @@ QImage Form::prepareEmptyThumbnail() const {
 MTPInputInvoice Form::inputInvoice() const {
 	if (const auto message = std::get_if<InvoiceMessage>(&_id.value)) {
 		return MTP_inputInvoiceMessage(
-			message->peer->input,
+			message->peer->input(),
 			MTP_int(message->itemId.bare));
 	} else if (const auto slug = std::get_if<InvoiceSlug>(&_id.value)) {
 		return MTP_inputInvoiceSlug(MTP_string(slug->slug));
@@ -375,24 +393,32 @@ MTPInputInvoice Form::inputInvoice() const {
 			if (const auto user = _session->data().user(userId)) {
 				return MTP_inputInvoiceStars(
 					MTP_inputStorePaymentStarsGift(
-						user->inputUser,
+						user->inputUser(),
 						MTP_long(credits->credits),
 						MTP_string(credits->currency),
 						MTP_long(credits->amount)));
 			}
 		}
+		const auto spendPeer = credits->spendPurposePeerId
+			? _session->data().peerLoaded(credits->spendPurposePeerId)
+			: nullptr;
+		using Flag = MTPDinputStorePaymentStarsTopup::Flag;
 		return MTP_inputInvoiceStars(
 			MTP_inputStorePaymentStarsTopup(
+				MTP_flags(spendPeer
+					? Flag::f_spend_purpose_peer
+					: Flag()),
 				MTP_long(credits->credits),
 				MTP_string(credits->currency),
-				MTP_long(credits->amount)));
+				MTP_long(credits->amount),
+				spendPeer ? spendPeer->input() : MTPInputPeer()));
 	} else if (const auto gift = std::get_if<InvoiceStarGift>(&_id.value)) {
 		using Flag = MTPDinputInvoiceStarGift::Flag;
 		return MTP_inputInvoiceStarGift(
 			MTP_flags((gift->anonymous ? Flag::f_hide_name : Flag(0))
 				| (gift->message.empty() ? Flag(0) : Flag::f_message)
 				| (gift->upgraded ? Flag::f_include_upgrade : Flag(0))),
-			gift->recipient->input,
+			gift->recipient->input(),
 			MTP_long(gift->giftId),
 			MTP_textWithEntities(
 				MTP_string(gift->message.text),
@@ -433,7 +459,7 @@ MTPInputInvoice Form::inputInvoice() const {
 		using Flag = MTPDinputInvoicePremiumGiftStars::Flag;
 		return MTP_inputInvoicePremiumGiftStars(
 			MTP_flags(message ? Flag::f_message : Flag()),
-			users->users.front()->inputUser,
+			users->users.front()->inputUser(),
 			MTP_int(giftCode.months),
 			message.value_or(MTPTextWithEntities()));
 	} else if (users) {
@@ -445,9 +471,9 @@ MTPInputInvoice Form::inputInvoice() const {
 				MTP_vector_from_range(ranges::views::all(
 					users->users
 				) | ranges::views::transform([](not_null<UserData*> user) {
-					return MTPInputUser(user->inputUser);
+					return MTPInputUser(user->inputUser());
 				})),
-				users->boostPeer ? users->boostPeer->input : MTPInputPeer(),
+				users->boostPeer ? users->boostPeer->input() : MTPInputPeer(),
 				MTP_string(giftCode.currency),
 				MTP_long(giftCode.amount),
 				message.value_or(MTPTextWithEntities())),
@@ -531,6 +557,7 @@ void Form::requestForm() {
 				.invoice = invoice,
 				.inputInvoice = inputInvoice(),
 				.starGiftLimitedCount = gift ? gift->limitedCount : 0,
+				.starGiftPerUserLimit = gift ? gift->perUserLimit : 0,
 				.starGiftForm = true,
 			};
 			_updates.fire(CreditsPaymentStarted{ .data = formData });
@@ -547,7 +574,7 @@ void Form::requestReceipt() {
 	const auto message = v::get<InvoiceMessage>(_id.value);
 	showProgress();
 	_api.request(MTPpayments_GetPaymentReceipt(
-		message.peer->input,
+		message.peer->input(),
 		MTP_int(message.itemId.bare)
 	)).done([=](const MTPpayments_PaymentReceipt &result) {
 		hideProgress();
@@ -914,6 +941,9 @@ void Form::submit() {
 		|| (_paymentMethod.savedCredentialsIndex
 			< _paymentMethod.savedCredentials.size()));
 
+	if (_paymentSent) {
+		return;
+	}
 	const auto index = _paymentMethod.savedCredentialsIndex;
 	const auto &list = _paymentMethod.savedCredentials;
 
@@ -932,6 +962,7 @@ void Form::submit() {
 	}
 
 	using Flag = MTPpayments_SendPaymentForm::Flag;
+	_paymentSent = true;
 	showProgress();
 	_api.request(MTPpayments_SendPaymentForm(
 		MTP_flags((_requestedInformationId.isEmpty()
@@ -964,6 +995,7 @@ void Form::submit() {
 			_updates.fire(VerificationNeeded{ qs(data.vurl()) });
 		});
 	}).fail([=](const MTP::Error &error) {
+		_paymentSent = false;
 		hideProgress();
 		_updates.fire(Error{ Error::Type::Send, error.type() });
 	}).send();
@@ -1018,10 +1050,12 @@ void Form::validateInformation(const Ui::RequestedInformation &information) {
 
 	showProgress();
 	using Flag = MTPpayments_ValidateRequestedInfo::Flag;
+	const auto save = information.save
+		&& (information != _savedInformation);
 	_validateRequestId = _api.request(MTPpayments_ValidateRequestedInfo(
-		MTP_flags(information.save ? Flag::f_save : Flag(0)),
+		MTP_flags(save ? Flag::f_save : Flag(0)),
 		inputInvoice(),
-		Serialize(information)
+		Serialize(OnlyRequested(information, _invoice))
 	)).done([=](const MTPpayments_ValidatedRequestedInfo &result) {
 		hideProgress();
 		_validateRequestId = 0;

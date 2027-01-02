@@ -10,6 +10,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/ui/dialogs_quick_action_context.h"
 #include "ui/cached_round_corners.h"
 
+class QPainter;
+
 namespace style {
 struct DialogRow;
 struct VerifiedBadge;
@@ -22,6 +24,8 @@ extern const style::DialogRow &defaultDialogRow;
 namespace Data {
 class Forum;
 class Folder;
+class Thread;
+class CommunityInfo;
 } // namespace Data
 
 namespace Dialogs {
@@ -60,10 +64,12 @@ struct PaintContext {
 	TopicJumpCache *topicJumpCache = nullptr;
 	Data::Folder *folder = nullptr;
 	Data::Forum *forum = nullptr;
+	Data::CommunityInfo *community = nullptr;
 	required<QBrush> currentBg;
 	FilterId filter = 0;
 	float64 topicsExpanded = 0.;
 	crl::time now = 0;
+	QStringView searchLowerText;
 	int width = 0;
 	bool active = false;
 	bool selected = false;
@@ -72,12 +78,18 @@ struct PaintContext {
 	bool search = false;
 	bool narrow = false;
 	bool displayUnreadInfo = false;
+	bool insideCommunity = false;
 };
 
-[[nodiscard]] const style::icon *ChatTypeIcon(
+extern const char kOptionDialogsMuteIcon[];
+
+[[nodiscard]] int PaintChatTypeIcon(
+	QPainter &p,
 	not_null<PeerData*> peer,
-	const PaintContext &context);
-[[nodiscard]] const style::icon *ChatTypeIcon(not_null<PeerData*> peer);
+	QPoint position,
+	int outerWidth,
+	bool active = false,
+	bool selected = false);
 
 [[nodiscard]] const style::VerifiedBadge &VerifiedStyle(
 	const PaintContext &context);
@@ -85,25 +97,27 @@ struct PaintContext {
 class RowPainter {
 public:
 	static void Paint(
-		Painter &p,
+		QPainter &p,
 		not_null<const Row*> row,
 		VideoUserpic *videoUserpic,
 		const PaintContext &context);
 	static void Paint(
-		Painter &p,
+		QPainter &p,
 		not_null<const FakeRow*> row,
 		const PaintContext &context);
 	static QRect SendActionAnimationRect(
-		not_null<const style::DialogRow*> st,
-		int animationLeft,
-		int animationWidth,
-		int animationHeight,
+		not_null<const Data::Thread*> thread,
+		FilterId filterId,
+		QRect rect,
 		int fullWidth,
 		bool textUpdated);
+
 };
 
+[[nodiscard]] int CollapsedRowTextBaseline();
+
 void PaintCollapsedRow(
-	Painter &p,
+	QPainter &p,
 	const BasicRow &row,
 	Data::Folder *folder,
 	const QString &text,

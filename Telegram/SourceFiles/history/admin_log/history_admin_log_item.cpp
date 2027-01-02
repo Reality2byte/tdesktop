@@ -7,35 +7,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/admin_log/history_admin_log_item.h"
 
+#include "api/api_chat_participants.h"
+#include "api/api_text_entities.h"
+#include "base/unixtime.h"
+#include "boxes/sticker_set_box.h"
+#include "core/application.h"
+#include "core/click_handler_types.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_channel.h"
+#include "data/data_file_origin.h"
+#include "data/data_forum_topic.h"
+#include "data/data_message_reaction_id.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/admin_log/history_admin_log_diff.h"
 #include "history/admin_log/history_admin_log_inner.h"
 #include "history/view/history_view_element.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
+#include "history/history_item_transcription.h"
 #include "history/history_location_manager.h"
-#include "api/api_chat_participants.h"
-#include "api/api_text_entities.h"
-#include "data/data_channel.h"
-#include "data/data_file_origin.h"
-#include "data/data_forum_topic.h"
-#include "data/data_user.h"
-#include "data/data_session.h"
-#include "data/data_message_reaction_id.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
 #include "ui/basic_click_handlers.h"
-#include "boxes/sticker_set_box.h"
-#include "base/unixtime.h"
-#include "core/application.h"
-#include "core/click_handler_types.h"
-#include "main/main_session.h"
 #include "window/notifications_manager.h"
 #include "window/window_session_controller.h"
 
 namespace AdminLog {
 namespace {
+
+constexpr auto kFromLinkIndex = 1;
+constexpr auto kTargetLinkIndex = 2;
+constexpr auto kApproverLinkIndex = 3;
 
 TextWithEntities PrepareText(
 		const QString &value,
@@ -87,7 +93,7 @@ std::optional<MTPMessageReplyHeader> PrepareLogReply(
 	}
 	return header->match([&](const MTPDmessageReplyHeader &data)
 	-> std::optional<MTPMessageReplyHeader> {
-		if (data.vreply_to_peer_id()) {
+		if (data.vreply_to_peer_id() || data.vreply_to_msg_id()) {
 			return *header;
 		} else if (data.is_forum_topic()) {
 			const auto topId = data.vreply_to_top_id().value_or(
@@ -100,7 +106,8 @@ std::optional<MTPMessageReplyHeader> PrepareLogReply(
 					| Flag::f_quote
 					| Flag::f_quote_entities
 					| Flag::f_quote_offset
-					| Flag::f_quote_text;
+					| Flag::f_quote_text
+					| Flag::f_quote_rich;
 				return MTP_messageReplyHeader(
 					MTP_flags((data.vflags().v & ~removeFlags)
 						| Flag::f_reply_to_msg_id),
@@ -111,7 +118,10 @@ std::optional<MTPMessageReplyHeader> PrepareLogReply(
 					MTP_int(topId),
 					MTPstring(), // quote_text
 					MTPVector<MTPMessageEntity>(), // quote_entities
-					MTPint()); // quote_offset
+					MTPint(), // quote_offset
+					MTPint(), // todo_item_id
+					MTPbytes(), // poll_option
+					MTPVector<MTPRichText>()); // quote_rich
 			}
 		}
 		return {};
@@ -164,20 +174,28 @@ MTPMessage PrepareLogMessage(const MTPMessage &message, TimeId newDate) {
 			| Flag::f_ttl_period
 			| Flag::f_factcheck
 			| Flag::f_report_delivery_until_date
-			| Flag::f_suggested_post;
+			| Flag::f_suggested_post
+			| Flag::f_summary_from_language;
 		return MTP_message(
 			MTP_flags(data.vflags().v & ~removeFlags),
 			data.vid(),
 			data.vfrom_id() ? *data.vfrom_id() : MTPPeer(),
 			MTPint(), // from_boosts_applied
+			MTPstring(), // from_rank
 			data.vpeer_id(),
 			MTPPeer(), // saved_peer_id
 			data.vfwd_from() ? *data.vfwd_from() : MTPMessageFwdHeader(),
 			MTP_long(data.vvia_bot_id().value_or_empty()),
 			MTP_long(data.vvia_business_bot_id().value_or_empty()),
+			(data.vguestchat_via_from()
+				? *data.vguestchat_via_from()
+				: MTPPeer()),
 			reply.value_or(MTPMessageReplyHeader()),
 			MTP_int(newDate),
 			data.vmessage(),
+			(data.vtranscription_timestamps()
+				? *data.vtranscription_timestamps()
+				: MTPVector<MTPTranscriptionTimestamp>()),
 			data.vmedia() ? *data.vmedia() : MTPMessageMedia(),
 			data.vreply_markup() ? *data.vreply_markup() : MTPReplyMarkup(),
 			(data.ventities()
@@ -197,8 +215,28 @@ MTPMessage PrepareLogMessage(const MTPMessage &message, TimeId newDate) {
 			MTPFactCheck(),
 			MTPint(), // report_delivery_until_date
 			MTP_long(data.vpaid_message_stars().value_or_empty()),
-			MTPSuggestedPost());
+			MTPSuggestedPost(),
+			MTPint(), // schedule_repeat_period
+			MTPstring(), // summary_from_language
+			data.vrich_message() ? *data.vrich_message() : MTPRichMessage());
 	});
+}
+
+[[nodiscard]] std::vector<Data::UnavailableReason> ExtractRestrictions(
+		const MTPMessage *message) {
+	return (message && message->type() == mtpc_message)
+		? Data::UnavailableReason::Extract(
+			message->c_message().vrestriction_reason())
+		: std::vector<Data::UnavailableReason>();
+}
+
+[[nodiscard]] bool Restricted(
+		not_null<HistoryItem*> item,
+		const std::vector<Data::UnavailableReason> &reasons) {
+	return !reasons.empty()
+		&& !Data::UnavailableReason::Compute(
+			&item->history()->session(),
+			reasons).isEmpty();
 }
 
 bool MediaCanHaveCaption(const MTPMessage &message) {
@@ -212,16 +250,32 @@ bool MediaCanHaveCaption(const MTPMessage &message) {
 		|| (mediaType == mtpc_messageMediaPhoto);
 }
 
+bool IsTranscription(const MTPMessage &message) {
+	if (message.type() != mtpc_message) {
+		return false;
+	}
+	const auto &data = message.c_message();
+	return IsSavedTranscription(
+		data.is_transcribed(),
+		qs(data.vmessage()),
+		data.vmedia());
+}
+
 uint64 MediaId(const MTPMessage &message) {
 	if (!MediaCanHaveCaption(message)) {
 		return 0;
 	}
-	const auto &media = message.c_message().vmedia();
-	return media
-		? v::match(
-			Data::GetFileReferences(*media).data.begin()->first,
-			[](const auto &d) { return d.id; })
-		: 0;
+	const auto media = message.c_message().vmedia();
+	if (!media) {
+		return 0;
+	}
+	const auto references = Data::GetFileReferences(*media);
+	if (references.data.empty()) {
+		return 0;
+	}
+	return v::match(
+		references.data.begin()->first,
+		[](const auto &data) { return data.id; });
 }
 
 TextWithEntities ExtractEditedText(
@@ -267,7 +321,7 @@ TextWithEntities GenerateAdminChangeText(
 		tr::now,
 		lt_user,
 		user,
-		Ui::Text::WithEntities);
+		tr::marked);
 
 	const auto useInviteLinkPhrase = channel->isMegagroup()
 		&& channel->anyoneCanAddMembers();
@@ -287,18 +341,20 @@ TextWithEntities GenerateAdminChangeText(
 		{ Flag::ManageTopics, tr::lng_admin_log_admin_manage_topics },
 		{ Flag::PinMessages, tr::lng_admin_log_admin_pin_messages },
 		{ Flag::ManageCall, tr::lng_admin_log_admin_manage_calls },
+		{ Flag::PostStories, tr::lng_rights_channel_post_stories },
+		{ Flag::EditStories, tr::lng_rights_channel_edit_stories },
+		{ Flag::DeleteStories, tr::lng_rights_channel_delete_stories },
 		{ Flag::ManageDirect, tr::lng_admin_log_admin_manage_direct },
+		{ Flag::ManageRanks, tr::lng_admin_log_admin_manage_ranks },
+		{
+			Flag::ManageWelcomeMessages,
+			tr::lng_admin_log_admin_manage_welcome_messages,
+		},
 		{ Flag::AddAdmins, tr::lng_admin_log_admin_add_admins },
 		{ Flag::Anonymous, tr::lng_admin_log_admin_remain_anonymous },
 	};
 	phraseMap[Flag::InviteByLinkOrAdd] = invitePhrase;
 	phraseMap[Flag::ManageCall] = callPhrase;
-
-	if (!channel->isMegagroup()) {
-		// Don't display "Ban users" changes in channels.
-		newRights.flags &= ~Flag::BanUsers;
-		prevRights.flags &= ~Flag::BanUsers;
-	}
 
 	const auto changes = CollectChanges(
 		phraseMap,
@@ -313,11 +369,12 @@ TextWithEntities GenerateAdminChangeText(
 
 QString GeneratePermissionsChangeText(
 		ChatRestrictionsInfo newRights,
-		ChatRestrictionsInfo prevRights) {
+		ChatRestrictionsInfo prevRights,
+		bool isUserSpecific = false) {
 	using Flag = ChatRestriction;
 	using Flags = ChatRestrictions;
 
-	static auto phraseMap = std::map<Flags, tr::phrase<>>{
+	auto phraseMap = std::map<Flags, tr::phrase<>>{
 		{ Flag::ViewMessages, tr::lng_admin_log_banned_view_messages },
 		{ Flag::SendOther, tr::lng_admin_log_banned_send_messages },
 		{ Flag::SendPhotos, tr::lng_admin_log_banned_send_photos },
@@ -335,11 +392,15 @@ QString GeneratePermissionsChangeText(
 			| Flag::SendInline
 			| Flag::SendGames, tr::lng_admin_log_banned_send_stickers },
 		{ Flag::EmbedLinks, tr::lng_admin_log_banned_embed_links },
+		{ Flag::SendReactions, tr::lng_admin_log_banned_send_reactions },
 		{ Flag::SendPolls, tr::lng_admin_log_banned_send_polls },
 		{ Flag::ChangeInfo, tr::lng_admin_log_admin_change_info },
 		{ Flag::AddParticipants, tr::lng_admin_log_admin_invite_users },
 		{ Flag::CreateTopics, tr::lng_admin_log_admin_create_topics },
 		{ Flag::PinMessages, tr::lng_admin_log_admin_pin_messages },
+		{ Flag::EditRank, isUserSpecific
+			? tr::lng_admin_log_banned_edit_rank_single
+			: tr::lng_admin_log_banned_edit_rank },
 	};
 	return CollectChanges(phraseMap, prevRights.flags, newRights.flags);
 }
@@ -356,11 +417,24 @@ TextWithEntities GeneratePermissionsChangeText(
 	const auto prevFlags = prevRights.flags;
 	const auto indefinitely = ChannelData::IsRestrictedForever(newUntil);
 	if (newFlags & Flag::ViewMessages) {
-		return tr::lng_admin_log_banned(
+		if (indefinitely) {
+			return tr::lng_admin_log_banned(
+				tr::now,
+				lt_user,
+				user,
+				tr::marked);
+		}
+		return tr::lng_admin_log_banned_until(
 			tr::now,
 			lt_user,
 			user,
-			Ui::Text::WithEntities);
+			lt_until,
+			tr::lng_admin_log_restricted_until(
+				tr::now,
+				lt_date,
+				{ langDateTime(base::unixtime::parse(newUntil)) },
+				tr::marked),
+			tr::marked);
 	} else if (newFlags == 0
 		&& (prevFlags & Flag::ViewMessages)
 		&& !peerIsUser(participantId)) {
@@ -368,7 +442,7 @@ TextWithEntities GeneratePermissionsChangeText(
 			tr::now,
 			lt_user,
 			user,
-			Ui::Text::WithEntities);
+			tr::marked);
 	}
 	const auto untilText = indefinitely
 		? tr::lng_admin_log_restricted_forever(tr::now)
@@ -382,8 +456,11 @@ TextWithEntities GeneratePermissionsChangeText(
 		user,
 		lt_until,
 		TextWithEntities { untilText },
-		Ui::Text::WithEntities);
-	const auto changes = GeneratePermissionsChangeText(newRights, prevRights);
+		tr::marked);
+	const auto changes = GeneratePermissionsChangeText(
+		newRights,
+		prevRights,
+		true);
 	if (!changes.isEmpty()) {
 		result.text.append('\n' + changes);
 	}
@@ -426,11 +503,16 @@ QString GenerateInviteLinkText(const MTPExportedChatInvite &data) {
 	) : label;
 }
 
+bool HasInviteLink(const MTPExportedChatInvite &data) {
+	return (data.type() == mtpc_chatInviteExported)
+		&& !ExtractInviteLink(data).endsWith(Ui::kQEllipsis);
+}
+
 TextWithEntities GenerateInviteLinkLink(const MTPExportedChatInvite &data) {
 	const auto text = GenerateInviteLinkText(data);
-	return text.endsWith(Ui::kQEllipsis)
-		? TextWithEntities{ .text = text }
-		: Ui::Text::Link(text, InternalInviteLinkUrl(data));
+	return HasInviteLink(data)
+		? tr::link(text, kTargetLinkIndex)
+		: tr::marked(text);
 }
 
 TextWithEntities GenerateInviteLinkChangeText(
@@ -448,7 +530,7 @@ TextWithEntities GenerateInviteLinkChangeText(
 		tr::now,
 		lt_link,
 		link,
-		Ui::Text::WithEntities);
+		tr::marked);
 	result.text.append('\n');
 
 	const auto label = [](const MTPExportedChatInvite &link) {
@@ -498,13 +580,14 @@ TextWithEntities GenerateInviteLinkChangeText(
 	const auto wasRequestApproval = requestApproval(prevLink);
 	const auto nowRequestApproval = requestApproval(newLink);
 	if (wasLabel != nowLabel) {
-		result.text.append('\n').append(
+		result.append('\n').append(
 			tr::lng_admin_log_invite_link_label(
 				tr::now,
 				lt_previous,
-				wasLabel,
+				RemovedText({ wasLabel }),
 				lt_limit,
-				nowLabel));
+				AddedText({ nowLabel }),
+				tr::marked));
 	}
 	if (wasExpireDate != nowExpireDate) {
 		result.text.append('\n').append(
@@ -570,7 +653,7 @@ auto GenerateParticipantString(
 		name,
 		lt_mention,
 		mention,
-		Ui::Text::WithEntities);
+		tr::marked);
 }
 
 auto GenerateParticipantChangeText(
@@ -615,7 +698,7 @@ auto GenerateParticipantChangeText(
 			tr::now,
 			lt_user,
 			user,
-			Ui::Text::WithEntities);
+			tr::marked);
 	};
 
 	auto result = [&] {
@@ -637,7 +720,7 @@ auto GenerateParticipantChangeText(
 				tr::now,
 				lt_user,
 				user,
-				Ui::Text::WithEntities);
+				tr::marked);
 		}
 		case Api::ChatParticipant::Type::Admin: {
 			const auto user = GenerateParticipantString(
@@ -722,14 +805,15 @@ TextWithEntities GenerateDefaultBannedRightsChangeText(
 		not_null<ChannelData*> channel,
 		const MTPForumTopic &topic) {
 	return topic.match([&](const MTPDforumTopic &data) {
-		return Ui::Text::Link(
+		const auto url = u"https://t.me/c/%1/%2"_q.arg(
+			peerToChannel(channel->id).bare).arg(
+				data.vid().v);
+		return tr::link(
 			Data::ForumTopicIconWithTitle(
 				data.vid().v,
 				data.vicon_emoji_id().value_or_empty(),
 				qs(data.vtitle())),
-			u"internal:url:https://t.me/c/%1/%2"_q.arg(
-				peerToChannel(channel->id).bare).arg(
-					data.vid().v));
+			UrlClickHandler::EncodeInternalWrappedUrl(url));
 	}, [](const MTPDforumTopicDeleted &) {
 		return TextWithEntities{ u"Deleted"_q };
 	});
@@ -749,12 +833,26 @@ OwnedItem::OwnedItem(
 
 OwnedItem::OwnedItem(OwnedItem &&other)
 : _data(base::take(other._data))
-, _view(base::take(other._view)) {
+, _view(base::take(other._view))
+, _restrictions(base::take(other._restrictions))
+, _previousRestrictions(base::take(other._previousRestrictions)) {
 }
 
 OwnedItem &OwnedItem::operator=(OwnedItem &&other) {
-	_data = base::take(other._data);
-	_view = base::take(other._view);
+	if (this != &other) {
+		// destroy() is synchronous and fires itemRemoved, so both members
+		// must already hold the incoming values when it runs. Assigning
+		// _view also destroys the outgoing view, which ~Element requires
+		// to happen before the item it points to is destroyed.
+		const auto old = base::take(_data);
+		_data = base::take(other._data);
+		_view = base::take(other._view);
+		_restrictions = base::take(other._restrictions);
+		_previousRestrictions = base::take(other._previousRestrictions);
+		if (old) {
+			old->destroy();
+		}
+	}
 	return *this;
 }
 
@@ -772,6 +870,21 @@ void OwnedItem::refreshView(
 
 void OwnedItem::clearView() {
 	_view = nullptr;
+}
+
+void OwnedItem::setRestrictions(
+		std::vector<Data::UnavailableReason> reasons,
+		std::vector<Data::UnavailableReason> previousReasons) {
+	_restrictions = std::move(reasons);
+	_previousRestrictions = std::move(previousReasons);
+}
+
+bool OwnedItem::restricted() const {
+	return Restricted(_data, _restrictions);
+}
+
+bool OwnedItem::previousRestricted() const {
+	return Restricted(_data, _previousRestrictions);
 }
 
 void GenerateItems(
@@ -838,6 +951,7 @@ void GenerateItems(
 	using LogToggleSignatureProfiles = MTPDchannelAdminLogEventActionToggleSignatureProfiles;
 	using LogParticipantSubExtend = MTPDchannelAdminLogEventActionParticipantSubExtend;
 	using LogToggleAutotranslation = MTPDchannelAdminLogEventActionToggleAutotranslation;
+	using LogParticipantEditRank = MTPDchannelAdminLogEventActionParticipantEditRank;
 
 	const auto session = &history->session();
 	const auto id = event.vid().v;
@@ -849,13 +963,19 @@ void GenerateItems(
 	const auto addPart = [&](
 			not_null<HistoryItem*> item,
 			TimeId sentDate = 0,
-			MsgId realId = MsgId()) {
-		return callback(OwnedItem(delegate, item), sentDate, realId);
+			MsgId realId = MsgId(),
+			const MTPMessage *source = nullptr,
+			const MTPMessage *previous = nullptr) {
+		auto owned = OwnedItem(delegate, item);
+		owned.setRestrictions(
+			ExtractRestrictions(source),
+			ExtractRestrictions(previous));
+		return callback(std::move(owned), sentDate, realId);
 	};
 
 	const auto fromName = from->name();
 	const auto fromLink = from->createOpenLink();
-	const auto fromLinkText = Ui::Text::Link(fromName, QString());
+	const auto fromLinkText = tr::link(fromName, kFromLinkIndex);
 
 	const auto addSimpleServiceMessage = [&](
 			const TextWithEntities &text,
@@ -882,8 +1002,10 @@ void GenerateItems(
 				lt_from,
 				fromLinkText,
 				lt_title,
-				{ .text = qs(action.vnew_value()) },
-				Ui::Text::WithEntities);
+				TextChanges(
+					qs(action.vprev_value()),
+					qs(action.vnew_value())),
+				tr::marked);
 		addSimpleServiceMessage(std::move(text));
 	};
 
@@ -910,12 +1032,12 @@ void GenerateItems(
 			: (newValue.isEmpty()
 				? tr::lng_admin_log_removed_description_channel
 				: tr::lng_admin_log_changed_description_channel)
-			)(tr::now, lt_from, fromLinkText, Ui::Text::WithEntities);
+			)(tr::now, lt_from, fromLinkText, tr::marked);
 		addSimpleServiceMessage(text);
 
 		const auto body = makeSimpleTextMessage(
 			PrepareText(newValue, QString()));
-		if (!oldValue.isEmpty()) {
+		if (oldValue != newValue) {
 			const auto oldDescription = PrepareText(oldValue, QString());
 			body->addLogEntryOriginal(
 				id,
@@ -935,7 +1057,7 @@ void GenerateItems(
 			: (newValue.isEmpty()
 				? tr::lng_admin_log_removed_link_channel
 				: tr::lng_admin_log_changed_link_channel)
-			)(tr::now, lt_from, fromLinkText, Ui::Text::WithEntities);
+			)(tr::now, lt_from, fromLinkText, tr::marked);
 		addSimpleServiceMessage(text);
 
 		const auto body = makeSimpleTextMessage(newValue.isEmpty()
@@ -943,10 +1065,12 @@ void GenerateItems(
 			: PrepareText(
 				history->session().createInternalLinkFull(newValue),
 				QString()));
-		if (!oldValue.isEmpty()) {
-			const auto oldLink = PrepareText(
-				history->session().createInternalLinkFull(oldValue),
-				QString());
+		if (oldValue != newValue) {
+			const auto oldLink = oldValue.isEmpty()
+				? tr::marked()
+				: PrepareText(
+					history->session().createInternalLinkFull(oldValue),
+					QString());
 			body->addLogEntryOriginal(
 				id,
 				tr::lng_admin_log_previous_link(tr::now),
@@ -964,7 +1088,7 @@ void GenerateItems(
 					tr::now,
 					lt_from,
 					fromLinkText,
-					Ui::Text::WithEntities);
+					tr::marked);
 			addSimpleServiceMessage(text, MsgId(), photo);
 		}, [&](const MTPDphotoEmpty &data) {
 			const auto text = (channel->isMegagroup()
@@ -973,7 +1097,7 @@ void GenerateItems(
 					tr::now,
 					lt_from,
 					fromLinkText,
-					Ui::Text::WithEntities);
+					tr::marked);
 			addSimpleServiceMessage(text);
 		});
 	};
@@ -986,7 +1110,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -998,7 +1122,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1012,7 +1136,7 @@ void GenerateItems(
 					tr::now,
 					lt_from,
 					fromLinkText,
-					Ui::Text::WithEntities);
+					tr::marked);
 			addSimpleServiceMessage(text, realId);
 
 			addPart(
@@ -1021,13 +1145,14 @@ void GenerateItems(
 					PrepareLogMessage(action.vmessage(), date),
 					MessageFlag::AdminLogEntry),
 				ExtractSentDate(action.vmessage()),
-				realId);
+				realId,
+				&action.vmessage());
 		}, [&](const auto &) {
 			const auto text = tr::lng_admin_log_unpinned_message(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		});
 	};
@@ -1038,17 +1163,23 @@ void GenerateItems(
 		const auto newValue = ExtractEditedText(
 			session,
 			action.vnew_message());
-		auto oldValue = ExtractEditedText(
+		const auto oldValue = ExtractEditedText(
 			session,
 			action.vprev_message());
 
 		const auto canHaveCaption = MediaCanHaveCaption(
 			action.vnew_message());
-		const auto changedCaption = (newValue != oldValue);
+		const auto newIsCaption = canHaveCaption
+			&& !IsTranscription(action.vnew_message());
+		const auto oldIsCaption = canHaveCaption
+			&& !IsTranscription(action.vprev_message());
+		const auto newCaption = newIsCaption ? newValue : tr::marked();
+		const auto oldCaption = oldIsCaption ? oldValue : tr::marked();
+		const auto changedCaption = (newCaption != oldCaption);
 		const auto changedMedia = MediaId(action.vnew_message())
 			!= MediaId(action.vprev_message());
-		const auto removedCaption = !oldValue.text.isEmpty()
-			&& newValue.text.isEmpty();
+		const auto removedCaption = !oldCaption.text.isEmpty()
+			&& newCaption.text.isEmpty();
 		const auto text = (!canHaveCaption
 			? tr::lng_admin_log_edited_message
 			: (changedMedia && removedCaption)
@@ -1065,26 +1196,56 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text, realId);
 
 		const auto body = history->createItem(
 			history->nextNonHistoryEntryId(),
 			PrepareLogMessage(action.vnew_message(), date),
 			MessageFlag::AdminLogEntry);
-		if (oldValue.text.isEmpty()) {
-			oldValue = PrepareText(
-				QString(),
-				tr::lng_admin_log_empty_text(tr::now));
+
+		auto prevPhoto = (PhotoData*)nullptr;
+		auto prevDocument = (DocumentData*)nullptr;
+		if (changedMedia
+			&& action.vprev_message().type() == mtpc_message) {
+			const auto &prev = action.vprev_message().c_message();
+			if (const auto media = prev.vmedia()) {
+				media->match([&](const MTPDmessageMediaPhoto &data) {
+					if (const auto photo = data.vphoto()) {
+						photo->match([&](const MTPDphoto &fields) {
+							prevPhoto = history->owner().processPhoto(fields);
+						}, [](const MTPDphotoEmpty &) {
+						});
+					}
+				}, [&](const MTPDmessageMediaDocument &data) {
+					if (const auto document = data.vdocument()) {
+						document->match([&](const MTPDdocument &fields) {
+							prevDocument = history->owner().processDocument(
+								fields);
+						}, [](const MTPDdocumentEmpty &) {
+						});
+					}
+				}, [](const auto &) {
+				});
+			}
 		}
 
-		body->addLogEntryOriginal(
-			id,
-			(canHaveCaption
-				? tr::lng_admin_log_previous_caption
-				: tr::lng_admin_log_previous_message)(tr::now),
-			oldValue);
-		addPart(body, sentDate, realId);
+		if (oldValue != newValue || prevPhoto || prevDocument) {
+			body->addLogEntryOriginal(
+				id,
+				(oldIsCaption
+					? tr::lng_admin_log_previous_caption
+					: tr::lng_admin_log_previous_message)(tr::now),
+				oldValue,
+				prevPhoto,
+				prevDocument);
+		}
+		addPart(
+			body,
+			sentDate,
+			realId,
+			&action.vnew_message(),
+			&action.vprev_message());
 	};
 
 	const auto createDeleteMessage = [&](const LogDelete &action) {
@@ -1093,7 +1254,7 @@ void GenerateItems(
 			tr::now,
 			lt_from,
 			fromLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addSimpleServiceMessage(text, realId);
 
 		addPart(
@@ -1102,7 +1263,8 @@ void GenerateItems(
 				PrepareLogMessage(action.vmessage(), date),
 				MessageFlag::AdminLogEntry),
 			ExtractSentDate(action.vmessage()),
-			realId);
+			realId,
+			&action.vmessage());
 	};
 
 	const auto createParticipantJoin = [&](const LogJoin&) {
@@ -1112,7 +1274,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1123,7 +1285,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1163,7 +1325,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		} else {
 			const auto text = tr::lng_admin_log_changed_stickers_group(
@@ -1171,10 +1333,10 @@ void GenerateItems(
 				lt_from,
 				fromLinkText,
 				lt_sticker_set,
-				Ui::Text::Link(
+				tr::link(
 					tr::lng_admin_log_changed_stickers_set(tr::now),
-					QString()),
-				Ui::Text::WithEntities);
+					kTargetLinkIndex),
+				tr::marked);
 			const auto setLink = std::make_shared<LambdaClickHandler>([=](
 					ClickContext context) {
 				const auto my = context.other.value<ClickHandlerContext>();
@@ -1207,7 +1369,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		} else {
 			const auto text = tr::lng_admin_log_changed_emoji_group(
@@ -1215,10 +1377,10 @@ void GenerateItems(
 				lt_from,
 				fromLinkText,
 				lt_sticker_set,
-				Ui::Text::Link(
+				tr::link(
 					tr::lng_admin_log_changed_emoji_set(tr::now),
-					QString()),
-				Ui::Text::WithEntities);
+					kTargetLinkIndex),
+				tr::marked);
 			const auto setLink = std::make_shared<LambdaClickHandler>([=](
 					ClickContext context) {
 				const auto my = context.other.value<ClickHandlerContext>();
@@ -1252,7 +1414,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1271,7 +1433,7 @@ void GenerateItems(
 			tr::now,
 			lt_from,
 			fromLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addSimpleServiceMessage(text, realId);
 
 		addPart(
@@ -1280,7 +1442,8 @@ void GenerateItems(
 				PrepareLogMessage(action.vmessage(), date),
 				MessageFlag::AdminLogEntry),
 			ExtractSentDate(action.vmessage()),
-			realId);
+			realId,
+			&action.vmessage());
 	};
 
 	const auto createChangeLinkedChat = [&](const LogDiscussion &action) {
@@ -1293,7 +1456,7 @@ void GenerateItems(
 					tr::now,
 					lt_from,
 					fromLinkText,
-					Ui::Text::WithEntities);
+					tr::marked);
 			addSimpleServiceMessage(text);
 		} else {
 			const auto text = (broadcast
@@ -1303,8 +1466,8 @@ void GenerateItems(
 					lt_from,
 					fromLinkText,
 					lt_chat,
-					Ui::Text::Link(now->name(), QString()),
-					Ui::Text::WithEntities);
+					tr::link(now->name(), kTargetLinkIndex),
+					tr::marked);
 			const auto chatLink = std::make_shared<LambdaClickHandler>([=] {
 				if (const auto window = now->session().tryResolveWindow()) {
 					window->showPeerHistory(now);
@@ -1323,30 +1486,42 @@ void GenerateItems(
 	};
 
 	const auto createChangeLocation = [&](const LogLocation &action) {
+		const auto &was = action.vprev_value();
+		const auto previous = (was.type() == mtpc_channelLocation)
+			? qs(was.c_channelLocation().vaddress())
+			: QString();
 		action.vnew_value().match([&](const MTPDchannelLocation &data) {
 			const auto address = qs(data.vaddress());
-			const auto link = data.vgeo_point().match([&](
-					const MTPDgeoPoint &data) {
-				return Ui::Text::Link(
-					address,
-					LocationClickHandler::Url(Data::LocationPoint(data)));
-			}, [&](const MTPDgeoPointEmpty &) {
-				return TextWithEntities{ .text = address };
-			});
+			const auto point = Data::LocationPoint::FromMTP(
+				data.vgeo_point());
+			auto link = point
+				? tr::link(address, LocationClickHandler::Url(*point))
+				: tr::marked(address);
+			if (previous != address) {
+				auto change = tr::marked();
+				if (!previous.isEmpty()) {
+					change.append(RemovedText({ previous })).append(' ');
+				}
+				change.append(AddedText(std::move(link)));
+				link = std::move(change);
+			}
 			const auto text = tr::lng_admin_log_changed_location_chat(
 				tr::now,
 				lt_from,
 				fromLinkText,
 				lt_address,
 				link,
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		}, [&](const MTPDchannelLocationEmpty &) {
-			const auto text = tr::lng_admin_log_removed_location_chat(
+			auto text = tr::lng_admin_log_removed_location_chat(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
+			if (!previous.isEmpty()) {
+				text.append(' ').append(RemovedText({ previous }));
+			}
 			addSimpleServiceMessage(text);
 		});
 	};
@@ -1362,14 +1537,14 @@ void GenerateItems(
 				fromLinkText,
 				lt_duration,
 				{ .text = duration },
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		} else {
 			const auto text = tr::lng_admin_log_removed_slow_mode(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		}
 	};
@@ -1381,7 +1556,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1392,7 +1567,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1421,9 +1596,9 @@ void GenerateItems(
 		const auto participantPeer = groupCallParticipantPeer(
 			data.vparticipant());
 		const auto participantPeerLink = participantPeer->createOpenLink();
-		const auto participantPeerLinkText = Ui::Text::Link(
+		const auto participantPeerLinkText = tr::link(
 			participantPeer->name(),
-			QString());
+			kTargetLinkIndex);
 		const auto text = (broadcast
 			? tr::lng_admin_log_muted_participant_channel
 			: tr::lng_admin_log_muted_participant)(
@@ -1432,7 +1607,7 @@ void GenerateItems(
 			fromLinkText,
 			lt_user,
 			participantPeerLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addServiceMessageWithLink(text, participantPeerLink);
 	};
 
@@ -1440,9 +1615,9 @@ void GenerateItems(
 		const auto participantPeer = groupCallParticipantPeer(
 			data.vparticipant());
 		const auto participantPeerLink = participantPeer->createOpenLink();
-		const auto participantPeerLinkText = Ui::Text::Link(
+		const auto participantPeerLinkText = tr::link(
 			participantPeer->name(),
-			QString());
+			kTargetLinkIndex);
 		const auto text = (broadcast
 			? tr::lng_admin_log_unmuted_participant_channel
 			: tr::lng_admin_log_unmuted_participant)(
@@ -1451,7 +1626,7 @@ void GenerateItems(
 			fromLinkText,
 			lt_user,
 			participantPeerLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addServiceMessageWithLink(text, participantPeerLink);
 	};
 
@@ -1467,7 +1642,7 @@ void GenerateItems(
 			tr::now,
 			lt_from,
 			fromLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1477,7 +1652,7 @@ void GenerateItems(
 			ClickHandlerPtr additional = nullptr) {
 		auto message = PreparedServiceText{ text };
 		message.links.push_back(fromLink);
-		if (!ExtractInviteLink(data).endsWith(Ui::kQEllipsis)) {
+		if (HasInviteLink(data)) {
 			message.links.push_back(std::make_shared<UrlClickHandler>(
 				InternalInviteLinkUrl(data)));
 		}
@@ -1508,7 +1683,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_link,
 				GenerateInviteLinkLink(data.vinvite()),
-				Ui::Text::WithEntities),
+				tr::marked),
 			data.vinvite());
 	};
 
@@ -1520,7 +1695,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_link,
 				GenerateInviteLinkLink(data.vinvite()),
-				Ui::Text::WithEntities),
+				tr::marked),
 			data.vinvite());
 	};
 
@@ -1532,7 +1707,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_link,
 				GenerateInviteLinkLink(data.vinvite()),
-				Ui::Text::WithEntities),
+				tr::marked),
 			data.vinvite());
 	};
 
@@ -1547,9 +1722,9 @@ void GenerateItems(
 		const auto participantPeer = groupCallParticipantPeer(
 			data.vparticipant());
 		const auto participantPeerLink = participantPeer->createOpenLink();
-		const auto participantPeerLinkText = Ui::Text::Link(
+		const auto participantPeerLinkText = tr::link(
 			participantPeer->name(),
-			QString());
+			kTargetLinkIndex);
 		const auto volume = data.vparticipant().match([&](
 				const MTPDgroupCallParticipant &data) {
 			return data.vvolume().value_or(10000);
@@ -1565,7 +1740,7 @@ void GenerateItems(
 				participantPeerLinkText,
 				lt_percent,
 				{ .text = volumeText },
-				Ui::Text::WithEntities);
+				tr::marked);
 		addServiceMessageWithLink(text, participantPeerLink);
 	};
 
@@ -1585,7 +1760,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_duration,
 				wrap(now),
-				Ui::Text::WithEntities)
+				tr::marked)
 			: !now
 			? tr::lng_admin_log_messages_ttl_removed(
 				tr::now,
@@ -1593,7 +1768,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_duration,
 				wrap(was),
-				Ui::Text::WithEntities)
+				tr::marked)
 			: tr::lng_admin_log_messages_ttl_changed(
 				tr::now,
 				lt_from,
@@ -1602,15 +1777,18 @@ void GenerateItems(
 				wrap(was),
 				lt_duration,
 				wrap(now),
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
 	const auto createParticipantJoinByRequest = [&](
 			const LogJoinByRequest &data) {
 		const auto user = channel->owner().user(UserId(data.vapproved_by()));
-		const auto linkText = GenerateInviteLinkLink(data.vinvite());
-		const auto text = (linkText.text == PublicJoinLink())
+		const auto &invite = data.vinvite();
+		const auto approver = tr::link(
+			user->name(),
+			HasInviteLink(invite) ? kApproverLinkIndex : kTargetLinkIndex);
+		const auto text = (invite.type() == mtpc_chatInvitePublicJoinRequests)
 			? (channel->isMegagroup()
 				? tr::lng_admin_log_participant_approved_by_request
 				: tr::lng_admin_log_participant_approved_by_request_channel)(
@@ -1618,8 +1796,8 @@ void GenerateItems(
 					lt_from,
 					fromLinkText,
 					lt_user,
-					Ui::Text::Link(user->name(), QString()),
-					Ui::Text::WithEntities)
+					approver,
+					tr::marked)
 			: (channel->isMegagroup()
 				? tr::lng_admin_log_participant_approved_by_link
 				: tr::lng_admin_log_participant_approved_by_link_channel)(
@@ -1627,14 +1805,11 @@ void GenerateItems(
 					lt_from,
 					fromLinkText,
 					lt_link,
-					linkText,
+					GenerateInviteLinkLink(invite),
 					lt_user,
-					Ui::Text::Link(user->name(), QString()),
-					Ui::Text::WithEntities);
-		addInviteLinkServiceMessage(
-			text,
-			data.vinvite(),
-			user->createOpenLink());
+					approver,
+					tr::marked);
+		addInviteLinkServiceMessage(text, invite, user->createOpenLink());
 	};
 
 	const auto createToggleNoForwards = [&](const LogNoForwards &data) {
@@ -1645,7 +1820,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1655,7 +1830,7 @@ void GenerateItems(
 			tr::now,
 			lt_from,
 			fromLinkText,
-			Ui::Text::WithEntities);
+			tr::marked);
 		addSimpleServiceMessage(text, realId);
 
 		addPart(
@@ -1664,7 +1839,8 @@ void GenerateItems(
 				PrepareLogMessage(data.vmessage(), date),
 				MessageFlag::AdminLogEntry),
 			ExtractSentDate(data.vmessage()),
-			realId);
+			realId,
+			&data.vmessage());
 	};
 
 	const auto createChangeAvailableReactions = [&](
@@ -1675,7 +1851,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		}, [&](const MTPDchatReactionsSome &data) {
 			using namespace Window::Notifications;
 			auto list = TextWithEntities();
@@ -1693,7 +1869,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_emoji,
 				list,
-				Ui::Text::WithEntities);
+				tr::marked);
 		}, [&](const MTPDchatReactionsAll &data) {
 			return (data.is_allow_custom()
 				? tr::lng_admin_log_reactions_allowed_all
@@ -1701,7 +1877,7 @@ void GenerateItems(
 					tr::now,
 					lt_from,
 					fromLinkText,
-					Ui::Text::WithEntities);
+					tr::marked);
 		});
 		addSimpleServiceMessage(text);
 	};
@@ -1724,8 +1900,8 @@ void GenerateItems(
 		if (newValue.size() == oldValue.size()) {
 			if (newValue.size() == 1) {
 				const auto tl = MTP_channelAdminLogEventActionChangeUsername(
-					newValue.front(),
-					oldValue.front());
+					oldValue.front(),
+					newValue.front());
 				tl.match([&](const LogUsername &data) {
 					createChangeUsername(data);
 				}, [](const auto &) {
@@ -1747,7 +1923,7 @@ void GenerateItems(
 							tr::now,
 							lt_from,
 							fromLinkText,
-							Ui::Text::WithEntities));
+							tr::marked));
 					const auto body = makeSimpleTextMessage(list(newValue));
 					body->addLogEntryOriginal(
 						id,
@@ -1775,8 +1951,8 @@ void GenerateItems(
 					lt_from,
 					fromLinkText,
 					lt_link,
-					{ changed },
-					Ui::Text::WithEntities));
+					(activated ? AddedText : RemovedText)({ changed }),
+					tr::marked));
 			return;
 		}
 		// Probably will never happen.
@@ -1802,7 +1978,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1814,7 +1990,7 @@ void GenerateItems(
 			fromLinkText,
 			lt_topic,
 			topicLink,
-			Ui::Text::WithEntities));
+			tr::marked));
 	};
 
 	const auto createEditTopic = [&](const LogEditTopic &data) {
@@ -1826,10 +2002,10 @@ void GenerateItems(
 				lt_from,
 				fromLinkText,
 				lt_topic,
-				prevLink,
+				RemovedText(prevLink),
 				lt_new_topic,
-				nowLink,
-				Ui::Text::WithEntities));
+				AddedText(nowLink),
+				tr::marked));
 		}
 		const auto wasClosed = IsTopicClosed(data.vprev_topic());
 		const auto nowClosed = IsTopicClosed(data.vnew_topic());
@@ -1842,7 +2018,7 @@ void GenerateItems(
 					fromLinkText,
 					lt_topic,
 					nowLink,
-					Ui::Text::WithEntities));
+					tr::marked));
 		}
 		const auto wasHidden = IsTopicHidden(data.vprev_topic());
 		const auto nowHidden = IsTopicHidden(data.vnew_topic());
@@ -1855,7 +2031,7 @@ void GenerateItems(
 					fromLinkText,
 					lt_topic,
 					nowLink,
-					Ui::Text::WithEntities));
+					tr::marked));
 		}
 	};
 
@@ -1870,7 +2046,7 @@ void GenerateItems(
 			fromLinkText,
 			lt_topic,
 			topicLink,
-			Ui::Text::WithEntities));
+			tr::marked));
 	};
 
 	const auto createPinTopic = [&](const LogPinTopic &data) {
@@ -1882,7 +2058,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_topic,
 				topicLink,
-				Ui::Text::WithEntities));
+				tr::marked));
 		} else if (const auto &previous = data.vprev_topic()) {
 			auto topicLink = GenerateTopicLink(channel, *previous);
 			addSimpleServiceMessage(tr::lng_admin_log_topics_unpinned(
@@ -1891,7 +2067,7 @@ void GenerateItems(
 				fromLinkText,
 				lt_topic,
 				topicLink,
-				Ui::Text::WithEntities));
+				tr::marked));
 		}
 	};
 
@@ -1903,7 +2079,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -1914,9 +2090,13 @@ void GenerateItems(
 			const auto &setEmoji,
 			const auto &removeEmoji,
 			const auto &changeEmoji) {
-		const auto prevColor = was.data().vcolor();
-		const auto nextColor = now.data().vcolor();
-		if (prevColor != nextColor) {
+		const auto prevColor = (was.type() == mtpc_peerColor)
+			? was.c_peerColor().vcolor()
+			: tl::conditional<MTPint>();
+		const auto nextColor = (now.type() == mtpc_peerColor)
+			? now.c_peerColor().vcolor()
+			: tl::conditional<MTPint>();
+		if (prevColor.value_or(-1) != nextColor.value_or(-1)) {
 			const auto wrap = [&](tl::conditional<MTPint> value) {
 				return value
 					? value->v
@@ -1930,11 +2110,15 @@ void GenerateItems(
 				{ '#' + QString::number(wrap(prevColor) + 1) },
 				lt_color,
 				{ '#' + QString::number(wrap(nextColor) + 1) },
-				Ui::Text::WithEntities);
+				tr::marked);
 			addSimpleServiceMessage(text);
 		}
-		const auto prevEmoji = was.data().vbackground_emoji_id().value_or_empty();
-		const auto nextEmoji = now.data().vbackground_emoji_id().value_or_empty();
+		const auto prevEmoji = (was.type() == mtpc_peerColor)
+			? was.c_peerColor().vbackground_emoji_id().value_or_empty()
+			: uint64();
+		const auto nextEmoji = (now.type() == mtpc_peerColor)
+			? now.c_peerColor().vbackground_emoji_id().value_or_empty()
+			: uint64();
 		if (prevEmoji != nextEmoji) {
 			const auto text = !prevEmoji
 				? setEmoji(
@@ -1944,7 +2128,7 @@ void GenerateItems(
 					lt_emoji,
 					Ui::Text::SingleCustomEmoji(
 						Data::SerializeCustomEmojiId(nextEmoji)),
-					Ui::Text::WithEntities)
+					tr::marked)
 				: !nextEmoji
 				? removeEmoji(
 					tr::now,
@@ -1953,7 +2137,7 @@ void GenerateItems(
 					lt_emoji,
 					Ui::Text::SingleCustomEmoji(
 						Data::SerializeCustomEmojiId(prevEmoji)),
-					Ui::Text::WithEntities)
+					tr::marked)
 				: changeEmoji(
 					tr::now,
 					lt_from,
@@ -1964,7 +2148,7 @@ void GenerateItems(
 					lt_emoji,
 					Ui::Text::SingleCustomEmoji(
 						Data::SerializeCustomEmojiId(nextEmoji)),
-					Ui::Text::WithEntities);
+					tr::marked);
 			addSimpleServiceMessage(text);
 		}
 	};
@@ -2003,7 +2187,7 @@ void GenerateItems(
 			tr::now,
 			lt_from,
 			fromLinkText,
-			Ui::Text::WithEntities));
+			tr::marked));
 	};
 
 	const auto createChangeEmojiStatus = [&](const LogChangeEmojiStatus &data) {
@@ -2038,7 +2222,7 @@ void GenerateItems(
 					lt_date,
 					TextWithEntities{
 						langDateTime(base::unixtime::parse(nextUntil)) },
-					Ui::Text::WithEntities)
+					tr::marked)
 				: tr::lng_admin_log_set_status(
 					tr::now,
 					lt_from,
@@ -2046,7 +2230,7 @@ void GenerateItems(
 					lt_emoji,
 					Ui::Text::SingleCustomEmoji(
 						Data::SerializeCustomEmojiId(nextEmoji)),
-					Ui::Text::WithEntities))
+					tr::marked))
 			: !nextEmoji
 			? tr::lng_admin_log_removed_status(
 				tr::now,
@@ -2055,7 +2239,7 @@ void GenerateItems(
 				lt_emoji,
 				Ui::Text::SingleCustomEmoji(
 					Data::SerializeCustomEmojiId(prevEmoji)),
-				Ui::Text::WithEntities)
+				tr::marked)
 			: (nextUntil
 				? tr::lng_admin_log_change_status_until(
 					tr::now,
@@ -2070,7 +2254,7 @@ void GenerateItems(
 					lt_date,
 					TextWithEntities{
 						langDateTime(base::unixtime::parse(nextUntil)) },
-					Ui::Text::WithEntities)
+					tr::marked)
 				: tr::lng_admin_log_change_status(
 					tr::now,
 					lt_from,
@@ -2081,7 +2265,7 @@ void GenerateItems(
 					lt_emoji,
 					Ui::Text::SingleCustomEmoji(
 						Data::SerializeCustomEmojiId(nextEmoji)),
-					Ui::Text::WithEntities));
+					tr::marked));
 		addSimpleServiceMessage(text);
 	};
 
@@ -2093,7 +2277,7 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
 	};
 
@@ -2106,9 +2290,9 @@ void GenerateItems(
 		}
 		const auto participantPeer = channel->owner().peer(participant.id());
 		const auto participantPeerLink = participantPeer->createOpenLink();
-		const auto participantPeerLinkText = Ui::Text::Link(
+		const auto participantPeerLinkText = tr::link(
 			participantPeer->name(),
-			QString());
+			kTargetLinkIndex);
 		const auto parsed = base::unixtime::parse(
 			participant.subscriptionDate());
 		addServiceMessageWithLink(
@@ -2118,7 +2302,7 @@ void GenerateItems(
 				participantPeerLinkText,
 				lt_date,
 				{ langDateTimeFull(parsed) },
-				Ui::Text::WithEntities),
+				tr::marked),
 			participantPeerLink);
 	};
 
@@ -2130,8 +2314,85 @@ void GenerateItems(
 				tr::now,
 				lt_from,
 				fromLinkText,
-				Ui::Text::WithEntities);
+				tr::marked);
 		addSimpleServiceMessage(text);
+	};
+
+	const auto createParticipantEditRank = [&](const LogParticipantEditRank &action) {
+		const auto user = history->owner().user(action.vuser_id().v);
+		const auto prevRank = qs(action.vprev_rank());
+		const auto newRank = qs(action.vnew_rank());
+		const auto isSelf = (user == from);
+		const auto text = [&] {
+			if (isSelf) {
+				if (newRank.isEmpty()) {
+					return tr::lng_admin_log_removed_own_rank(
+						tr::now,
+						lt_from,
+						fromLinkText,
+						lt_previous,
+						{ prevRank },
+						tr::marked);
+				} else if (prevRank.isEmpty()) {
+					return tr::lng_admin_log_set_own_rank(
+						tr::now,
+						lt_from,
+						fromLinkText,
+						lt_tag,
+						{ newRank },
+						tr::marked);
+				}
+				return tr::lng_admin_log_changed_own_rank_from(
+					tr::now,
+					lt_from,
+					fromLinkText,
+					lt_previous,
+					{ prevRank },
+					lt_tag,
+					{ newRank },
+					tr::marked);
+			}
+			const auto userLinkText = tr::link(
+				user->name(),
+				kTargetLinkIndex);
+			if (newRank.isEmpty()) {
+				return tr::lng_admin_log_removed_rank(
+					tr::now,
+					lt_from,
+					fromLinkText,
+					lt_user,
+					userLinkText,
+					lt_previous,
+					{ prevRank },
+					tr::marked);
+			} else if (prevRank.isEmpty()) {
+				return tr::lng_admin_log_set_rank(
+					tr::now,
+					lt_from,
+					fromLinkText,
+					lt_user,
+					userLinkText,
+					lt_tag,
+					{ newRank },
+					tr::marked);
+			}
+			return tr::lng_admin_log_changed_rank_from(
+				tr::now,
+				lt_from,
+				fromLinkText,
+				lt_user,
+				userLinkText,
+				lt_previous,
+				{ prevRank },
+				lt_tag,
+				{ newRank },
+				tr::marked);
+		}();
+		if (isSelf) {
+			addSimpleServiceMessage(text);
+		} else {
+			addServiceMessageWithLink(text, user->createOpenLink());
+		}
 	};
 
 	action.match(
@@ -2185,7 +2446,8 @@ void GenerateItems(
 		createChangeEmojiStatus,
 		createToggleSignatureProfiles,
 		createParticipantSubExtend,
-		createToggleAutotranslation);
+		createToggleAutotranslation,
+		createParticipantEditRank);
 }
 
 } // namespace AdminLog

@@ -7,10 +7,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_thread.h"
-#include "data/notify/data_peer_notify_settings.h"
 #include "base/flags.h"
+#include "data/notify/data_peer_notify_settings.h"
+#include "data/data_thread.h"
 
+class QPainter;
 class ChannelData;
 enum class ChatRestriction;
 
@@ -57,7 +58,6 @@ class Forum;
 [[nodiscard]] QString ForumGeneralIconTitle();
 [[nodiscard]] bool IsForumGeneralIconTitle(const QString &title);
 [[nodiscard]] int32 ForumGeneralIconColor(const QColor &color);
-[[nodiscard]] QColor ParseForumGeneralIconColor(int32 value);
 
 struct TopicIconDescriptor {
 	QString title;
@@ -91,7 +91,9 @@ public:
 	}
 
 	[[nodiscard]] std::shared_ptr<RepliesList> replies() const;
-	[[nodiscard]] not_null<ChannelData*> channel() const;
+	[[nodiscard]] not_null<PeerData*> peer() const;
+	[[nodiscard]] UserData *bot() const;
+	[[nodiscard]] ChannelData *channel() const;
 	[[nodiscard]] not_null<History*> history() const;
 	[[nodiscard]] not_null<Forum*> forum() const;
 	[[nodiscard]] rpl::producer<> destroyed() const;
@@ -106,6 +108,7 @@ public:
 	[[nodiscard]] bool canToggleClosed() const;
 	[[nodiscard]] bool canTogglePinned() const;
 	[[nodiscard]] bool canDelete() const;
+	[[nodiscard]] bool dying() const;
 
 	[[nodiscard]] bool closed() const;
 	void setClosed(bool closed);
@@ -139,6 +142,7 @@ public:
 
 	void hasUnreadMentionChanged(bool has) override;
 	void hasUnreadReactionChanged(bool has) override;
+	void hasUnreadPollVoteChanged(bool has) override;
 
 	[[nodiscard]] HistoryItem *lastMessage() const;
 	[[nodiscard]] HistoryItem *lastServerMessage() const;
@@ -148,6 +152,7 @@ public:
 
 	[[nodiscard]] QString title() const;
 	[[nodiscard]] TextWithEntities titleWithIcon() const;
+	[[nodiscard]] TextWithEntities titleWithIconOrLogo() const;
 	[[nodiscard]] int titleVersion() const;
 	void applyTitle(const QString &title);
 	[[nodiscard]] DocumentId iconId() const;
@@ -157,6 +162,7 @@ public:
 	void applyCreator(PeerId creatorId);
 	void applyCreationDate(TimeId date);
 	void applyIsMy(bool my);
+	void applyMaybeLast(not_null<HistoryItem*> item);
 	void applyItemAdded(not_null<HistoryItem*> item);
 	void applyItemRemoved(MsgId id);
 	void maybeSetLastMessage(not_null<HistoryItem*> item);
@@ -170,7 +176,7 @@ public:
 
 	void chatListPreloadData() override;
 	void paintUserpic(
-		Painter &p,
+		QPainter &p,
 		Ui::PeerUserpicView &view,
 		const Dialogs::Ui::PaintContext &context) const override;
 	void clearUserpicLoops();

@@ -7,27 +7,29 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "menu/menu_item_download_files.h"
 
+#include "base/flat_set.h"
+#include "base/unixtime.h"
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/file_utilities.h"
 #include "data/data_document.h"
-#include "data/data_document_media.h"
 #include "data/data_file_click_handler.h"
 #include "data/data_photo.h"
 #include "data/data_photo_media.h"
 #include "data/data_session.h"
+// HistoryView::SelectedItem.
+#include "history/view/history_view_list_widget.h"
 #include "history/history_inner_widget.h"
 #include "history/history_item.h"
-#include "history/view/history_view_list_widget.h" // HistoryView::SelectedItem.
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "mainwindow.h"
 #include "storage/storage_account.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/popup_menu.h"
-#include "window/window_session_controller.h"
 #include "window/window_controller.h"
+#include "window/window_session_controller.h"
+
+#include "styles/style_chat_helpers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_widgets.h"
 
@@ -37,22 +39,52 @@ namespace {
 using Documents = std::vector<std::pair<not_null<DocumentData*>, FullMsgId>>;
 using Photos = std::vector<std::pair<not_null<PhotoData*>, FullMsgId>>;
 
-[[nodiscard]] bool Added(
+template <typename List>
+[[nodiscard]] bool OriginsAvailable(const List &list) {
+	for (const auto &[media, itemId] : list) {
+		const auto item = media->owner().message(itemId);
+		if (!item
+			|| !item->computeUnavailableReason().isEmpty()
+			|| !item->allowsMediaDownloadControls()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+[[nodiscard]] bool Collected(
 		HistoryItem *item,
 		Documents &documents,
 		Photos &photos) {
-	if (item && !item->forbidsForward()) {
-		if (const auto media = item->media()) {
-			if (const auto photo = media->photo()) {
-				photos.emplace_back(photo, item->fullId());
-				return true;
-			} else if (const auto document = media->document()) {
+	if (!item || !item->computeUnavailableReason().isEmpty()) {
+		return false;
+	} else if (!item->allowsMediaDownloadControls()) {
+		return true;
+	} else if (const auto media = item->media()) {
+		if (const auto photo = media->photo()) {
+			photos.emplace_back(photo, item->fullId());
+			return true;
+		} else if (const auto document = media->document()) {
+			if (!document->isNull() && !document->forbidsFileSave()) {
 				documents.emplace_back(document, item->fullId());
-				return true;
 			}
+			return true;
 		}
 	}
 	return false;
+}
+
+[[nodiscard]] QString ResolveFolderPath(
+		not_null<Main::Session*> session,
+		const QString &folderPath) {
+	const auto downloadPath = folderPath.isEmpty()
+		? Core::App().settings().downloadPath()
+		: folderPath;
+	return downloadPath.isEmpty()
+		? File::DefaultDownloadPath(session)
+		: (downloadPath == FileDialog::Tmp())
+		? session->local().tempDirectory()
+		: downloadPath;
 }
 
 void AddAction(
@@ -76,14 +108,7 @@ void AddAction(
 			return;
 		}
 		const auto session = &controller->session();
-		const auto downloadPath = folderPath.isEmpty()
-			? Core::App().settings().downloadPath()
-			: folderPath;
-		const auto path = downloadPath.isEmpty()
-			? File::DefaultDownloadPath(session)
-			: (downloadPath == FileDialog::Tmp())
-			? session->local().tempDirectory()
-			: downloadPath;
+		const auto path = ResolveFolderPath(session, folderPath);
 		if (path.isEmpty()) {
 			return;
 		}
@@ -92,6 +117,10 @@ void AddAction(
 		const auto showToast = !shouldShowToast
 			? Fn<void(const QString &)>(nullptr)
 			: [=](const QString &lastPath) {
+				const auto controller = weak.get();
+				if (!controller) {
+					return;
+				}
 				const auto filter = [lastPath](const auto ...) {
 					File::ShowInFolder(lastPath);
 					return false;
@@ -102,20 +131,28 @@ void AddAction(
 							: tr::lng_mediaview_saved_to)(
 						tr::now,
 						lt_downloads,
-						Ui::Text::Link(
+						tr::link(
 							tr::lng_mediaview_downloads(tr::now),
 							"internal:show_saved_message"),
-						Ui::Text::WithEntities),
+						tr::marked),
 					.filter = filter,
+					.iconLottie = u"toast/save_to_gallery"_q,
+					.iconLottieSize = st::toastLottieIconSize,
 					.st = &st::defaultToast,
 				});
 			};
 
 		auto views = std::vector<std::shared_ptr<Data::PhotoMedia>>();
+		auto dates = std::vector<TimeId>();
 		for (const auto &[photo, fullId] : photos) {
 			if (const auto view = photo->createMediaView()) {
 				view->wanted(Data::PhotoSize::Large, fullId);
 				views.push_back(view);
+				const auto photoDate = photo->date();
+				const auto item = session->data().message(fullId);
+				dates.push_back(photoDate
+					? photoDate
+					: (item ? item->date() : TimeId(0)));
 			}
 		}
 
@@ -136,11 +173,25 @@ void AddAction(
 					path);
 			};
 			auto lastPath = QString();
+			auto allSaved = true;
 			for (auto i = 0; i < views.size(); i++) {
 				lastPath = fullPath(i + 1);
-				views[i]->saveToFile(lastPath);
+				if (!views[i]->saveToFile(lastPath)) {
+					allSaved = false;
+				} else if (dates[i] > 0) {
+					auto f = QFile(lastPath);
+					if (f.open(QIODevice::ReadWrite)) {
+						const auto when = base::unixtime::parse(dates[i]);
+						f.setFileTime(
+							when,
+							QFileDevice::FileModificationTime);
+						f.setFileTime(
+							when,
+							QFileDevice::FileAccessTime);
+					}
+				}
 			}
-			if (showToast) {
+			if (showToast && allSaved) {
 				showToast(lastPath);
 			}
 		};
@@ -150,7 +201,7 @@ void AddAction(
 		} else {
 			auto lifetime = std::make_shared<rpl::lifetime>();
 			session->downloaderTaskFinished(
-			) | rpl::start_with_next([=]() mutable {
+			) | rpl::on_next([=]() mutable {
 				if (finalCheck()) {
 					saveToFiles();
 					base::take(lifetime)->destroy();
@@ -159,23 +210,99 @@ void AddAction(
 		}
 	};
 	const auto saveDocuments = [=](const QString &folderPath) {
+		const auto controller = weak.get();
+		if (!controller) {
+			return;
+		}
+		const auto session = &controller->session();
+		const auto targetPath = ResolveFolderPath(session, folderPath);
+		if (targetPath.isEmpty()) {
+			return;
+		}
+
+		const auto nameKey = [](const QString &path) {
+			return QFileInfo(path).fileName().normalized(
+				QString::NormalizationForm_C).toCaseFolded();
+		};
+		const auto directory = QDir(targetPath);
+		auto usedNames = base::flat_set<QString>();
 		for (const auto &[document, origin] : documents) {
-			if (!folderPath.isEmpty()) {
-				document->save(origin, folderPath + document->filename());
-			} else {
-				DocumentSaveClickHandler::SaveAndTrack(origin, document);
+			const auto path = document->loadingFilePath();
+			if (!path.isEmpty()
+				&& QFileInfo(path).absoluteDir() == directory) {
+				usedNames.emplace(nameKey(path));
 			}
+		}
+		auto savedDocuments = base::flat_set<not_null<DocumentData*>>();
+		for (const auto &[document, origin] : documents) {
+			if (!savedDocuments.emplace(document).second
+				|| document->isNull()
+				|| document->forbidsFileSave()) {
+				continue;
+			}
+			const auto already = document->filepath(true);
+			if (!already.isEmpty()
+				&& (folderPath.isEmpty()
+					|| QFileInfo(already).absoluteDir() == directory)) {
+				continue;
+			}
+			const auto loading = document->loadingFilePath();
+			if (!loading.isEmpty()) {
+				document->save(origin, loading);
+				DocumentSaveClickHandler::TrackLoading(origin, document);
+				continue;
+			}
+			auto path = DocumentFileNameForSave(
+				document,
+				false,
+				QString(),
+				directory);
+			if (path.isEmpty()) {
+				continue;
+			}
+			if (usedNames.contains(nameKey(path))) {
+				const auto info = QFileInfo(path);
+				const auto suffix = info.suffix();
+				const auto extension = suffix.isEmpty()
+					? QString()
+					: ('.' + suffix);
+				const auto prefix = path.chopped(extension.size());
+				for (auto i = 2;; ++i) {
+					path = prefix + u" (%1)"_q.arg(i) + extension;
+					if (!usedNames.contains(nameKey(path))
+						&& !QFileInfo::exists(path)) {
+						break;
+					}
+				}
+			}
+			usedNames.emplace(nameKey(path));
+			document->save(origin, path);
+			DocumentSaveClickHandler::TrackLoading(origin, document);
 		}
 	};
 
 	menu->addAction(text, [=] {
 		const auto save = [=](const QString &folderPath) {
-			saveImages(folderPath);
-			saveDocuments(folderPath);
-			callback();
+			const auto controller = weak.get();
+			if (!controller
+				|| !OriginsAvailable(documents)
+				|| !OriginsAvailable(photos)) {
+				return;
+			}
+			if (!photos.empty()) {
+				saveImages(folderPath);
+			}
+			if (!documents.empty()) {
+				saveDocuments(folderPath);
+			}
+			if (callback) {
+				callback();
+			}
 		};
 		const auto controller = weak.get();
-		if (!controller) {
+		if (!controller
+			|| !OriginsAvailable(documents)
+			|| !OriginsAvailable(photos)) {
 			return;
 		}
 		if (Core::App().settings().askDownloadPath()) {
@@ -199,7 +326,7 @@ void AddAction(
 				controller->window().widget().get(),
 				tr::lng_download_path_choose(tr::now),
 				initialPath,
-				handleFolder);
+				crl::guard(&controller->session(), handleFolder));
 		} else {
 			save(QString());
 		}
@@ -222,12 +349,15 @@ void AddDownloadFilesAction(
 		const auto &id = selectedItem.msgId;
 		const auto item = window->session().data().message(id);
 
-		if (!Added(item, docs, photos)) {
+		if (!Collected(item, docs, photos)) {
 			return;
 		}
 	}
-	const auto done = [weak = Ui::MakeWeak(list)] {
-		if (const auto strong = weak.data()) {
+	if (docs.empty() && photos.empty()) {
+		return;
+	}
+	const auto done = [weak = base::make_weak(list)] {
+		if (const auto strong = weak.get()) {
 			strong->cancelSelection();
 		}
 	};
@@ -237,28 +367,40 @@ void AddDownloadFilesAction(
 void AddDownloadFilesAction(
 		not_null<Ui::PopupMenu*> menu,
 		not_null<Window::SessionController*> window,
-		const base::flat_map<HistoryItem*, TextSelection, std::less<>> &items,
-		not_null<HistoryInner*> list) {
+		const std::vector<not_null<HistoryItem*>> &items,
+		Fn<void()> clearSelection) {
 	if (items.empty()) {
 		return;
 	}
-	auto sortedItems = ranges::views::all(items)
-		| ranges::views::keys
-		| ranges::to<std::vector>();
-	ranges::sort(sortedItems, {}, &HistoryItem::fullId);
 	auto docs = Documents();
 	auto photos = Photos();
-	for (const auto &item : sortedItems) {
-		if (!Added(item, docs, photos)) {
+	for (const auto &item : items) {
+		if (!Collected(item, docs, photos)) {
 			return;
 		}
 	}
-	const auto done = [weak = Ui::MakeWeak(list)] {
-		if (const auto strong = weak.data()) {
+	if (docs.empty() && photos.empty()) {
+		return;
+	}
+	AddAction(
+		menu,
+		window,
+		std::move(docs),
+		std::move(photos),
+		std::move(clearSelection));
+}
+
+void AddDownloadFilesAction(
+		not_null<Ui::PopupMenu*> menu,
+		not_null<Window::SessionController*> window,
+		const std::vector<not_null<HistoryItem*>> &items,
+		not_null<HistoryInner*> list) {
+	const auto done = [weak = base::make_weak(list)] {
+		if (const auto strong = weak.get()) {
 			strong->clearSelected();
 		}
 	};
-	AddAction(menu, window, std::move(docs), std::move(photos), done);
+	AddDownloadFilesAction(menu, window, items, done);
 }
 
 } // namespace Menu

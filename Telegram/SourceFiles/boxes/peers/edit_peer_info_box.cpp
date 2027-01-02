@@ -7,29 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/edit_peer_info_box.h"
 
-#include "apiwrap.h"
+#include "api/api_communities.h"
 #include "api/api_credits.h"
+#include "api/api_invite_links.h"
 #include "api/api_peer_photo.h"
 #include "api/api_statistics.h"
 #include "api/api_user_names.h"
-#include "main/main_session.h"
-#include "ui/boxes/confirm_box.h"
+#include "apiwrap.h"
 #include "base/event_filter.h"
+#include "boxes/peers/add_to_community_box.h"
+#include "boxes/peers/bot_info_field.h"
+#include "boxes/peers/edit_bot_info_box.h"
+#include "boxes/peers/edit_discussion_link_box.h"
 #include "boxes/peers/edit_participants_box.h"
 #include "boxes/peers/edit_peer_color_box.h"
 #include "boxes/peers/edit_peer_common.h"
-#include "boxes/peers/edit_peer_type_box.h"
 #include "boxes/peers/edit_peer_history_visibility_box.h"
-#include "boxes/peers/edit_peer_permissions_box.h"
 #include "boxes/peers/edit_peer_invite_links.h"
-#include "boxes/peers/edit_discussion_link_box.h"
-#include "boxes/peers/edit_peer_requests_box.h"
+#include "boxes/peers/edit_peer_permissions_box.h"
 #include "boxes/peers/edit_peer_reactions.h"
+#include "boxes/peers/edit_peer_requests_box.h"
+#include "boxes/peers/edit_peer_type_box.h"
+#include "boxes/peers/edit_peer_usernames_list.h"
 #include "boxes/peers/replace_boost_box.h"
 #include "boxes/peers/toggle_topics_box.h"
 #include "boxes/peers/verify_peers_box.h"
-#include "boxes/peer_list_controllers.h"
 #include "boxes/edit_privacy_box.h" // EditDirectMessagesPriceBox
+#include "boxes/peer_list_controllers.h"
 #include "boxes/stickers_box.h"
 #include "boxes/username_box.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
@@ -38,67 +42,90 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "data/components/credits.h"
+#include "data/components/welcome_messages.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
-#include "data/data_peer.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
+#include "data/data_community.h"
 #include "data/data_message_reactions.h"
+#include "data/data_peer.h"
 #include "data/data_peer_values.h"
 #include "data/data_premium_limits.h"
+#include "data/data_session.h"
 #include "data/data_user.h"
+#include "dialogs/dialogs_undo.h"
 #include "history/admin_log/history_admin_log_section.h"
+#include "history/view/history_view_welcome_messages_section.h"
+#include "history/history_item.h"
 #include "info/bot/earn/info_bot_earn_widget.h"
 #include "info/bot/starref/info_bot_starref_join_widget.h"
 #include "info/bot/starref/info_bot_starref_setup_widget.h"
 #include "info/channel_statistics/boosts/info_boosts_widget.h"
-#include "info/channel_statistics/earn/earn_format.h"
 #include "info/channel_statistics/earn/earn_icons.h"
 #include "info/channel_statistics/earn/info_channel_earn_widget.h"
+#include "info/profile/info_profile_direct_messages.h"
 #include "info/profile/info_profile_values.h"
 #include "info/info_memento.h"
-#include "lang/lang_keys.h"
-#include "mtproto/sender.h"
+#include "lang/lang_hardcoded.h"
 #include "main/main_app_config.h"
+#include "main/main_session.h"
+#include "mtproto/sender.h"
 #include "settings/settings_common.h"
 #include "ui/boxes/boost_box.h"
+#include "ui/boxes/confirm_box.h"
 #include "ui/controls/emoji_button.h"
 #include "ui/controls/userpic_button.h"
 #include "ui/effects/premium_graphics.h"
-#include "ui/new_badges.h"
-#include "ui/rect.h"
-#include "ui/rp_widget.h"
-#include "ui/vertical_list.h"
-#include "ui/toast/toast.h"
 #include "ui/text/text_utilities.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/padding_wrap.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/wrap/vertical_blocks.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/new_badges.h"
+#include "ui/rp_widget.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
-#include "api/api_invite_links.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_credits.h"
+#include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
-#include "styles/style_boxes.h"
-#include "styles/style_info.h"
 
+#include <QtCore/QTextBoundaryFinder>
 #include <QtSvg/QSvgRenderer>
 
 namespace {
 
 constexpr auto kBotManagerUsername = "BotFather"_cs;
+constexpr auto kWelcomePreviewLength = 8;
 
 [[nodiscard]] auto ToPositiveNumberString() {
 	return rpl::map([](int count) {
 		return count ? QString::number(count) : QString();
 	});
+}
+
+[[nodiscard]] QString ElidedPreview(const QString &text, int max) {
+	auto finder = QTextBoundaryFinder(QTextBoundaryFinder::Grapheme, text);
+	auto clusters = 0;
+	while (finder.toNextBoundary() > 0) {
+		if (++clusters < max) {
+			continue;
+		}
+		const auto cut = finder.position();
+		return (cut < text.size())
+			? (text.left(cut).trimmed() + Ui::kQEllipsis)
+			: text;
+	}
+	return text;
 }
 
 [[nodiscard]] int EnableForumMinMembers(not_null<PeerData*> peer) {
@@ -107,27 +134,19 @@ constexpr auto kBotManagerUsername = "BotFather"_cs;
 		200);
 }
 
-void AddSkip(
-		not_null<Ui::VerticalLayout*> container,
-		int top = st::editPeerTopButtonsLayoutSkip,
-		int bottom = st::editPeerTopButtonsLayoutSkipToBottom) {
-	Ui::AddSkip(container, top);
-	Ui::AddDivider(container);
-	Ui::AddSkip(container, bottom);
-}
-
 void AddButtonWithCount(
 		not_null<Ui::VerticalLayout*> parent,
 		rpl::producer<QString> &&text,
 		rpl::producer<QString> &&count,
 		Fn<void()> callback,
-		Settings::IconDescriptor &&descriptor) {
+		Settings::IconDescriptor &&descriptor,
+		const style::SettingsCountButton &st = st::manageGroupButton) {
 	parent->add(EditPeerInfoBox::CreateButton(
 		parent,
 		std::move(text),
 		std::move(count),
 		std::move(callback),
-		st::manageGroupButton,
+		st,
 		std::move(descriptor)));
 }
 
@@ -155,7 +174,7 @@ not_null<Ui::SettingsButton*> AddButtonWithText(
 	return AddButtonWithText(
 		parent,
 		std::move(text),
-		std::move(label) | Ui::Text::ToWithEntities(),
+		std::move(label) | rpl::map(tr::marked),
 		std::move(callback),
 		std::move(descriptor));
 }
@@ -173,6 +192,65 @@ void AddButtonDelete(
 		{}));
 }
 
+void AddCommunityRow(
+		not_null<Ui::VerticalLayout*> parent,
+		not_null<ChannelData*> community,
+		Fn<void()> open) {
+	class Controller final : public PeerListController {
+	public:
+		Controller(not_null<ChannelData*> community, Fn<void()> open)
+		: _community(community)
+		, _open(std::move(open)) {
+			setStyleOverrides(&st::peerListSingleRow);
+		}
+
+		Main::Session &session() const override {
+			return _community->session();
+		}
+		void prepare() override {
+			auto row = std::make_unique<PeerListRow>(_community);
+			row->setCustomStatus(tr::lng_community_title(tr::now));
+			delegate()->peerListAppendRow(std::move(row));
+			delegate()->peerListRefreshRows();
+		}
+		void rowClicked(not_null<PeerListRow*> row) override {
+			_open();
+		}
+
+	private:
+		const not_null<ChannelData*> _community;
+		Fn<void()> _open;
+
+	};
+
+	const auto delegate = parent->lifetime().make_state<
+		PeerListContentDelegateSimple
+	>();
+	const auto controller = parent->lifetime().make_state<Controller>(
+		community,
+		std::move(open));
+	const auto content = parent->add(object_ptr<PeerListContent>(
+		parent,
+		controller));
+	delegate->setContent(content);
+	controller->setDelegate(delegate);
+
+	const auto arrow = Ui::CreateChild<Ui::RpWidget>(content);
+	arrow->setAttribute(Qt::WA_TransparentForMouseEvents);
+	arrow->resize(st::settingsPremiumArrow.size());
+	arrow->paintRequest() | rpl::on_next([=] {
+		auto p = QPainter(arrow);
+		st::settingsPremiumArrow.paint(p, 0, 0, arrow->width());
+	}, arrow->lifetime());
+	content->sizeValue() | rpl::on_next([=](QSize size) {
+		arrow->moveToRight(
+			st::contactsPadding.right(),
+			(size.height() - arrow->height()) / 2,
+			size.width());
+		arrow->show();
+	}, arrow->lifetime());
+}
+
 void SaveDefaultRestrictions(
 		not_null<PeerData*> peer,
 		ChatRestrictions rights,
@@ -182,7 +260,7 @@ void SaveDefaultRestrictions(
 
 	const auto requestId = api->request(
 		MTPmessages_EditChatDefaultBannedRights(
-			peer->input,
+			peer->input(),
 			RestrictionsToMTP({ rights, 0 }))
 	).done([=](const MTPUpdates &result) {
 		api->clearModifyRequest(key);
@@ -214,7 +292,7 @@ void SaveSlowmodeSeconds(
 	const auto key = Api::RequestKey("slowmode_seconds", channel->id);
 
 	const auto requestId = api->request(MTPchannels_ToggleSlowMode(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_int(seconds)
 	)).done([=](const MTPUpdates &result) {
 		api->clearModifyRequest(key);
@@ -249,7 +327,7 @@ void SaveStarsPerMessage(
 		MTP_flags(broadcastAllowed
 			? Flag::f_broadcast_messages_allowed
 			: Flag(0)),
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_long(starsPerMessage)
 	)).done([=](const MTPUpdates &result) {
 		api->clearModifyRequest(key);
@@ -284,7 +362,7 @@ void SaveBoostsUnrestrict(
 	const auto key = Api::RequestKey("boosts_unrestrict", channel->id);
 	const auto requestId = api->request(
 		MTPchannels_SetBoostsToUnblockRestrictions(
-			channel->inputChannel,
+			channel->inputChannel(),
 			MTP_int(boostsUnrestrict))
 	).done([=](const MTPUpdates &result) {
 		api->clearModifyRequest(key);
@@ -313,12 +391,12 @@ void ShowEditPermissions(
 	const auto show = navigation->uiShow();
 	auto createBox = [=](not_null<Ui::GenericBox*> box) {
 		const auto saving = box->lifetime().make_state<int>(0);
+		const auto close = crl::guard(box, [=] { box->closeBox(); });
 		const auto save = [=](
 				not_null<PeerData*> peer,
 				EditPeerPermissionsBoxResult result) {
 			Expects(result.slowmodeSeconds == 0 || peer->isChannel());
 
-			const auto close = crl::guard(box, [=] { box->closeBox(); });
 			SaveDefaultRestrictions(
 				peer,
 				result.rights,
@@ -351,11 +429,13 @@ void ShowEditPermissions(
 				return;
 			}
 			const auto api = &peer->session().api();
-			api->migrateChat(chat, [=](not_null<ChannelData*> channel) {
+			const auto migrated = [=](not_null<ChannelData*> channel) {
 				save(channel, result);
-			}, [=](const QString &) {
+			};
+			const auto failed = crl::guard(box, [=](const QString &) {
 				*saving = false;
 			});
+			api->migrateChat(chat, migrated, failed);
 		};
 		ShowEditPeerPermissionsBox(box, navigation, peer, std::move(done));
 	};
@@ -368,6 +448,22 @@ void ShowEditPermissions(
 	return (monoforumLink && !monoforumLink->monoforumDisabled())
 		? monoforumLink->commonStarsPerMessage()
 		: -1;
+}
+
+void ChannelUsernamesBox(
+		not_null<Ui::GenericBox*> box,
+		not_null<ChannelData*> channel,
+		Data::Usernames initial) {
+	box->setTitle(tr::lng_manage_peer_bot_public_links());
+	box->addRow(
+		object_ptr<UsernamesList>(
+			box,
+			channel,
+			box->uiShow(),
+			nullptr,
+			std::move(initial)),
+		style::margins());
+	box->addButton(tr::lng_close(), [=] { box->closeBox(); });
 }
 
 class Controller : public base::has_weak_ptr {
@@ -407,6 +503,7 @@ private:
 		std::optional<bool> noForwards;
 		std::optional<bool> joinToWrite;
 		std::optional<bool> requestToJoin;
+		std::optional<bool> requestToJoinApplyToInvites;
 		std::optional<ChannelData*> discussionLink;
 		std::optional<int> starsPerDirectMessage;
 	};
@@ -415,8 +512,6 @@ private:
 	[[nodiscard]] object_ptr<Ui::RpWidget> createTitleEdit();
 	[[nodiscard]] object_ptr<Ui::RpWidget> createPhotoEdit();
 	[[nodiscard]] object_ptr<Ui::RpWidget> createDescriptionEdit();
-	[[nodiscard]] object_ptr<Ui::RpWidget> createManageGroupButtons();
-	[[nodiscard]] object_ptr<Ui::RpWidget> createStickersEdit();
 
 	[[nodiscard]] bool canEditInformation() const;
 	[[nodiscard]] bool canEditReactions() const;
@@ -426,7 +521,9 @@ private:
 		std::optional<rpl::producer<QString>> error = {});
 	void showEditDiscussionLinkBox();
 	void showEditDirectMessagesBox();
+	void startButtonsBlock();
 	void fillPrivacyTypeButton();
+	void fillChannelUsernamesButton();
 	void fillDiscussionLinkButton();
 	void fillDirectMessagesButton();
 	//void fillInviteLinkButton();
@@ -435,14 +532,16 @@ private:
 	void fillAutoTranslateButton();
 	void fillSignaturesButton();
 	void fillHistoryVisibilityButton();
+	void fillStickersButton();
 	void fillManageSection();
+	void fillCommunitySection();
 	void fillPendingRequestsButton();
 
 	void fillBotUsernamesButton();
 	void fillBotCurrencyButton();
 	void fillBotCreditsButton();
 	void fillBotAffiliateProgram();
-	void fillBotEditIntroButton();
+	void fillBotEditInfoButton();
 	void fillBotEditCommandsButton();
 	void fillBotEditSettingsButton();
 	void fillBotVerifyAccounts();
@@ -450,7 +549,7 @@ private:
 	void submitTitle();
 	void submitDescription();
 	void deleteWithConfirmation();
-	void deleteChannel();
+	void deletePeer();
 	void editReactions();
 
 	[[nodiscard]] std::optional<Saving> validate() const;
@@ -518,6 +617,7 @@ private:
 	const bool _isBot = false;
 
 	base::unique_qptr<Ui::VerticalLayout> _wrap;
+	std::optional<Ui::VerticalBlocks> _blocks;
 	Controls _controls;
 
 	std::deque<FnMut<void()>> _saveStagesQueue;
@@ -579,10 +679,15 @@ object_ptr<Ui::VerticalLayout> Controller::createContent() {
 	auto result = object_ptr<Ui::VerticalLayout>(_box);
 	_wrap.reset(result.data());
 	_controls = Controls();
+	_blocks.emplace(_wrap.get(), Ui::VerticalBlocks::Args{
+		.skip = st::editPeerTopButtonsLayoutSkip,
+		.closingDivider = true,
+	});
 
-	_wrap->add(createPhotoAndTitleEdit());
-	_wrap->add(createDescriptionEdit());
-	_wrap->add(createManageGroupButtons());
+	_blocks->add(createPhotoAndTitleEdit());
+	_blocks->add(createDescriptionEdit());
+	fillManageSection();
+	_blocks->addSeparator();
 
 	return result;
 }
@@ -610,11 +715,11 @@ object_ptr<Ui::RpWidget> Controller::createPhotoAndTitleEdit() {
 		container,
 		createTitleEdit());
 	photoWrap->heightValue(
-	) | rpl::start_with_next([container](int height) {
+	) | rpl::on_next([container](int height) {
 		container->resize(container->width(), height);
 	}, photoWrap->lifetime());
 	container->widthValue(
-	) | rpl::start_with_next([titleEdit](int width) {
+	) | rpl::on_next([titleEdit](int width) {
 		const auto left = st::editPeerPhotoMargins.left()
 			+ st::defaultUserpicButton.size.width();
 		titleEdit->resizeToWidth(width - left);
@@ -639,6 +744,7 @@ object_ptr<Ui::RpWidget> Controller::createPhotoEdit() {
 			st::defaultUserpicButton),
 		st::editPeerPhotoMargins);
 	_controls.photo = photoWrap->entity();
+	_controls.photo->setVideoAllowed(true);
 	_controls.photo->showCustomOnChosen();
 
 	return photoWrap;
@@ -662,14 +768,15 @@ object_ptr<Ui::RpWidget> Controller::createTitleEdit() {
 	result->entity()->setMaxLength(Ui::EditPeer::kMaxGroupChannelTitle);
 	result->entity()->setInstantReplaces(Ui::InstantReplaces::Default());
 	result->entity()->setInstantReplacesEnabled(
-		Core::App().settings().replaceEmojiValue());
+		Core::App().settings().replaceEmojiValue(),
+		Core::App().settings().systemTextReplaceValue());
 	Ui::Emoji::SuggestionsController::Init(
 		_wrap->window(),
 		result->entity(),
 		&_peer->session());
 
 	result->entity()->submits(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		submitTitle();
 	}, result->entity()->lifetime());
 
@@ -699,7 +806,7 @@ object_ptr<Ui::RpWidget> Controller::createTitleEdit() {
 		emojiPanel->hide();
 		emojiPanel->selector()->setCurrentPeer(_peer);
 		emojiPanel->selector()->emojiChosen(
-		) | rpl::start_with_next([=](ChatHelpers::EmojiChosen data) {
+		) | rpl::on_next([=](ChatHelpers::EmojiChosen data) {
 			Ui::InsertEmojiAtCursor(field->textCursor(), data.emoji);
 			field->setFocus();
 		}, field->lifetime());
@@ -733,7 +840,7 @@ object_ptr<Ui::RpWidget> Controller::createTitleEdit() {
 			});
 		}());
 
-		field->widthValue() | rpl::start_with_next([=](int width) {
+		field->widthValue() | rpl::on_next([=](int width) {
 			const auto &p = st::editPeerTitleEmojiPosition;
 			emojiToggle->moveToRight(p.x(), p.y(), width);
 			updateEmojiPanelGeometry();
@@ -748,6 +855,11 @@ object_ptr<Ui::RpWidget> Controller::createTitleEdit() {
 	}
 
 	_controls.title = result->entity();
+	if (_isBot) {
+		TrackBotInfoField(
+			_controls.title,
+			Info::Profile::NameValue(_peer));
+	}
 	return result;
 }
 
@@ -770,7 +882,8 @@ object_ptr<Ui::RpWidget> Controller::createDescriptionEdit() {
 	result->entity()->setMaxLength(Ui::EditPeer::kMaxChannelDescription);
 	result->entity()->setInstantReplaces(Ui::InstantReplaces::Default());
 	result->entity()->setInstantReplacesEnabled(
-		Core::App().settings().replaceEmojiValue());
+		Core::App().settings().replaceEmojiValue(),
+		Core::App().settings().systemTextReplaceValue());
 	result->entity()->setSubmitSettings(
 		Core::App().settings().sendSubmitWay());
 	Ui::Emoji::SuggestionsController::Init(
@@ -779,43 +892,41 @@ object_ptr<Ui::RpWidget> Controller::createDescriptionEdit() {
 		&_peer->session());
 
 	result->entity()->submits(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		submitDescription();
 	}, result->entity()->lifetime());
 
 	_controls.description = result->entity();
+	if (_isBot) {
+		TrackBotInfoField(
+			_controls.description,
+			_peer->session().changes().peerFlagsValue(
+				_peer,
+				Data::PeerUpdate::Flag::About
+			) | rpl::map([=] { return _peer->about(); }));
+	}
 	return result;
 }
 
-object_ptr<Ui::RpWidget> Controller::createManageGroupButtons() {
-	Expects(_wrap != nullptr);
+void Controller::startButtonsBlock() {
+	Expects(_blocks.has_value());
 
-	auto result = object_ptr<Ui::PaddingWrap<Ui::VerticalLayout>>(
-		_wrap,
-		object_ptr<Ui::VerticalLayout>(_wrap),
-		st::editPeerBottomButtonsLayoutMargins);
-	_controls.buttonsLayout = result->entity();
-
-	fillManageSection();
-
-	return result;
+	_blocks->addSeparator();
+	_controls.buttonsLayout = _blocks->add(
+		object_ptr<Ui::VerticalLayout>(_wrap.get()));
 }
 
-object_ptr<Ui::RpWidget> Controller::createStickersEdit() {
-	Expects(_wrap != nullptr);
+void Controller::fillStickersButton() {
+	Expects(_controls.buttonsLayout != nullptr);
 
 	const auto channel = _peer->asChannel();
-	const auto bottomSkip = st::editPeerTopButtonsLayoutSkipCustomBottom;
-
-	auto result = object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-		_wrap,
-		object_ptr<Ui::VerticalLayout>(_wrap));
-	const auto container = result->entity();
+	const auto container = _controls.buttonsLayout;
+	const auto skip = st::editPeerTopButtonsLayoutSkip;
 
 	Ui::AddSubsectionTitle(
 		container,
 		tr::lng_group_stickers(),
-		{ 0, st::defaultSubsectionTitlePadding.top() - bottomSkip, 0, 0 });
+		{ 0, st::defaultSubsectionTitlePadding.top() - skip, 0, 0 });
 
 	AddButtonWithCount(
 		container,
@@ -828,15 +939,9 @@ object_ptr<Ui::RpWidget> Controller::createStickersEdit() {
 		},
 		{ &st::menuIconStickers });
 
-	Ui::AddSkip(container, bottomSkip);
-
-	Ui::AddDividerText(
-		container,
-		tr::lng_group_stickers_description());
-
-	Ui::AddSkip(container, bottomSkip);
-
-	return result;
+	_blocks->addAbout({
+		.text = tr::lng_group_stickers_description(tr::marked),
+	});
 }
 
 bool Controller::canEditInformation() const {
@@ -871,7 +976,7 @@ void Controller::refreshHistoryVisibility() {
 		(!withUsername
 			&& !_channelHasLocationOriginalValue
 			&& (!_discussionLinkSavedValue || !*_discussionLinkSavedValue)
-			&& (!_forumSavedValue || !*_forumSavedValue)),
+			&& !_forumSavedValue.value_or(_peer->isForum())),
 		anim::type::instant);
 }
 
@@ -882,6 +987,16 @@ void Controller::showEditPeerTypeBox(
 		_typeDataSavedValue = data;
 		refreshHistoryVisibility();
 	});
+	if (const auto channel = _peer->asChannel()) {
+		const auto guardBot = channel->guardBot();
+		const auto guardBotUsername = guardBot
+			? guardBot->username()
+			: QString();
+		_typeDataSavedValue->guardBotUsername = guardBotUsername;
+		_typeDataSavedValue->guardBotLink = guardBotUsername.isEmpty()
+			? QString()
+			: _peer->session().createInternalLink(guardBotUsername);
+	}
 	_typeDataSavedValue->hasDiscussionLink
 		= (_discussionLinkSavedValue.value_or(nullptr) != nullptr);
 	const auto box = _navigation->parentController()->show(
@@ -893,7 +1008,7 @@ void Controller::showEditPeerTypeBox(
 			_typeDataSavedValue,
 			error));
 	box->boxClosing(
-	) | rpl::start_with_next([peer = _peer] {
+	) | rpl::on_next([peer = _peer] {
 		peer->session().api().usernames().requestToCache(peer);
 	}, box->lifetime());
 }
@@ -906,11 +1021,15 @@ void Controller::showEditDiscussionLinkBox() {
 		return;
 	}
 
-	const auto box = std::make_shared<QPointer<Ui::BoxContent>>();
+	const auto box = std::make_shared<base::weak_qptr<Ui::BoxContent>>();
 	const auto channel = _peer->asChannel();
+	const auto weak = base::make_weak(this);
 	const auto callback = [=](ChannelData *result) {
 		if (*box) {
 			(*box)->closeBox();
+		}
+		if (!weak) {
+			return;
 		}
 		*_discussionLinkSavedValue = result;
 		_discussionLinkUpdates.fire_copy(result);
@@ -976,9 +1095,9 @@ void Controller::showEditDirectMessagesBox() {
 		EditDirectMessagesPriceBox,
 		_peer->asChannel(),
 		(stars >= 0) ? stars : std::optional<int>(),
-		[=](std::optional<int> value) {
+		crl::guard(this, [=](std::optional<int> value) {
 			*_starsPerDirectMessageSavedValue = value.value_or(-1);
-		}));
+		})));
 }
 
 void Controller::fillPrivacyTypeButton() {
@@ -987,6 +1106,10 @@ void Controller::fillPrivacyTypeButton() {
 	// Create Privacy Button.
 	const auto hasLocation = _peer->isChannel()
 		&& _peer->asChannel()->hasLocation();
+	const auto guardBot = _peer->isChannel()
+		? _peer->asChannel()->guardBot()
+		: nullptr;
+	const auto guardBotUsername = guardBot ? guardBot->username() : QString();
 	_typeDataSavedValue = EditPeerTypeData{
 		.privacy = ((_peer->isChannel()
 			&& _peer->asChannel()->hasUsername())
@@ -1001,8 +1124,12 @@ void Controller::fillPrivacyTypeButton() {
 		.noForwards = !_peer->allowsForwarding(),
 		.joinToWrite = (_peer->isMegagroup()
 			&& _peer->asChannel()->joinToWrite()),
-		.requestToJoin = (_peer->isMegagroup()
+		.requestToJoin = (_peer->isChannel()
 			&& _peer->asChannel()->requestToJoin()),
+		.guardBotUsername = guardBotUsername,
+		.guardBotLink = guardBotUsername.isEmpty()
+			? QString()
+			: _peer->session().createInternalLink(guardBotUsername),
 	};
 	const auto isGroup = (_peer->isChat() || _peer->isMegagroup());
 	AddButtonWithText(
@@ -1043,6 +1170,38 @@ void Controller::fillPrivacyTypeButton() {
 	});
 }
 
+void Controller::fillChannelUsernamesButton() {
+	Expects(_controls.buttonsLayout != nullptr);
+
+	const auto channel = _peer->asChannel();
+	const auto initial = std::make_shared<Data::Usernames>();
+	const auto wrap = _controls.buttonsLayout->add(
+		object_ptr<Ui::SlideWrap<Ui::SettingsButton>>(
+			_controls.buttonsLayout,
+			EditPeerInfoBox::CreateButton(
+				_controls.buttonsLayout,
+				tr::lng_manage_peer_bot_public_links(),
+				rpl::single(QString()),
+				[=] {
+					_navigation->uiShow()->showBox(Box(
+						ChannelUsernamesBox,
+						channel,
+						base::take(*initial)));
+				},
+				st::manageGroupTopButtonWithText,
+				{ &st::menuIconLinks })));
+	wrap->hide(anim::type::instant);
+	channel->session().api().usernames().loadUsernames(
+		channel
+	) | rpl::on_next([=](Data::Usernames usernames) {
+		const auto collectible = ranges::any_of(
+			usernames,
+			[](const Data::Username &u) { return !u.editable; });
+		*initial = std::move(usernames);
+		wrap->toggle(collectible, anim::type::instant);
+	}, wrap->lifetime());
+}
+
 void Controller::fillDiscussionLinkButton() {
 	Expects(_controls.buttonsLayout != nullptr);
 
@@ -1069,13 +1228,13 @@ void Controller::fillDiscussionLinkButton() {
 		? _discussionLinkUpdates.events(
 		) | rpl::map([](ChannelData *chat) {
 			return chat ? chat->name() : QString();
-		}) | rpl::type_erased()
+		}) | rpl::type_erased
 		: rpl::combine(
 			tr::lng_manage_discussion_group_add(),
 			_discussionLinkUpdates.events()
 		) | rpl::map([=](const QString &add, ChannelData *chat) {
 			return chat ? chat->name() : add;
-		}) | rpl::type_erased();
+		}) | rpl::type_erased;
 	AddButtonWithText(
 		_controls.buttonsLayout,
 		std::move(text),
@@ -1098,9 +1257,9 @@ void Controller::fillDirectMessagesButton() {
 	auto label = _starsPerDirectMessageSavedValue->value(
 	) | rpl::map([](int starsPerMessage) {
 		return (starsPerMessage < 0)
-			? tr::lng_manage_monoforum_off(Ui::Text::WithEntities)
+			? tr::lng_manage_monoforum_off(tr::marked)
 			: !starsPerMessage
-			? tr::lng_manage_monoforum_free(Ui::Text::WithEntities)
+			? tr::lng_manage_monoforum_free(tr::marked)
 			: rpl::single(Ui::Text::IconEmoji(
 				&st::starIconEmojiColored
 			).append(' ').append(
@@ -1112,7 +1271,7 @@ void Controller::fillDirectMessagesButton() {
 		tr::lng_manage_monoforum(),
 		std::move(label),
 		[=] { showEditDirectMessagesBox(); },
-		{ .icon = &st::menuIconChats, .newBadge = true });
+		{ .icon = &st::menuIconChats });
 }
 //
 //void Controller::fillInviteLinkButton() {
@@ -1135,7 +1294,7 @@ void Controller::fillForumButton() {
 	_forumSavedValue = _peer->isForum();
 	_forumTabsSavedValue = !_peer->isChannel()
 		|| !_peer->isForum()
-		|| _peer->asChannel()->useSubsectionTabs();
+		|| _peer->useSubsectionTabs();
 
 	const auto changes = std::make_shared<rpl::event_stream<>>();
 	const auto label = [=] {
@@ -1152,7 +1311,7 @@ void Controller::fillForumButton() {
 			changes->events_starting_with({}) | rpl::map(label),
 			[] {},
 			st::manageGroupTopicsButton,
-			{ .icon = &st::menuIconTopics, .newBadge = true }));
+			{ .icon = &st::menuIconTopics }));
 
 	button->setClickedCallback(crl::guard(this, [=] {
 		if (!*_forumSavedValue && _controls.forumToggleLocked) {
@@ -1164,7 +1323,7 @@ void Controller::fillForumButton() {
 						tr::now,
 						lt_count,
 						EnableForumMinMembers(_peer),
-						Ui::Text::RichLangValue));
+						tr::rich));
 			}
 		} else {
 			_navigation->uiShow()->show(Box(
@@ -1203,7 +1362,6 @@ void Controller::refreshForumToggleLocked() {
 void Controller::fillColorIndexButton() {
 	Expects(_controls.buttonsLayout != nullptr);
 
-	const auto show = _navigation->uiShow();
 	AddPeerColorButton(
 		_controls.buttonsLayout,
 		_navigation->uiShow(),
@@ -1242,22 +1400,22 @@ void Controller::fillAutoTranslateButton() {
 		.data = Ui::AskBoostAutotranslate{ .requiredLevel = requiredLevel },
 	};
 
-	state->isLocked.value() | rpl::start_with_next([=](bool locked) {
+	state->isLocked.value() | rpl::on_next([=](bool locked) {
 		autotranslate->setToggleLocked(locked);
 	}, autotranslate->lifetime());
 
 	autotranslate->toggledChanges(
-	) | rpl::start_with_next([=](bool value) {
+	) | rpl::on_next([=](bool value) {
 		if (!state->isLocked.current()) {
 			_autotranslateSavedValue = value;
 		} else if (value) {
 			state->toggled.fire(false);
-			auto weak = Ui::MakeWeak(autotranslate);
+			auto weak = base::make_weak(autotranslate);
 			CheckBoostLevel(
 				_navigation->uiShow(),
 				_peer,
 				[=](int level) {
-					if (const auto strong = weak.data()) {
+					if (weak.get()) {
 						state->isLocked = (level < requiredLevel);
 					}
 					return (level < requiredLevel)
@@ -1269,7 +1427,7 @@ void Controller::fillAutoTranslateButton() {
 	}, autotranslate->lifetime());
 
 	autotranslate->toggledValue(
-	) | rpl::start_with_next([=](bool toggled) {
+	) | rpl::on_next([=](bool toggled) {
 		_autotranslateSavedValue = toggled;
 	}, _controls.buttonsLayout->lifetime());
 }
@@ -1306,26 +1464,24 @@ void Controller::fillSignaturesButton() {
 	profiles->entity()->toggleOn(rpl::single(
 		channel->addsSignature() && channel->signatureProfiles()
 	))->toggledValue(
-	) | rpl::start_with_next([=](bool toggled) {
+	) | rpl::on_next([=](bool toggled) {
 		_signatureProfilesSavedValue = toggled;
 	}, profiles->entity()->lifetime());
 
 	signs->toggledValue(
-	) | rpl::start_with_next([=](bool toggled) {
+	) | rpl::on_next([=](bool toggled) {
 		_signaturesSavedValue = toggled;
 		if (!toggled) {
 			_signatureProfilesSavedValue = false;
 		}
 	}, _controls.buttonsLayout->lifetime());
 
-	Ui::AddSkip(_controls.buttonsLayout);
-	Ui::AddDividerText(
-		_controls.buttonsLayout,
-		rpl::conditional(
+	_blocks->addAbout({
+		.text = rpl::conditional(
 			signs->toggledValue(),
-			tr::lng_edit_sign_profiles_about(Ui::Text::WithEntities),
-			tr::lng_edit_sign_messages_about(Ui::Text::WithEntities)));
-	Ui::AddSkip(_controls.buttonsLayout);
+			tr::lng_edit_sign_profiles_about(tr::marked),
+			tr::lng_edit_sign_messages_about(tr::marked)),
+	});
 }
 
 void Controller::fillHistoryVisibilityButton() {
@@ -1390,36 +1546,30 @@ void Controller::fillHistoryVisibilityButton() {
 }
 
 void Controller::fillManageSection() {
-	Expects(_controls.buttonsLayout != nullptr);
+	Expects(_blocks.has_value());
 
 	if (_isBot) {
-		const auto &container = _controls.buttonsLayout;
-
-		::AddSkip(container, 0);
+		startButtonsBlock();
 		fillBotUsernamesButton();
 		fillBotCurrencyButton();
 		fillBotCreditsButton();
 		fillBotAffiliateProgram();
-		fillBotEditIntroButton();
+		fillBotEditInfoButton();
 		fillBotEditCommandsButton();
 		fillBotEditSettingsButton();
-		Ui::AddSkip(
-			container,
-			st::editPeerTopButtonsLayoutSkipCustomBottom);
-		container->add(object_ptr<Ui::DividerLabel>(
-			container,
-			object_ptr<Ui::FlatLabel>(
-				container,
-				tr::lng_manage_peer_bot_about(
-					lt_bot,
-					rpl::single(Ui::Text::Link(
-						'@' + kBotManagerUsername.utf16(),
-						_peer->session().createInternalLinkFull(
-							kBotManagerUsername.utf16()))),
-					Ui::Text::RichLangValue),
-				st::boxDividerLabel),
-			st::defaultBoxDividerLabelPadding));
+		_blocks->addAbout({
+			.text = tr::lng_manage_peer_bot_about(
+				lt_bot,
+				rpl::single(tr::link(
+					'@' + kBotManagerUsername.utf16(),
+					_peer->session().createInternalLinkFull(
+						kBotManagerUsername.utf16()))),
+				tr::rich),
+		});
 		fillBotVerifyAccounts();
+		if (_peer->asUser()->botInfo->canEditInformation) {
+			fillCommunitySection();
+		}
 		return;
 	}
 
@@ -1442,7 +1592,9 @@ void Controller::fillManageSection() {
 		? channel->canEditPreHistoryHidden()
 		: chat->canEditPreHistoryHidden();
 	const auto canEditForum = isChannel
-		? (channel->isMegagroup() && channel->amCreator())
+		? (channel->isMegagroup()
+			&& !channel->isGigagroup()
+			&& channel->amCreator())
 		: chat->amCreator();
 	const auto canEditPermissions = isChannel
 		? channel->canEditPermissions()
@@ -1466,18 +1618,33 @@ void Controller::fillManageSection() {
 		&& isChannel
 		&& channel->canPostMessages();
 	const auto canEditStickers = isChannel && channel->canEditStickers();
-	const auto canDeleteChannel = isChannel && channel->canDelete();
+	const auto canDelete = isChannel
+		? channel->canDelete()
+		: chat->amCreator();
 	const auto canEditColorIndex = isChannel && channel->canEditEmoji();
 	const auto canViewOrEditDiscussionLink = isChannel
 		&& (channel->discussionLink()
 			|| (channel->isBroadcast() && channel->canEditInformation()));
 	const auto canEditDirectMessages = isChannel
 		&& (channel->isBroadcast() && channel->canEditInformation());
+	const auto canEditWelcomeMessages = isChannel
+		? ((channel->isMegagroup()
+			|| (channel->isBroadcast() && channel->amIn()))
+			&& _peer->canManageWelcomeMessages())
+		: _peer->canManageWelcomeMessages();
+	const auto communityEligible = isChannel
+		&& (channel->isMegagroup() || channel->isBroadcast())
+		&& !channel->isMonoforum()
+		&& channel->amCreator();
 
-	::AddSkip(_controls.buttonsLayout, 0);
-
+	startButtonsBlock();
 	if (canEditType) {
 		fillPrivacyTypeButton();
+	} else if (channel
+		&& channel->isBroadcast()
+		&& !_isGroup
+		&& channel->hasAdminRights()) {
+		fillChannelUsernamesButton();
 	//} else if (canEditInviteLinks) {
 	//	fillInviteLinkButton();
 	}
@@ -1501,15 +1668,9 @@ void Controller::fillManageSection() {
 	}
 	if (canEditSignatures) {
 		fillSignaturesButton();
-	} else if (canEditPreHistoryHidden
-		|| canEditForum
-		|| canEditColorIndex
-		//|| canEditInviteLinks
-		|| canViewOrEditDiscussionLink
-		|| canEditType) {
-		::AddSkip(_controls.buttonsLayout);
 	}
 
+	startButtonsBlock();
 	if (canEditReactions()) {
 		auto allowedReactions = Info::Profile::MigratedOrMeValue(
 			_peer
@@ -1539,6 +1700,34 @@ void Controller::fillManageSection() {
 			std::move(label),
 			[=] { editReactions(); },
 			{ &st::menuIconGroupReactions });
+	}
+	if (canEditWelcomeMessages) {
+		const auto history = _peer->owner().history(_peer);
+		const auto store = &_peer->session().welcomeMessages();
+		auto label = rpl::single(rpl::empty) | rpl::then(
+			store->updates(history)
+		) | rpl::map([=] {
+			const auto item = store->first(history);
+			const auto preview = item
+				? ElidedPreview(
+					item->notificationText().text.simplified(),
+					kWelcomePreviewLength)
+				: QString();
+			return preview.isEmpty()
+				? tr::lng_manage_monoforum_off(tr::now)
+				: preview;
+		});
+		auto callback = [=] {
+			_navigation->showSection(
+				std::make_shared<HistoryView::WelcomeMessagesMemento>(
+					history));
+		};
+		AddButtonWithCount(
+			_controls.buttonsLayout,
+			tr::lng_manage_peer_welcome_messages(),
+			std::move(label),
+			std::move(callback),
+			{ &st::menuIconWelcomeMessage });
 	}
 	if (canEditPermissions) {
 		AddButtonWithCount(
@@ -1594,6 +1783,14 @@ void Controller::fillManageSection() {
 			{ &st::menuIconLinks });
 		wrap->toggle(true, anim::type::instant);
 	}
+	if (canEditDirectMessages) {
+		Info::Profile::AddDirectMessages(
+			*_blocks,
+			_navigation,
+			channel,
+			[=] { showEditDirectMessagesBox(); });
+		startButtonsBlock();
+	}
 	if (canViewAdmins) {
 		AddButtonWithCount(
 			_controls.buttonsLayout,
@@ -1647,7 +1844,7 @@ void Controller::fillManageSection() {
 					_peer,
 					ParticipantsBoxController::Role::Kicked);
 			},
-			{ &st::menuIconRemove });
+			{ &st::menuIconRemovedUsers });
 	}
 	if (hasRecentActions) {
 		auto callback = [=] {
@@ -1670,18 +1867,20 @@ void Controller::fillManageSection() {
 			tr::lng_manage_peer_star_ref(),
 			rpl::single(QString()), // Empty count.
 			std::move(callback),
-			{ .icon = &st::menuIconStarRefShare, .newBadge = true });
+			{ .icon = &st::menuIconStarRefShare });
 	}
 
-	if (canEditStickers || canDeleteChannel) {
-		::AddSkip(_controls.buttonsLayout);
+	if (communityEligible) {
+		fillCommunitySection();
 	}
 
 	if (canEditStickers) {
-		_controls.buttonsLayout->add(createStickersEdit());
+		startButtonsBlock();
+		fillStickersButton();
 	}
 
-	if (canDeleteChannel) {
+	if (canDelete) {
+		startButtonsBlock();
 		AddButtonDelete(
 			_controls.buttonsLayout,
 			(_isGroup
@@ -1690,15 +1889,87 @@ void Controller::fillManageSection() {
 			[=]{ deleteWithConfirmation(); }
 		);
 	}
+}
 
-	if (canEditStickers || canDeleteChannel) {
-		::AddSkip(_controls.buttonsLayout);
+void Controller::fillCommunitySection() {
+	startButtonsBlock();
+
+	const auto container = _controls.buttonsLayout;
+	const auto peer = _peer;
+	const auto isBot = peer->isUser();
+	if (const auto communityId = Data::PeerLinkedCommunityId(peer)) {
+		const auto community = peer->owner().channel(communityId);
+		AddCommunityRow(
+			container,
+			community,
+			[=] {
+				_navigation->parentController()->showPeerInfo(community);
+			});
+		AddButtonWithCount(
+			container,
+			(isBot
+				? tr::lng_community_remove_button_bot()
+				: _isGroup
+				? tr::lng_community_remove_button()
+				: tr::lng_community_remove_button_channel()),
+			rpl::single(QString()),
+			[=] {
+				const auto show = _navigation->uiShow();
+				const auto done = [=] {
+					show->showToast(
+						tr::lng_community_remove_done(tr::now));
+				};
+				const auto fail = [=](const QString &error) {
+					show->showToast(error.isEmpty()
+						? Lang::Hard::ServerError()
+						: error);
+				};
+				const auto remove = [=](Fn<void()> close) {
+					community->session().api().communities().removePeerLink(
+						community,
+						peer,
+						done,
+						fail);
+					close();
+				};
+				show->show(Ui::MakeConfirmBox({
+					.text = tr::lng_community_remove_sure(
+						tr::now,
+						lt_group,
+						tr::bold(peer->name()),
+						tr::marked),
+					.confirmed = remove,
+					.confirmText = tr::lng_box_remove(),
+					.confirmStyle = &st::attentionBoxButton,
+				}));
+			},
+			{ &st::menuIconCommunityRemoveAttention },
+			st::manageGroupAttentionButton);
+	} else {
+		AddButtonWithCount(
+			container,
+			(isBot
+				? tr::lng_community_add_button_bot()
+				: _isGroup
+				? tr::lng_community_add_button()
+				: tr::lng_community_add_button_channel()),
+			rpl::single(QString()),
+			[=] { ShowAddToCommunityBox(_navigation, peer); },
+			{ &st::menuIconCommunity });
+		_blocks->addAbout({
+			.text = (isBot
+				? tr::lng_community_add_about_bot
+				: _isGroup
+				? tr::lng_community_add_about
+				: tr::lng_community_add_about_channel)(tr::marked),
+		});
 	}
 }
 
 void Controller::editReactions() {
+	const auto peer = _peer;
 	const auto done = [=](const Data::AllowedReactions &chosen) {
-		SaveAllowedReactions(_peer, chosen);
+		SaveAllowedReactions(peer->migrateToOrMe(), chosen);
 	};
 	if (!_peer->isBroadcast()) {
 		_navigation->uiShow()->show(Box(
@@ -1718,7 +1989,7 @@ void Controller::editReactions() {
 	}
 	_controls.levelRequested = true;
 	_api.request(MTPpremium_GetBoostsStatus(
-		_peer->input
+		_peer->input()
 	)).done([=](const MTPpremium_BoostsStatus &result) {
 		_controls.levelRequested = false;
 		if (const auto channel = _peer->asChannel()) {
@@ -1730,17 +2001,17 @@ void Controller::editReactions() {
 		counters.mine = 0; // Don't show current level as just-reached.
 		const auto askForBoosts = [=](int required) {
 			if (const auto strong = weak.get()) {
-				const auto openStatistics = [=, peer = _peer] {
+				const auto openStatistics = [=] {
 					strong->showSection(Info::Boosts::Make(peer));
 				};
 				strong->show(Box(Ui::AskBoostBox, Ui::AskBoostBoxData{
 					.link = link,
 					.boost = counters,
-					.features = (_peer->isChannel()
-						? LookupBoostFeatures(_peer->asChannel())
+					.features = (peer->isChannel()
+						? LookupBoostFeatures(peer->asChannel())
 						: Ui::BoostFeatures()),
 					.reason = { Ui::AskBoostCustomReactions{ required } },
-					.group = !_peer->isBroadcast(),
+					.group = !peer->isBroadcast(),
 				}, openStatistics, nullptr));
 			}
 		};
@@ -1782,7 +2053,7 @@ void Controller::fillPendingRequestsButton() {
 		{ &st::menuIconInvite });
 	std::move(
 		pendingRequestsCount
-	) | rpl::start_with_next([=](int count) {
+	) | rpl::on_next([=](int count) {
 		wrap->toggle(count > 0, anim::type::instant);
 	}, wrap->lifetime());
 }
@@ -1878,7 +2149,7 @@ void Controller::fillBotCurrencyButton() {
 		const auto currencyLoad
 			= button->lifetime().make_state<Api::EarnStatistics>(_peer);
 		currencyLoad->request(
-		) | rpl::start_with_error_done([=](const QString &error) {
+		) | rpl::on_error_done([=](const QString &error) {
 		}, [=] {
 			const auto balance = currencyLoad->data().currentBalance;
 			if (balance) {
@@ -1891,13 +2162,13 @@ void Controller::fillBotCurrencyButton() {
 		const auto icon = Ui::CreateChild<Ui::RpWidget>(button);
 		icon->resize(st::menuIconLinks.size());
 		const auto image = Ui::Earn::MenuIconCurrency(icon->size());
-		icon->paintRequest() | rpl::start_with_next([=] {
+		icon->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(icon);
 			p.drawImage(0, 0, image);
 		}, icon->lifetime());
 
 		button->sizeValue(
-		) | rpl::start_with_next([=](const QSize &size) {
+		) | rpl::on_next([=](const QSize &size) {
 			icon->moveToLeft(
 				button->st().iconLeft,
 				(size.height() - icon->height()) / 2);
@@ -1947,13 +2218,13 @@ void Controller::fillBotCreditsButton() {
 		const auto icon = Ui::CreateChild<Ui::RpWidget>(button);
 		const auto image = Ui::Earn::MenuIconCredits();
 		icon->resize(image.size() / style::DevicePixelRatio());
-		icon->paintRequest() | rpl::start_with_next([=] {
+		icon->paintRequest() | rpl::on_next([=] {
 			auto p = QPainter(icon);
 			p.drawImage(0, 0, image);
 		}, icon->lifetime());
 
 		button->sizeValue(
-		) | rpl::start_with_next([=](const QSize &size) {
+		) | rpl::on_next([=](const QSize &size) {
 			icon->moveToLeft(
 				button->st().iconLeft,
 				(size.height() - icon->height()) / 2);
@@ -1988,18 +2259,21 @@ void Controller::fillBotAffiliateProgram() {
 		[controller = _navigation->parentController(), user] {
 			controller->showSection(Info::BotStarRef::Setup::Make(user));
 		},
-		{ .icon = &st::menuIconSharing, .newBadge = true });
+		{ .icon = &st::menuIconSharing });
 }
 
-void Controller::fillBotEditIntroButton() {
+void Controller::fillBotEditInfoButton() {
 	Expects(_isBot);
 
 	const auto user = _peer->asUser();
 	AddButtonWithCount(
 		_controls.buttonsLayout,
-		tr::lng_manage_peer_bot_edit_intro(),
-		rpl::never<QString>(),
-		[=] { toggleBotManager(u"%1-intro"_q.arg(user->username())); },
+		tr::lng_manage_peer_bot_edit_info(),
+		BotInfoUnsavedValue(user),
+		[=] {
+			const auto show = _navigation->uiShow();
+			show->showBox(Box(EditBotInfoBox, show, user));
+		},
 		{ &st::menuIconEdit });
 }
 
@@ -2031,11 +2305,11 @@ void Controller::fillBotVerifyAccounts() {
 	Expects(_isBot);
 
 	const auto user = _peer->asUser();
-	const auto wrap = _controls.buttonsLayout->add(
+	_blocks->addSeparator();
+	const auto wrap = _blocks->add(
 		object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-			_controls.buttonsLayout,
-			object_ptr<Ui::VerticalLayout>(
-				_controls.buttonsLayout)));
+			_wrap.get(),
+			object_ptr<Ui::VerticalLayout>(_wrap.get())));
 	wrap->toggleOn(rpl::single(
 		rpl::empty
 	) | rpl::then(user->owner().botCommandsChanges(
@@ -2047,7 +2321,6 @@ void Controller::fillBotVerifyAccounts() {
 	}));
 
 	const auto inner = wrap->entity();
-	Ui::AddSkip(inner);
 	AddButtonWithCount(
 		inner,
 		tr::lng_manage_peer_bot_verify(),
@@ -2056,8 +2329,6 @@ void Controller::fillBotVerifyAccounts() {
 			controller->show(MakeVerifyPeersBox(controller, user));
 		},
 		{ &st::menuIconFactcheck });
-	Ui::AddSkip(inner);
-	Ui::AddDivider(inner);
 }
 
 void Controller::submitTitle() {
@@ -2232,6 +2503,8 @@ bool Controller::validateRequestToJoin(Saving &to) const {
 		return true;
 	}
 	to.requestToJoin = _typeDataSavedValue->requestToJoin;
+	to.requestToJoinApplyToInvites
+		= _typeDataSavedValue->requestToJoinApplyToInvites;
 	return true;
 }
 
@@ -2284,22 +2557,27 @@ void Controller::saveUsernamesOrder() {
 	}
 	if (_savingData.usernamesOrder->empty()) {
 		_api.request(MTPchannels_DeactivateAllUsernames(
-			channel->inputChannel
+			channel->inputChannel()
 		)).done([=] {
-			channel->setUsernames(channel->editableUsername().isEmpty()
-				? Data::Usernames()
-				: Data::Usernames{
+			if (channel->editableUsername().isEmpty()) {
+				channel->setUsernames({});
+			} else {
+				channel->setUsernames({
 					{ channel->editableUsername(), true, true }
 				});
+			}
 			continueSave();
 		}).send();
 	} else {
+		const auto weakContinue = crl::guard(this, [=] {
+			continueSave();
+		});
 		const auto lifetime = std::make_shared<rpl::lifetime>();
 		const auto newUsernames = (*_savingData.usernamesOrder);
 		_peer->session().api().usernames().reorder(
 			_peer,
 			newUsernames
-		) | rpl::start_with_done([=] {
+		) | rpl::on_done([=] {
 			channel->setUsernames(ranges::views::all(
 				newUsernames
 			) | ranges::views::transform([&](QString username) {
@@ -2311,7 +2589,7 @@ void Controller::saveUsernamesOrder() {
 					.editable = editable,
 				};
 			}) | ranges::to_vector);
-			continueSave();
+			weakContinue();
 			lifetime->destroy();
 		}, *lifetime);
 	}
@@ -2338,7 +2616,7 @@ void Controller::saveUsername() {
 
 	const auto newUsername = (*_savingData.username);
 	_api.request(MTPchannels_UpdateUsername(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_string(newUsername)
 	)).done([=] {
 		channel->setName(
@@ -2390,11 +2668,11 @@ void Controller::saveDiscussionLink() {
 	}
 
 	const auto input = *_savingData.discussionLink
-		? (*_savingData.discussionLink)->inputChannel
+		? (*_savingData.discussionLink)->inputChannel()
 		: MTP_inputChannelEmpty();
 	_api.request(MTPchannels_SetDiscussionGroup(
-		(channel->isBroadcast() ? channel->inputChannel : input),
-		(channel->isBroadcast() ? input : channel->inputChannel)
+		(channel->isBroadcast() ? channel->inputChannel() : input),
+		(channel->isBroadcast() ? input : channel->inputChannel())
 	)).done([=] {
 		channel->setDiscussionLink(*_savingData.discussionLink);
 		continueSave();
@@ -2453,20 +2731,22 @@ void Controller::saveTitle() {
 		_controls.title->showError();
 		if (type == u"NO_CHAT_TITLE"_q) {
 			_box->scrollToWidget(_controls.title);
+		} else {
+			_navigation->showToast(type);
 		}
 		cancelSave();
 	};
 
 	if (const auto channel = _peer->asChannel()) {
 		_api.request(MTPchannels_EditTitle(
-			channel->inputChannel,
+			channel->inputChannel(),
 			MTP_string(*_savingData.title)
 		)).done(std::move(onDone)
 		).fail(std::move(onFail)
 		).send();
 	} else if (const auto chat = _peer->asChat()) {
 		_api.request(MTPmessages_EditChatTitle(
-			chat->inputChat,
+			chat->inputChat(),
 			MTP_string(*_savingData.title)
 		)).done(std::move(onDone)
 		).fail(std::move(onFail)
@@ -2474,7 +2754,7 @@ void Controller::saveTitle() {
 	} else if (_isBot) {
 		_api.request(MTPbots_GetBotInfo(
 			MTP_flags(MTPbots_GetBotInfo::Flag::f_bot),
-			_peer->asUser()->inputUser,
+			_peer->asUser()->inputUser(),
 			MTPstring() // Lang code.
 		)).done([=](const MTPbots_BotInfo &result) {
 			const auto was = qs(result.data().vname());
@@ -2485,11 +2765,13 @@ void Controller::saveTitle() {
 			using Flag = MTPbots_SetBotInfo::Flag;
 			_api.request(MTPbots_SetBotInfo(
 				MTP_flags(Flag::f_bot | Flag::f_name),
-				_peer->asUser()->inputUser,
+				_peer->asUser()->inputUser(),
 				MTPstring(), // Lang code.
 				MTP_string(now), // Name.
 				MTPstring(), // About.
-				MTPstring() // Description.
+				MTPstring(), // Description.
+				MTPInputPhoto(), // Description photo.
+				MTPInputDocument() // Description document.
 			)).done([=] {
 				continueSave();
 			}).fail(std::move(onFail)
@@ -2513,7 +2795,7 @@ void Controller::saveDescription() {
 	if (_isBot) {
 		_api.request(MTPbots_GetBotInfo(
 			MTP_flags(MTPbots_GetBotInfo::Flag::f_bot),
-			_peer->asUser()->inputUser,
+			_peer->asUser()->inputUser(),
 			MTPstring() // Lang code.
 		)).done([=](const MTPbots_BotInfo &result) {
 			const auto was = qs(result.data().vabout());
@@ -2524,15 +2806,18 @@ void Controller::saveDescription() {
 			using Flag = MTPbots_SetBotInfo::Flag;
 			_api.request(MTPbots_SetBotInfo(
 				MTP_flags(Flag::f_bot | Flag::f_about),
-				_peer->asUser()->inputUser,
+				_peer->asUser()->inputUser(),
 				MTPstring(), // Lang code.
 				MTPstring(), // Name.
 				MTP_string(now), // About.
-				MTPstring() // Description.
+				MTPstring(), // Description.
+				MTPInputPhoto(), // Description photo.
+				MTPInputDocument() // Description document.
 			)).done([=] {
 				successCallback();
-			}).fail([=] {
+			}).fail([=](const MTP::Error &error) {
 				_controls.description->showError();
+				_navigation->showToast(error.type());
 				cancelSave();
 			}).send();
 		}).fail([=] {
@@ -2541,7 +2826,7 @@ void Controller::saveDescription() {
 		return;
 	}
 	_api.request(MTPmessages_EditChatAbout(
-		_peer->input,
+		_peer->input(),
 		MTP_string(*_savingData.description)
 	)).done([=] {
 		successCallback();
@@ -2552,6 +2837,7 @@ void Controller::saveDescription() {
 			return;
 		}
 		_controls.description->showError();
+		_navigation->showToast(type);
 		cancelSave();
 	}).send();
 }
@@ -2617,15 +2903,17 @@ void Controller::togglePreHistoryHidden(
 		done();
 	};
 	_api.request(MTPchannels_TogglePreHistoryHidden(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_bool(hidden)
 	)).done([=](const MTPUpdates &result) {
 		channel->session().api().applyUpdates(result);
 		apply();
 	}).fail([=](const MTP::Error &error) {
-		if (error.type() == u"CHAT_NOT_MODIFIED"_q) {
+		const auto type = error.type();
+		if (type == u"CHAT_NOT_MODIFIED"_q) {
 			apply();
 		} else {
+			_navigation->showToast(type);
 			fail();
 		}
 	}).send();
@@ -2655,9 +2943,10 @@ void Controller::saveForum() {
 		return;
 	}
 	_api.request(MTPchannels_ToggleForum(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_bool(*_savingData.forum),
-		MTP_bool(*_savingData.forum && *_savingData.forumTabs)
+		MTP_bool(*_savingData.forum && *_savingData.forumTabs),
+		MTP_bool(false)
 	)).done([=](const MTPUpdates &result) {
 		const auto weak = base::make_weak(this);
 		channel->session().api().applyUpdates(result);
@@ -2682,7 +2971,7 @@ void Controller::saveAutotranslate() {
 		return continueSave();
 	}
 	_api.request(MTPchannels_ToggleAutotranslation(
-		channel->inputChannel,
+		channel->inputChannel(),
 		MTP_bool(*_savingData.autotranslate)
 	)).done([=](const MTPUpdates &result) {
 		channel->session().api().applyUpdates(result);
@@ -2718,7 +3007,7 @@ void Controller::saveSignatures() {
 			| (*_savingData.signatureProfiles
 				? Flag::f_profiles_enabled
 				: Flag())),
-		channel->inputChannel
+		channel->inputChannel()
 	)).done([=](const MTPUpdates &result) {
 		channel->session().api().applyUpdates(result);
 		continueSave();
@@ -2737,9 +3026,12 @@ void Controller::saveForwards() {
 		|| *_savingData.noForwards != _peer->allowsForwarding()) {
 		return continueSave();
 	}
+	using Flag = MTPmessages_ToggleNoForwards::Flag;
 	_api.request(MTPmessages_ToggleNoForwards(
-		_peer->input,
-		MTP_bool(*_savingData.noForwards)
+		MTP_flags(Flag()),
+		_peer->input(),
+		MTP_bool(*_savingData.noForwards),
+		MTPint()
 	)).done([=](const MTPUpdates &result) {
 		_peer->session().api().applyUpdates(result);
 		continueSave();
@@ -2761,7 +3053,7 @@ void Controller::saveJoinToWrite() {
 		return continueSave();
 	}
 	_api.request(MTPchannels_ToggleJoinToSend(
-		_peer->asChannel()->inputChannel,
+		_peer->asChannel()->inputChannel(),
 		MTP_bool(*_savingData.joinToWrite)
 	)).done([=](const MTPUpdates &result) {
 		_peer->session().api().applyUpdates(result);
@@ -2777,15 +3069,22 @@ void Controller::saveJoinToWrite() {
 }
 
 void Controller::saveRequestToJoin() {
-	const auto requestToJoin = _peer->isMegagroup()
+	const auto requestToJoin = _peer->isChannel()
 		&& _peer->asChannel()->requestToJoin();
 	if (!_savingData.requestToJoin
 		|| *_savingData.requestToJoin == requestToJoin) {
 		return continueSave();
 	}
+	using Flag = MTPchannels_ToggleJoinRequest::Flag;
+	const auto channel = _peer->asChannel();
+	const auto flags = _savingData.requestToJoinApplyToInvites.value_or(false)
+		? Flag::f_apply_to_invites
+		: Flag();
 	_api.request(MTPchannels_ToggleJoinRequest(
-		_peer->asChannel()->inputChannel,
-		MTP_bool(*_savingData.requestToJoin)
+		MTP_flags(flags),
+		channel->inputChannel(),
+		MTP_bool(*_savingData.requestToJoin),
+		MTP_inputUserEmpty()
 	)).done([=](const MTPUpdates &result) {
 		_peer->session().api().applyUpdates(result);
 		continueSave();
@@ -2803,23 +3102,24 @@ void Controller::savePhoto() {
 	auto image = _controls.photo
 		? _controls.photo->takeResultImage()
 		: QImage();
+	auto video = _controls.photo
+		? _controls.photo->takeResultVideo()
+		: nullptr;
 	if (!image.isNull()) {
-		_peer->session().api().peerPhoto().upload(
-			_peer,
-			{ std::move(image) });
+		_peer->session().api().peerPhoto().upload(_peer, {
+			.image = std::move(image),
+			.video = std::move(video),
+		});
 	}
 	_box->closeBox();
 }
 
 void Controller::deleteWithConfirmation() {
-	const auto channel = _peer->asChannel();
-	Assert(channel != nullptr);
-
 	const auto text = (_isGroup
 		? tr::lng_sure_delete_group
 		: tr::lng_sure_delete_channel)(tr::now);
 	const auto deleteCallback = crl::guard(this, [=] {
-		deleteChannel();
+		deletePeer();
 	});
 	_navigation->parentController()->show(
 		Ui::MakeConfirmBox({
@@ -2830,28 +3130,8 @@ void Controller::deleteWithConfirmation() {
 		}));
 }
 
-void Controller::deleteChannel() {
-	Expects(_peer->isChannel());
-
-	const auto channel = _peer->asChannel();
-	const auto chat = channel->migrateFrom();
-
-	const auto session = &_peer->session();
-
-	_navigation->parentController()->hideLayer();
-	Core::App().closeChatFromWindows(channel);
-	if (chat) {
-		session->api().deleteConversation(chat, false);
-	}
-	session->api().request(MTPchannels_DeleteChannel(
-		channel->inputChannel
-	)).done([=](const MTPUpdates &result) {
-		session->api().applyUpdates(result);
-	//}).fail([=](const MTP::Error &error) {
-	//	if (error.type() == u"CHANNEL_TOO_LARGE"_q) {
-	//		Ui::show(Box<Ui::InformBox>(tr::lng_cant_delete_channel(tr::now)));
-	//	}
-	}).send();
+void Controller::deletePeer() {
+	Dialogs::DeleteManagedChatWithUndo(_navigation->uiShow(), _peer);
 }
 
 } // namespace
@@ -2872,7 +3152,7 @@ void EditPeerInfoBox::prepare() {
 		this,
 		_peer);
 	_focusRequests.events(
-	) | rpl::start_with_next(
+	) | rpl::on_next(
 		[=] { controller->setFocus(); },
 		lifetime());
 	auto content = controller->createContent();
@@ -2892,7 +3172,7 @@ object_ptr<Ui::SettingsButton> EditPeerInfoBox::CreateButton(
 	return CreateButton(
 		parent,
 		std::move(text),
-		std::move(count) | Ui::Text::ToWithEntities(),
+		std::move(count) | rpl::map(tr::marked),
 		std::move(callback),
 		st,
 		std::move(descriptor));
@@ -2936,7 +3216,7 @@ object_ptr<Ui::SettingsButton> EditPeerInfoBox::CreateButton(
 		rpl::duplicate(text),
 		std::move(labelText),
 		button->widthValue()
-	) | rpl::start_with_next([&st, label](
+	) | rpl::on_next([&st, label, button](
 			const QString &text,
 			const TextWithEntities &labelText,
 			int width) {
@@ -2946,11 +3226,25 @@ object_ptr<Ui::SettingsButton> EditPeerInfoBox::CreateButton(
 			- st.button.style.font->width(text)
 			- st.labelPosition.x();
 		const auto required = label->textMaxWidth();
-		label->resizeToWidth(std::min(required, available));
-		label->moveToRight(
-			st.labelPosition.x(),
-			st.labelPosition.y(),
-			width);
+		auto padding = st.button.padding;
+		if (required <= available) {
+			label->resizeToWidth(required);
+			label->moveToRight(
+				st.labelPosition.x(),
+				st.labelPosition.y(),
+				width);
+		} else {
+			// WHY: a value that does not fit beside the name goes under it.
+			label->resizeToWidth(std::min(
+				required,
+				width - st.button.padding.left() - st.labelPosition.x()));
+			label->moveToRight(
+				st.labelPosition.x(),
+				st.button.padding.top() + st.button.height,
+				width);
+			padding.setBottom(padding.bottom() + label->height());
+		}
+		button->setPaddingOverride(padding);
 	}, label->lifetime());
 
 	if (badge) {
@@ -2958,7 +3252,7 @@ object_ptr<Ui::SettingsButton> EditPeerInfoBox::CreateButton(
 			std::move(text),
 			label->widthValue(),
 			button->widthValue()
-		) | rpl::start_with_next([=](
+		) | rpl::on_next([=](
 				const QString &text,
 				int labelWidth,
 				int width) {
@@ -3017,4 +3311,23 @@ void ShowEditChatPermissions(
 		not_null<Window::SessionNavigation*> navigation,
 		not_null<PeerData*> peer) {
 	ShowEditPermissions(navigation, peer);
+}
+
+void ShowEditDirectMessages(
+		not_null<Window::SessionNavigation*> navigation,
+		not_null<ChannelData*> channel) {
+	const auto current = CurrentPricePerDirectMessage(channel);
+	const auto show = navigation->uiShow();
+	const auto save = [=](std::optional<int> value) {
+		const auto desired = value.value_or(-1);
+		if (desired != CurrentPricePerDirectMessage(channel)) {
+			SaveStarsPerMessage(show, channel, desired, [](bool) {});
+		}
+	};
+	show->showBox(
+		Box(
+			EditDirectMessagesPriceBox,
+			channel,
+			(current >= 0) ? current : std::optional<int>(),
+			save));
 }

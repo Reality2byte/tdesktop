@@ -7,12 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-#include "ui/round_rect.h"
-#include "ui/wrap/fade_wrap.h"
+#include "info/info_wrap_widget.h"
 #include "ui/effects/animations.h"
 #include "ui/effects/numbers_animation.h"
-#include "info/info_wrap_widget.h"
+#include "ui/wrap/fade_wrap.h"
+#include "ui/round_rect.h"
+#include "ui/rp_widget.h"
 
 namespace style {
 struct InfoTopBar;
@@ -44,6 +44,7 @@ class Section;
 struct TitleDescriptor {
 	rpl::producer<QString> title;
 	rpl::producer<QString> subtitle;
+	rpl::producer<QString> badge;
 };
 
 class TopBar : public Ui::RpWidget {
@@ -63,9 +64,7 @@ public:
 
 	void setTitle(TitleDescriptor descriptor);
 	void setStories(rpl::producer<Dialogs::Stories::Content> content);
-	void setStoriesArchive(bool archive);
 	void enableBackButton();
-	void highlight();
 
 	template <typename ButtonWidget>
 	ButtonWidget *addButton(base::unique_qptr<ButtonWidget> button) {
@@ -120,7 +119,6 @@ private:
 		Ui::FadeWrap<Ui::RpWidget> *button,
 		rpl::producer<bool> shown);
 	void removeButton(not_null<Ui::RpWidget*> button);
-	void startHighlightAnimation();
 	void updateControlsVisibility(anim::type animated);
 
 	[[nodiscard]] bool selectionMode() const;
@@ -131,12 +129,10 @@ private:
 	[[nodiscard]] bool computeCanForward() const;
 	[[nodiscard]] bool computeCanUnpinStories() const;
 	[[nodiscard]] bool computeCanToggleStoryPin() const;
+	[[nodiscard]] bool computeAllStoriesInProfile() const;
 	void updateSelectionState();
+	void updatePackSelectionControls();
 	void createSelectionControls();
-
-	void performForward();
-	void performDelete();
-	void performToggleStoryPin();
 
 	void setSearchField(
 		base::unique_qptr<Ui::InputField> field,
@@ -158,12 +154,11 @@ private:
 
 	const style::InfoTopBar &_st;
 	std::optional<Ui::RoundRect> _roundRect;
-	Ui::Animations::Simple _a_highlight;
-	bool _highlight = false;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _back;
 	std::vector<base::unique_qptr<Ui::RpWidget>> _buttons;
 	QPointer<Ui::FadeWrap<Ui::FlatLabel>> _title;
 	QPointer<Ui::FadeWrap<Ui::FlatLabel>> _subtitle;
+	QPointer<Ui::FadeWrap<Ui::FlatLabel>> _badge;
 
 	bool _searchModeEnabled = false;
 	bool _searchModeAvailable = false;
@@ -178,11 +173,12 @@ private:
 	bool _canForward = false;
 	bool _canToggleStoryPin = false;
 	bool _canUnpinStories = false;
-	bool _storiesArchive = false;
+	bool _allStoriesInProfile = false;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _cancelSelection;
 	QPointer<Ui::FadeWrap<Ui::LabelWithNumbers>> _selectionText;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _forward;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _delete;
+	QPointer<Ui::FadeWrap<Ui::IconButton>> _archive;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _toggleStoryInProfile;
 	QPointer<Ui::FadeWrap<Ui::IconButton>> _toggleStoryPin;
 	rpl::event_stream<SelectionAction> _selectionActionRequests;

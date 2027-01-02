@@ -28,6 +28,7 @@ class SparseIdsMergedSlice {
 public:
 	using UniversalMsgId = MsgId;
 	static constexpr MsgId kScheduledTopicId = ScheduledMaxMsgId;
+	static constexpr MsgId kSavedMusicTopicId = ScheduledMaxMsgId + 1;
 
 	struct Key {
 		Key(
@@ -180,7 +181,8 @@ private:
 	};
 	void requestMessages(RequestDirection direction);
 	void requestMessagesCount();
-	void fillSkippedAndSliceToLimits();
+	void fillSkippedAndSliceToLimits(
+		const base::flat_set<MsgId> *source = nullptr);
 	void sliceToLimits();
 
 	void mergeSliceData(

@@ -7,29 +7,29 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "passport/passport_form_controller.h"
 
+#include "base/call_delayed.h"
+#include "base/qthelp_url.h"
+#include "base/random.h"
+#include "base/unixtime.h"
+#include "boxes/passcode_box.h"
+#include "core/click_handler_types.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "lang/lang_hardcoded.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "mainwindow.h"
 #include "passport/passport_encryption.h"
 #include "passport/passport_panel_controller.h"
 #include "passport/passport_panel_edit_document.h"
-#include "ui/boxes/confirm_box.h"
-#include "boxes/passcode_box.h"
-#include "lang/lang_keys.h"
-#include "lang/lang_hardcoded.h"
-#include "base/random.h"
-#include "base/qthelp_url.h"
-#include "base/unixtime.h"
-#include "base/call_delayed.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
-#include "mainwindow.h"
-#include "window/window_session_controller.h"
-#include "core/click_handler_types.h"
-#include "ui/toast/toast.h"
-#include "ui/widgets/sent_code_field.h"
-#include "main/main_session.h"
+#include "storage/file_download_mtproto.h"
+#include "storage/file_upload.h"
 #include "storage/localimageloader.h"
 #include "storage/localstorage.h"
-#include "storage/file_upload.h"
-#include "storage/file_download_mtproto.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/toast/toast.h"
+#include "ui/widgets/sent_code_field.h"
+#include "window/window_session_controller.h"
 
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonArray>
@@ -1005,7 +1005,7 @@ void FormController::recoverPassword() {
 			pattern,
 			fields));
 		box->newPasswordSet(
-		) | rpl::start_with_next([=](const QByteArray &password) {
+		) | rpl::on_next([=](const QByteArray &password) {
 			if (password.isEmpty()) {
 				reloadPassword();
 			} else {
@@ -1014,7 +1014,7 @@ void FormController::recoverPassword() {
 		}, box->lifetime());
 
 		box->recoveryExpired(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			box->closeBox();
 		}, box->lifetime());
 	}).fail([=](const MTP::Error &error) {
@@ -1240,7 +1240,7 @@ rpl::producer<EditDocumentCountry> FormController::preferredLanguage(
 		if (countryCode.isEmpty()) {
 			return QString();
 		}
-		auto &langs = _passportConfig.languagesByCountryCode;
+		const auto &langs = _passportConfig.languagesByCountryCode;
 		const auto i = langs.find(countryCode);
 		return (i == end(langs)) ? QString() : i->second;
 	};
@@ -1300,7 +1300,7 @@ void FormController::fillNativeFromFallback() {
 		scheme.additionalShown
 	) | rpl::take(
 		1
-	) | rpl::start_with_next([=](Scheme::AdditionalVisibility v) {
+	) | rpl::on_next([=](Scheme::AdditionalVisibility v) {
 		if (v != Scheme::AdditionalVisibility::OnlyIfError) {
 			return;
 		}
@@ -1558,17 +1558,17 @@ void FormController::subscribeToUploader() {
 	using namespace Storage;
 
 	session().uploader().secureReady(
-	) | rpl::start_with_next([=](const UploadSecureDone &data) {
+	) | rpl::on_next([=](const UploadSecureDone &data) {
 		scanUploadDone(data);
 	}, _uploaderSubscriptions);
 
 	session().uploader().secureProgress(
-	) | rpl::start_with_next([=](const UploadSecureProgress &data) {
+	) | rpl::on_next([=](const UploadSecureProgress &data) {
 		scanUploadProgress(data);
 	}, _uploaderSubscriptions);
 
 	session().uploader().secureFailed(
-	) | rpl::start_with_next([=](const FullMsgId &fullId) {
+	) | rpl::on_next([=](const FullMsgId &fullId) {
 		scanUploadFail(fullId);
 	}, _uploaderSubscriptions);
 }
@@ -1787,6 +1787,10 @@ void FormController::loadFile(File &file) {
 	if (i != _fileLoaders.end()) {
 		return;
 	}
+	if (file.size < 0 || file.size > Storage::kMaxFileInMemory) {
+		fileLoadFail(key);
+		return;
+	}
 	file.downloadStatus.set(LoadStatus::Status::InProgress, 0);
 	const auto &[j, ok] = _fileLoaders.emplace(
 		key,
@@ -1809,7 +1813,7 @@ void FormController::loadFile(File &file) {
 			Data::kImageCacheTag));
 	const auto loader = j->second.get();
 	loader->updates(
-	) | rpl::start_with_next_error_done([=] {
+	) | rpl::on_next_error_done([=] {
 		fileLoadProgress(key, loader->currentOffset());
 	}, [=](FileLoader::Error error) {
 		fileLoadFail(key);
@@ -2166,7 +2170,8 @@ void FormController::startPhoneVerification(not_null<Value*> value) {
 			MTP_flags(0),
 			MTPVector<MTPbytes>(),
 			MTPstring(),
-			MTPBool())
+			MTPBool(),
+			MTPInputSimStatus()) // sim_status
 	)).done([=](const MTPauth_SentCode &result) {
 		result.match([&](const MTPDauth_sentCode &data) {
 			const auto next = data.vnext_type();
@@ -2591,7 +2596,7 @@ bool FormController::parseForm(const MTPaccount_AuthorizationForm &result) {
 		_form.values.emplace(type, std::move(parsed));
 	}
 	if (const auto url = data.vprivacy_policy_url()) {
-		_form.privacyPolicyUrl = qs(*url);
+		_form.privacyPolicyUrl = ValidateUrl(qs(*url));
 	}
 	for (const auto &required : data.vrequired_types().v) {
 		const auto row = CollectRequestedRow(required);

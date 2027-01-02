@@ -7,38 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/player/media_player_widget.h"
 
-#include "platform/platform_specific.h"
-#include "data/data_document.h"
-#include "data/data_session.h"
-#include "data/data_peer.h"
 #include "core/application.h"
 #include "core/core_settings.h"
-#include "ui/widgets/labels.h"
-#include "ui/widgets/continuous_sliders.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/widgets/dropdown_menu.h"
-#include "ui/widgets/menu/menu_action.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/text/format_values.h"
-#include "ui/text/format_song_document_name.h"
-#include "lang/lang_keys.h"
-#include "media/audio/media_audio.h"
-#include "media/view/media_view_playback_progress.h"
-#include "media/player/media_player_button.h"
-#include "media/player/media_player_instance.h"
-#include "media/player/media_player_dropdown.h"
-#include "media/player/media_player_volume_controller.h"
+#include "data/data_document.h"
+#include "data/data_peer.h"
+#include "data/data_session.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "storage/storage_account.h"
+#include "lang/lang_keys.h"
+#include "lang/lang_tag.h"
 #include "main/main_session.h"
+#include "media/audio/media_audio.h"
+#include "media/player/media_player_button.h"
+#include "media/player/media_player_dropdown.h"
+#include "media/player/media_player_instance.h"
+#include "media/player/media_player_volume_controller.h"
+#include "media/view/media_view_playback_progress.h"
+#include "ui/text/format_song_document_name.h"
+#include "ui/text/format_values.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/continuous_sliders.h"
+#include "ui/widgets/dropdown_menu.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/shadow.h"
+#include "ui/wrap/fade_wrap.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_media_player.h"
-#include "styles/style_media_view.h"
-#include "styles/style_chat.h" // expandedMenuSeparator.
 
 namespace Media {
 namespace Player {
@@ -78,9 +73,19 @@ Widget::Widget(
 		[=](bool over) { markOver(over); },
 		[=](bool lastNonDefault) { return speedLookup(lastNonDefault); },
 		[=](float64 speed) { saveSpeed(speed); })) {
+	_speedController->setApplySpeed([=](float64 speed) {
+		instance()->setPlaybackSpeed(speed);
+	});
 	_speedController->realtimeValue(
-	) | rpl::start_with_next([=](float64 speed) {
+	) | rpl::on_next([=](float64 speed) {
 		_speedToggle->setSpeed(speed);
+		_speedToggle->setAccessibleName(tr::lng_mediaview_playback_speed(
+			tr::now,
+			lt_speed,
+			(QString::number(base::SafeRound(speed * 10) / 10.).replace(
+				'.',
+				Lang::DecimalPoint())
+				+ 'x')));
 	}, _speedToggle->lifetime());
 	_speedToggle->finishAnimating();
 
@@ -89,6 +94,11 @@ Widget::Widget(
 	resize(width(), st::mediaPlayerHeight + st::lineWidth);
 
 	setupRightControls();
+
+	_volumeToggle->setAccessibleName(tr::lng_ringtones_box_volume(tr::now));
+	_repeatToggle->setAccessibleName(tr::lng_schedule_repeat_label(tr::now));
+	_orderToggle->setAccessibleName(tr::lng_sr_playback_order(tr::now));
+	_close->setAccessibleName(tr::lng_sr_player_close(tr::now));
 
 	_nameLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
 	_timeLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -127,12 +137,12 @@ Widget::Widget(
 		mixer()->setSongVolume(volume);
 	});
 	Core::App().settings().songVolumeChanges(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updateVolumeToggleIcon();
 	}, lifetime());
 
 	Core::App().settings().playerRepeatModeValue(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updateRepeatToggleIcon();
 	}, lifetime());
 
@@ -150,23 +160,33 @@ Widget::Widget(
 	});
 
 	_speedController->saved(
-	) | rpl::start_with_next([=] {
-		instance()->updateVoicePlaybackSpeed();
+	) | rpl::on_next([=] {
+		instance()->updatePlaybackSpeed();
+	}, lifetime());
+
+	rpl::merge(
+		Core::App().settings().voicePlaybackSpeedChanges() | rpl::to_empty,
+		Core::App().settings().audioPlaybackSpeedChanges() | rpl::to_empty
+	) | rpl::on_next([=] {
+		_speedController->reloadFromLookup();
 	}, lifetime());
 
 	instance()->trackChanged(
 	) | rpl::filter([=](AudioMsgId::Type type) {
 		return (type == _type);
-	}) | rpl::start_with_next([=](AudioMsgId::Type type) {
+	}) | rpl::on_next([=](AudioMsgId::Type type) {
 		handleSongChange();
 		updateControlsVisibility();
 		updateLabelsGeometry();
 	}, lifetime());
 
-	instance()->tracksFinished(
-	) | rpl::filter([=](AudioMsgId::Type type) {
-		return (type == AudioMsgId::Type::Voice);
-	}) | rpl::start_with_next([=](AudioMsgId::Type type) {
+	rpl::merge(
+		instance()->tracksFinished(
+		) | rpl::filter([=](AudioMsgId::Type type) {
+			return (type == AudioMsgId::Type::Voice);
+		}) | rpl::to_empty,
+		instance()->stops(AudioMsgId::Type::Voice)
+	) | rpl::on_next([=] {
 		_voiceIsActive = false;
 		const auto currentSong = instance()->current(AudioMsgId::Type::Song);
 		const auto songState = instance()->getState(AudioMsgId::Type::Song);
@@ -176,7 +196,7 @@ Widget::Widget(
 	}, lifetime());
 
 	instance()->updatedNotifier(
-	) | rpl::start_with_next([=](const TrackState &state) {
+	) | rpl::on_next([=](const TrackState &state) {
 		handleSongUpdate(state);
 	}, lifetime());
 
@@ -188,7 +208,7 @@ Widget::Widget(
 	}));
 	_volumeToggle->installEventFilter(_volume.get());
 	_volume->events(
-	) | rpl::start_with_next([=](not_null<QEvent*> e) {
+	) | rpl::on_next([=](not_null<QEvent*> e) {
 		if (e->type() == QEvent::Enter) {
 			markOver(true);
 		} else if (e->type() == QEvent::Leave) {
@@ -200,22 +220,69 @@ Widget::Widget(
 	hidePlaylistOn(_close);
 	hidePlaylistOn(_rightControls);
 
+	hideDropdownsOn(_volumeToggle);
+	hideDropdownsOn(_orderToggle);
+	hideDropdownsOn(_speedToggle);
+
+	const auto otherDropdownCheck = [=](QPoint globalPosition) {
+		return overDropdownControl(globalPosition);
+	};
+	_orderController->setOtherDropdownCheck(otherDropdownCheck);
+	_speedController->setOtherDropdownCheck(otherDropdownCheck);
+
 	setType(AudioMsgId::Type::Song);
+	_playPause->finishTransform();
 }
 
 void Widget::hidePlaylistOn(not_null<Ui::RpWidget*> widget) {
 	widget->events(
 	) | rpl::filter([=](not_null<QEvent*> e) {
 		return (e->type() == QEvent::Enter);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		updateOverLabelsState(false);
 	}, widget->lifetime());
+}
+
+void Widget::hideDropdownsOn(not_null<Ui::RpWidget*> widget) {
+	widget->events(
+	) | rpl::filter([=](not_null<QEvent*> e) {
+		return (e->type() == QEvent::Enter);
+	}) | rpl::on_next([=] {
+		hideDropdowns(widget);
+	}, widget->lifetime());
+}
+
+bool Widget::overDropdownControl(QPoint globalPosition) const {
+	const auto over = [&](not_null<Ui::RpWidget*> control) {
+		return !control->isHidden()
+			&& control->rect().contains(
+				control->mapFromGlobal(globalPosition));
+	};
+	return over(_volumeToggle)
+		|| over(_orderToggle)
+		|| over(_speedToggle);
+}
+
+void Widget::hideDropdowns(not_null<Ui::RpWidget*> except) {
+	if (except.get() != _volumeToggle.data()) {
+		_volume->hideFast();
+	}
+	if (except.get() != _orderToggle.data()) {
+		if (const auto menu = _orderController->menu()) {
+			menu->hideFast();
+		}
+	}
+	if (except.get() != _speedToggle.data()) {
+		if (const auto menu = _speedController->menu()) {
+			menu->hideFast();
+		}
+	}
 }
 
 void Widget::setupRightControls() {
 	const auto raw = rightControls();
 	raw->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(raw);
 		const auto &icon = st::mediaPlayerControlsFade;
 		const auto fade = QRect(0, 0, icon.width(), raw->height());
@@ -389,7 +456,8 @@ void Widget::updateControlsWrapVisibility() {
 
 void Widget::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
-	auto fill = e->rect().intersected(QRect(0, 0, width(), st::mediaPlayerHeight));
+	auto fill = e->rect().intersected(
+		QRect(0, 0, width(), st::mediaPlayerHeight + st::lineWidth));
 	if (!fill.isEmpty()) {
 		p.fillRect(fill, st::mediaPlayerBg);
 	}
@@ -430,11 +498,19 @@ void Widget::saveOrder(OrderMode mode) {
 }
 
 float64 Widget::speedLookup(bool lastNonDefault) const {
-	return Core::App().settings().voicePlaybackSpeed(lastNonDefault);
+	const auto &settings = Core::App().settings();
+	return (_type == AudioMsgId::Type::Song)
+		? settings.audioPlaybackSpeed(lastNonDefault)
+		: settings.voicePlaybackSpeed(lastNonDefault);
 }
 
 void Widget::saveSpeed(float64 speed) {
-	Core::App().settings().setVoicePlaybackSpeed(speed);
+	auto &settings = Core::App().settings();
+	if (_type == AudioMsgId::Type::Song) {
+		settings.setAudioPlaybackSpeed(speed);
+	} else {
+		settings.setVoicePlaybackSpeed(speed);
+	}
 	Core::App().saveSettingsDelayed();
 }
 
@@ -600,7 +676,7 @@ void Widget::setType(AudioMsgId::Type type) {
 		updateOverLabelsState(_labelsOver);
 		_playlistChangesLifetime = instance()->playlistChanges(
 			_type
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			handlePlaylistUpdate();
 		});
 		// maybe the type change causes a change of the button layout
@@ -625,11 +701,14 @@ void Widget::handleSongUpdate(const TrackState &state) {
 	if (instance()->isSeeking(_type)) {
 		showPause = true;
 	}
-	_playPause->setIconOverride(state.id.audio()->loading()
-		? &st::mediaPlayerCancelIcon
+	_playPause->setState(state.id.audio()->loading()
+		? PlayButton::State::Cancel
 		: showPause
-		? &st::mediaPlayerPauseIcon
-		: nullptr);
+		? PlayButton::State::Pause
+		: PlayButton::State::Play);
+	_playPause->setAccessibleName(showPause
+		? tr::lng_shortcuts_media_pause(tr::now)
+		: tr::lng_shortcuts_media_play(tr::now));
 
 	updateTimeText(state);
 }
@@ -649,7 +728,8 @@ void Widget::updateTimeText(const TrackState &state) {
 	_lastDurationMs = (state.length * 1000LL) / frequency;
 
 	if (document->loading()) {
-		_time = QString::number(qRound(document->progress() * 100)) + '%';
+		const auto progress = document->progress() * 100;
+		_time = QString::number(int(base::SafeRound(progress))) + '%';
 		_playbackSlider->setDisabled(true);
 	} else {
 		display = display / frequency;
@@ -687,48 +767,13 @@ void Widget::handleSongChange() {
 		return;
 	}
 	_lastSongId = current;
+	_speedController->reloadFromLookup();
 
 	auto textWithEntities = TextWithEntities();
 	if (document->isVoiceMessage() || document->isVideoMessage()) {
-		if (const auto item = document->owner().message(current.contextId())) {
-			const auto name = (!item->out() || item->isPost())
-				? item->fromOriginal()->name()
-				: tr::lng_from_you(tr::now);
-			const auto date = [item] {
-				const auto parsed = ItemDateTime(item);
-				const auto date = parsed.date();
-				const auto time = QLocale().toString(parsed.time(), QLocale::ShortFormat);
-				const auto today = QDateTime::currentDateTime().date();
-				if (date == today) {
-					return tr::lng_player_message_today(
-						tr::now,
-						lt_time,
-						time);
-				} else if (date.addDays(1) == today) {
-					return tr::lng_player_message_yesterday(
-						tr::now,
-						lt_time,
-						time);
-				}
-				return tr::lng_player_message_date(
-					tr::now,
-					lt_date,
-					langDayOfMonthFull(date),
-					lt_time,
-					time);
-			};
-
-			textWithEntities.text = name + ' ' + date();
-			textWithEntities.entities.append(EntityInText(
-				EntityType::Semibold,
-				0,
-				name.size(),
-				QString()));
-		} else if (document->isVideoMessage()) {
-			textWithEntities.text = tr::lng_media_round(tr::now);
-		} else {
-			textWithEntities.text = tr::lng_media_audio(tr::now);
-		}
+		textWithEntities = Ui::Text::FormatVoiceName(
+			document,
+			current.contextId()).textWithEntities(true);
 	} else {
 		textWithEntities = Ui::Text::FormatSongNameFor(document)
 			.textWithEntities(true);
@@ -761,11 +806,13 @@ void Widget::createPrevNextButtons() {
 		_previousTrack->setClickedCallback([=]() {
 			instance()->previous(_type);
 		});
+		_previousTrack->setAccessibleName(tr::lng_shortcuts_media_previous(tr::now));
 		_nextTrack.create(this, st::mediaPlayerNextButton);
 		_nextTrack->show();
 		_nextTrack->setClickedCallback([=]() {
 			instance()->next(_type);
 		});
+		_nextTrack->setAccessibleName(tr::lng_shortcuts_media_next(tr::now));
 		hidePlaylistOn(_previousTrack);
 		hidePlaylistOn(_nextTrack);
 		updatePlayPrevNextPositions();

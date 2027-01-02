@@ -8,26 +8,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "api/api_todo_lists.h"
 
 #include "api/api_editing.h"
+#include "api/api_sending.h"
 #include "apiwrap.h"
 #include "base/random.h"
 #include "data/business/data_shortcut_messages.h" // ShortcutIdToMTP
 #include "data/data_changes.h"
 #include "data/data_histories.h"
-#include "data/data_todo_list.h"
 #include "data/data_session.h"
+#include "data/data_todo_list.h"
 #include "history/history.h"
 #include "history/history_item.h"
-#include "history/history_item_helpers.h" // ShouldSendSilent
 #include "main/main_session.h"
 
 namespace Api {
 namespace {
 
 constexpr auto kSendTogglesDelay = 3 * crl::time(1000);
-
-[[nodiscard]] TimeId UnixtimeFromMsgId(mtpMsgId msgId) {
-	return TimeId(msgId >> 32);
-}
 
 } // namespace
 
@@ -42,52 +38,16 @@ void TodoLists::create(
 		SendAction action,
 		Fn<void()> done,
 		Fn<void(QString)> fail) {
-	_session->api().sendAction(action);
-
+	auto starsPaid = 0;
+	const auto sendFlags = PrepareSendMedia(_session, action, starsPaid);
 	const auto history = action.history;
 	const auto peer = history->peer;
 	const auto topicRootId = action.replyTo.messageId
 		? action.replyTo.topicRootId
 		: 0;
 	const auto monoforumPeerId = action.replyTo.monoforumPeerId;
-	auto sendFlags = MTPmessages_SendMedia::Flags(0);
-	if (action.replyTo) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_reply_to;
-	}
 	const auto clearCloudDraft = action.clearDraft;
-	if (clearCloudDraft) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_clear_draft;
-		history->clearLocalDraft(topicRootId, monoforumPeerId);
-		history->clearCloudDraft(topicRootId, monoforumPeerId);
-		history->startSavingCloudDraft(topicRootId, monoforumPeerId);
-	}
-	const auto silentPost = ShouldSendSilent(peer, action.options);
-	const auto starsPaid = std::min(
-		peer->starsPerMessageChecked(),
-		action.options.starsApproved);
-	if (silentPost) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_silent;
-	}
-	if (action.options.scheduled) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_schedule_date;
-	}
-	if (action.options.shortcutId) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_quick_reply_shortcut;
-	}
-	if (action.options.effectId) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_effect;
-	}
-	if (action.options.suggest) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
-	}
-	if (starsPaid) {
-		action.options.starsApproved -= starsPaid;
-		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
-	}
 	const auto sendAs = action.options.sendAs;
-	if (sendAs) {
-		sendFlags |= MTPmessages_SendMedia::Flag::f_send_as;
-	}
 	auto &histories = history->owner().histories();
 	const auto randomId = base::RandomValue<uint64>();
 	histories.sendPreparedMessage(
@@ -96,15 +56,17 @@ void TodoLists::create(
 		randomId,
 		Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
 			MTP_flags(sendFlags),
-			peer->input,
+			peer->input(),
 			Data::Histories::ReplyToPlaceholder(),
 			TodoListDataToInputMedia(&data),
 			MTP_string(),
+			MTPVector<MTPTranscriptionTimestamp>(), // transcription_timestamps
 			MTP_long(randomId),
 			MTPReplyMarkup(),
 			MTPVector<MTPMessageEntity>(),
 			MTP_int(action.options.scheduled),
-			(sendAs ? sendAs->input : MTP_inputPeerEmpty()),
+			MTP_int(action.options.scheduleRepeatPeriod),
+			(sendAs ? sendAs->input() : MTP_inputPeerEmpty()),
 			Data::ShortcutIdToMTP(_session, action.options.shortcutId),
 			MTP_long(action.options.effectId),
 			MTP_long(starsPaid),
@@ -164,7 +126,7 @@ void TodoLists::add(
 	}
 	const auto session = _session;
 	_session->api().request(MTPmessages_AppendTodoList(
-		item->history()->peer->input,
+		item->history()->peer->input(),
 		MTP_int(item->id.bare),
 		TodoListItemsToMTP(&item->history()->session(), items)
 	)).done([=](const MTPUpdates &result) {
@@ -230,7 +192,7 @@ void TodoLists::send(FullMsgId itemId, Accumulated &entry) {
 	auto incompleted = entry.incompleted
 		| ranges::views::transform([](int id) { return MTP_int(id); });
 	entry.requestId = _api.request(MTPmessages_ToggleTodoCompleted(
-		item->history()->peer->input,
+		item->history()->peer->input(),
 		MTP_int(item->id),
 		MTP_vector_from_range(completed),
 		MTP_vector_from_range(incompleted)

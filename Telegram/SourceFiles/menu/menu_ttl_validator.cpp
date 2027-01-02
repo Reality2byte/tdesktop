@@ -18,10 +18,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "menu/menu_ttl.h"
 #include "ui/layers/generic_box.h"
 #include "ui/layers/show.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
 #include "ui/text/format_values.h"
-#include "styles/style_chat.h"
+
 #include "styles/style_menu_icons.h"
 
 namespace TTLMenu {
@@ -76,7 +74,7 @@ Args TTLValidator::createArgs() const {
 		}
 		state->savingPeriod = period;
 		state->savingRequestId = api.request(MTPmessages_SetHistoryTTL(
-			peer->input,
+			peer->input(),
 			MTP_int(period)
 		)).done([=](const MTPUpdates &result) {
 			peer->session().api().applyUpdates(result);
@@ -96,9 +94,9 @@ Args TTLValidator::createArgs() const {
 		lt_link,
 		tr::lng_ttl_edit_about2_link(
 		) | rpl::map([=](const QString &s) {
-			return Ui::Text::Link(s, "tg://settings/auto_delete");
+			return tr::link(s, "tg://settings/auto_delete");
 		}),
-		Ui::Text::WithEntities);
+		tr::marked);
 	auto about = rpl::combine(
 		std::move(about1),
 		std::move(about2)

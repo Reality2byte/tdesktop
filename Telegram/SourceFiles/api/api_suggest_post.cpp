@@ -9,13 +9,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "apiwrap.h"
 #include "base/unixtime.h"
+#include "boxes/transfer_gift_box.h"
 #include "chat_helpers/message_field.h"
+#include "core/application.h"
 #include "core/click_handler_types.h"
 #include "data/components/credits.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
 #include "data/data_saved_sublist.h"
+#include "data/data_session.h"
 #include "history/view/controls/history_view_suggest_options.h"
 #include "history/history.h"
 #include "history/history_item.h"
@@ -23,15 +25,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_item_helpers.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "mainwindow.h"
+#include "mainwidget.h"
+#include "mtproto/mtproto_response.h"
 #include "settings/settings_credits_graphics.h"
-#include "ui/boxes/choose_date_time.h"
-#include "ui/layers/generic_box.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/text/text_utilities.h"
+#include "ui/boxes/emoji_stake_box.h" // InsufficientTonBox
+#include "ui/layers/generic_box.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/popup_menu.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
@@ -44,7 +47,7 @@ void SendApproval(
 		not_null<HistoryItem*> item,
 		TimeId scheduleDate = 0) {
 	using Flag = MTPmessages_ToggleSuggestedPostApproval::Flag;
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
 	if (!suggestion
 		|| suggestion->accepted
 		|| suggestion->rejected
@@ -56,7 +59,7 @@ void SendApproval(
 	const auto session = &show->session();
 	const auto finish = [=] {
 		if (const auto item = session->data().message(id)) {
-			const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+			const auto suggestion = item->Get<HistoryMessageSuggestion>();
 			if (suggestion) {
 				suggestion->requestId = 0;
 			}
@@ -65,7 +68,7 @@ void SendApproval(
 	suggestion->requestId = session->api().request(
 		MTPmessages_ToggleSuggestedPostApproval(
 			MTP_flags(scheduleDate ? Flag::f_schedule_date : Flag()),
-			item->history()->peer->input,
+			item->history()->peer->input(),
 			MTP_int(item->id.bare),
 			MTP_int(scheduleDate),
 			MTPstring()) // reject_comment
@@ -73,7 +76,7 @@ void SendApproval(
 		session->api().applyUpdates(result);
 		finish();
 	}).fail([=](const MTP::Error &error) {
-		show->showToast(error.type());
+		MTP::ShowErrorFallback(show, error);
 		finish();
 	}).send();
 }
@@ -83,7 +86,7 @@ void ConfirmApproval(
 		not_null<HistoryItem*> item,
 		TimeId scheduleDate = 0,
 		Fn<void()> accepted = nullptr) {
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
 	if (!suggestion
 		|| suggestion->accepted
 		|| suggestion->rejected
@@ -100,9 +103,9 @@ void ConfirmApproval(
 				credits->tonLoad();
 				return;
 			} else if (price > credits->tonBalance()) {
-				const auto peer = item->history()->peer;
+				const auto session = &item->history()->session();
 				show->show(
-					Box(HistoryView::InsufficientTonBox, peer, price));
+					Box(Ui::InsufficientTonBox, session, price));
 				return;
 			}
 		} else {
@@ -153,13 +156,13 @@ void ConfirmApproval(
 			? tr::lng_suggest_accept_text(
 				tr::now,
 				lt_from,
-				Ui::Text::Bold(item->from()->shortName()),
-				Ui::Text::WithEntities)
+				tr::bold(item->from()->shortName()),
+				tr::marked)
 			: tr::lng_suggest_accept_text_to(
 				tr::now,
 				lt_channel,
-				Ui::Text::Bold(channelName),
-				Ui::Text::WithEntities);
+				tr::bold(channelName),
+				tr::marked);
 		if (price) {
 			text.append("\n\n").append(admin
 				? (scheduleDate
@@ -170,12 +173,12 @@ void ConfirmApproval(
 							lt_count_decimal,
 							amount.value(),
 							lt_channel,
-							Ui::Text::Bold(channelName),
+							tr::bold(channelName),
 							lt_percent,
 							TextWithEntities{ commission },
 							lt_date,
-							Ui::Text::Bold(date),
-							Ui::Text::RichLangValue)
+							tr::bold(date),
+							tr::rich)
 					: (amount.stars()
 						? tr::lng_suggest_accept_receive_now_stars
 						: tr::lng_suggest_accept_receive_now_ton)(
@@ -183,10 +186,10 @@ void ConfirmApproval(
 							lt_count_decimal,
 							amount.value(),
 							lt_channel,
-							Ui::Text::Bold(channelName),
+							tr::bold(channelName),
 							lt_percent,
 							TextWithEntities{ commission },
-							Ui::Text::RichLangValue))
+							tr::rich))
 				: (scheduleDate
 					? (amount.stars()
 						? tr::lng_suggest_accept_pay_stars
@@ -195,25 +198,25 @@ void ConfirmApproval(
 							lt_count_decimal,
 							amount.value(),
 							lt_date,
-							Ui::Text::Bold(date),
-							Ui::Text::RichLangValue)
+							tr::bold(date),
+							tr::rich)
 					: (amount.stars()
 						? tr::lng_suggest_accept_pay_now_stars
 						: tr::lng_suggest_accept_pay_now_ton)(
 							tr::now,
 							lt_count_decimal,
 							amount.value(),
-							Ui::Text::RichLangValue)));
+							tr::rich)));
 			if (admin) {
 				text.append(' ').append(
 					tr::lng_suggest_accept_receive_if(
 						tr::now,
-						Ui::Text::RichLangValue));
+						tr::rich));
 				if (price.stars()) {
 					text.append("\n\n").append(
 						tr::lng_suggest_options_stars_warning(
 							tr::now,
-							Ui::Text::RichLangValue));
+							tr::rich));
 				}
 			}
 		}
@@ -223,7 +226,7 @@ void ConfirmApproval(
 			.confirmText = tr::lng_suggest_accept_send(),
 			.title = tr::lng_suggest_accept_title(),
 		});
-		*callback = [=, weak = Ui::MakeWeak(box)] {
+		*callback = [=, weak = base::make_weak(box)] {
 			if (const auto onstack = accepted) {
 				onstack();
 			}
@@ -232,7 +235,7 @@ void ConfirmApproval(
 				return;
 			}
 			SendApproval(show, item, scheduleDate);
-			if (const auto strong = weak.data()) {
+			if (const auto strong = weak.get()) {
 				strong->closeBox();
 			}
 		};
@@ -244,7 +247,7 @@ void SendDecline(
 		not_null<HistoryItem*> item,
 		const QString &comment) {
 	using Flag = MTPmessages_ToggleSuggestedPostApproval::Flag;
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
 	if (!suggestion
 		|| suggestion->accepted
 		|| suggestion->rejected
@@ -256,7 +259,7 @@ void SendDecline(
 	const auto session = &show->session();
 	const auto finish = [=] {
 		if (const auto item = session->data().message(id)) {
-			const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+			const auto suggestion = item->Get<HistoryMessageSuggestion>();
 			if (suggestion) {
 				suggestion->requestId = 0;
 			}
@@ -266,7 +269,7 @@ void SendDecline(
 		MTPmessages_ToggleSuggestedPostApproval(
 			MTP_flags(Flag::f_reject
 				| (comment.isEmpty() ? Flag() : Flag::f_reject_comment)),
-			item->history()->peer->input,
+			item->history()->peer->input(),
 			MTP_int(item->id.bare),
 			MTPint(), // schedule_date
 			MTP_string(comment))
@@ -274,7 +277,7 @@ void SendDecline(
 		session->api().applyUpdates(result);
 		finish();
 	}).fail([=](const MTP::Error &error) {
-		show->showToast(error.type());
+		MTP::ShowErrorFallback(show, error);
 		finish();
 	}).send();
 }
@@ -283,9 +286,9 @@ void RequestApprovalDate(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<HistoryItem*> item) {
 	const auto id = item->fullId();
-	const auto weak = std::make_shared<QPointer<Ui::BoxContent>>();
+	const auto weak = std::make_shared<base::weak_qptr<Ui::BoxContent>>();
 	const auto close = [=] {
-		if (const auto strong = weak->data()) {
+		if (const auto strong = weak->get()) {
 			strong->closeBox();
 		}
 	};
@@ -320,12 +323,12 @@ void RequestDeclineComment(
 			.text = (admin
 				? tr::lng_suggest_decline_text(
 					lt_from,
-					rpl::single(Ui::Text::Bold(item->from()->shortName())),
-					Ui::Text::WithEntities)
+					rpl::single(tr::bold(item->from()->shortName())),
+					tr::marked)
 				: tr::lng_suggest_decline_text_to(
 					lt_channel,
-					rpl::single(Ui::Text::Bold(channelName)),
-					Ui::Text::WithEntities)),
+					rpl::single(tr::bold(channelName)),
+					tr::marked)),
 			.confirmed = [=](Fn<void()> close) { (*callback)(); close(); },
 			.confirmText = tr::lng_suggest_action_decline(),
 			.confirmStyle = &st::attentionBoxButton,
@@ -339,18 +342,18 @@ void RequestDeclineComment(
 		box->setFocusCallback([=] {
 			reason->setFocusFast();
 		});
-		*callback = [=, weak = Ui::MakeWeak(box)] {
+		*callback = [=, weak = base::make_weak(box)] {
 			const auto item = show->session().data().message(id);
 			if (!item) {
 				return;
 			}
 			SendDecline(show, item, reason->getLastText().trimmed());
-			if (const auto strong = weak.data()) {
+			if (const auto strong = weak.get()) {
 				strong->closeBox();
 			}
 		};
 		reason->submits(
-		) | rpl::start_with_next([=](Qt::KeyboardModifiers modifiers) {
+		) | rpl::on_next([=](Qt::KeyboardModifiers modifiers) {
 			if (!(modifiers & Qt::ShiftModifier)) {
 				(*callback)();
 			}
@@ -365,13 +368,16 @@ void SendSuggest(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<HistoryItem*> item,
 		std::shared_ptr<SendSuggestState> state,
-		Fn<void(SuggestPostOptions&)> modify,
+		Fn<void(SuggestOptions&)> modify,
 		Fn<void()> done = nullptr,
 		int starsApproved = 0) {
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
 	const auto id = item->fullId();
-	const auto withPaymentApproved = [=](int stars) {
-		if (const auto item = show->session().data().message(id)) {
+	const auto withPaymentApproved = [=, weak = std::weak_ptr(state)](
+			int stars) {
+		const auto state = weak.lock();
+		const auto item = show->session().data().message(id);
+		if (state && item) {
 			SendSuggest(show, item, state, modify, done, stars);
 		}
 	};
@@ -416,20 +422,20 @@ void SendSuggest(
 void SuggestApprovalDate(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<HistoryItem*> item) {
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
 	if (!suggestion) {
 		return;
 	}
 	const auto id = item->fullId();
 	const auto state = std::make_shared<SendSuggestState>();
-	const auto weak = std::make_shared<QPointer<Ui::BoxContent>>();
+	const auto weak = std::make_shared<base::weak_qptr<Ui::BoxContent>>();
 	const auto done = [=](TimeId result) {
 		const auto item = show->session().data().message(id);
 		if (!item) {
 			return;
 		}
 		const auto close = [=] {
-			if (const auto strong = weak->data()) {
+			if (const auto strong = weak->get()) {
 				strong->closeBox();
 			}
 		};
@@ -437,7 +443,7 @@ void SuggestApprovalDate(
 			show,
 			item,
 			state,
-			[=](SuggestPostOptions &options) { options.date = result; },
+			[=](SuggestOptions &options) { options.date = result; },
 			close);
 	};
 	using namespace HistoryView;
@@ -454,18 +460,18 @@ void SuggestApprovalDate(
 void SuggestOfferForMessage(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<HistoryItem*> item,
-		SuggestPostOptions values,
+		SuggestOptions values,
 		HistoryView::SuggestMode mode) {
 	const auto id = item->fullId();
 	const auto state = std::make_shared<SendSuggestState>();
-	const auto weak = std::make_shared<QPointer<Ui::BoxContent>>();
-	const auto done = [=](SuggestPostOptions result) {
+	const auto weak = std::make_shared<base::weak_qptr<Ui::BoxContent>>();
+	const auto done = [=](SuggestOptions result) {
 		const auto item = show->session().data().message(id);
 		if (!item) {
 			return;
 		}
 		const auto close = [=] {
-			if (const auto strong = weak->data()) {
+			if (const auto strong = weak->get()) {
 				strong->closeBox();
 			}
 		};
@@ -473,7 +479,7 @@ void SuggestOfferForMessage(
 			show,
 			item,
 			state,
-			[=](SuggestPostOptions &options) { options = result; },
+			[=](SuggestOptions &options) { options = result; },
 			close);
 	};
 	using namespace HistoryView;
@@ -490,18 +496,61 @@ void SuggestOfferForMessage(
 void SuggestApprovalPrice(
 		std::shared_ptr<Main::SessionShow> show,
 		not_null<HistoryItem*> item) {
-	const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
-	if (!suggestion) {
+	const auto values = SuggestOptionsFromItem(item);
+	if (!values) {
 		return;
 	}
 	using namespace HistoryView;
-	SuggestOfferForMessage(show, item, {
-		.exists = uint32(1),
-		.priceWhole = uint32(suggestion->price.whole()),
-		.priceNano = uint32(suggestion->price.nano()),
-		.ton = uint32(suggestion->price.ton() ? 1 : 0),
-		.date = suggestion->date,
-	}, SuggestMode::Change);
+	SuggestOfferForMessage(show, item, values, SuggestMode::Change);
+}
+
+void ConfirmGiftSaleAccept(
+		not_null<Window::SessionController*> window,
+		not_null<HistoryItem*> item,
+		not_null<HistoryMessageSuggestion*> suggestion) {
+	ShowGiftSaleAcceptBox(window, item, suggestion);
+}
+
+void ConfirmGiftSaleDecline(
+		not_null<Window::SessionController*> window,
+		not_null<HistoryItem*> item,
+		not_null<HistoryMessageSuggestion*> suggestion) {
+	ShowGiftSaleRejectBox(window, item, suggestion);
+}
+
+void RespondToNoForwardsRequest(
+		not_null<Window::SessionController*> controller,
+		not_null<HistoryItem*> item,
+		not_null<HistoryServiceNoForwardsRequest*> request,
+		bool accept) {
+	if (request->requestId) {
+		return;
+	}
+	const auto show = controller->uiShow();
+	const auto id = item->fullId();
+	const auto session = &item->history()->session();
+	const auto peer = item->history()->peer;
+	const auto msgId = item->id;
+	const auto finish = [=] {
+		if (const auto item = session->data().message(id)) {
+			if (const auto r = item->Get<HistoryServiceNoForwardsRequest>()) {
+				r->requestId = 0;
+			}
+		}
+	};
+	using Flag = MTPmessages_ToggleNoForwards::Flag;
+	request->requestId = session->api().request(MTPmessages_ToggleNoForwards(
+		MTP_flags(Flag::f_request_msg_id),
+		peer->input(),
+		MTP_bool(!accept),
+		MTP_int(msgId)
+	)).done([=](const MTPUpdates &result) {
+		session->api().applyUpdates(result);
+		finish();
+	}).fail([=](const MTP::Error &error) {
+		MTP::ShowErrorFallback(show, error);
+		finish();
+	}).send();
 }
 
 } // namespace
@@ -521,9 +570,15 @@ std::shared_ptr<ClickHandler> AcceptClickHandler(
 			return;
 		}
 		const auto show = controller->uiShow();
-		const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
-		if (!suggestion) {
+		const auto suggestion = item->Get<HistoryMessageSuggestion>();
+		const auto nfRequest = item->Get<HistoryServiceNoForwardsRequest>();
+		if (!suggestion && !nfRequest) {
 			return;
+		} else if (nfRequest) {
+			RespondToNoForwardsRequest(controller, item, nfRequest, true);
+			return;
+		} else if (suggestion->gift) {
+			ConfirmGiftSaleAccept(controller, item, suggestion);
 		} else if (!suggestion->date) {
 			RequestApprovalDate(show, item);
 		} else {
@@ -546,7 +601,17 @@ std::shared_ptr<ClickHandler> DeclineClickHandler(
 		if (!item) {
 			return;
 		}
-		RequestDeclineComment(controller->uiShow(), item);
+		const auto nfRequest = item->Get<HistoryServiceNoForwardsRequest>();
+		if (nfRequest) {
+			RespondToNoForwardsRequest(controller, item, nfRequest, false);
+			return;
+		}
+		const auto suggestion = item->Get<HistoryMessageSuggestion>();
+		if (suggestion && suggestion->gift) {
+			ConfirmGiftSaleDecline(controller, item, suggestion);
+		} else {
+			RequestDeclineComment(controller->uiShow(), item);
+		}
 	});
 }
 
@@ -565,7 +630,7 @@ std::shared_ptr<ClickHandler> SuggestChangesClickHandler(
 			return;
 		}
 		const auto menu = Ui::CreateChild<Ui::PopupMenu>(
-			window->widget(),
+			window->content(),
 			st::popupMenuWithIcons);
 		if (HistoryView::CanEditSuggestedMessage(item)) {
 			menu->addAction(tr::lng_suggest_menu_edit_message(tr::now), [=] {
@@ -573,8 +638,8 @@ std::shared_ptr<ClickHandler> SuggestChangesClickHandler(
 				if (!item) {
 					return;
 				}
-				const auto suggestion = item->Get<HistoryMessageSuggestedPost>();
-				if (!suggestion) {
+				const auto suggest = SuggestOptionsFromItem(item);
+				if (!suggest) {
 					return;
 				}
 				const auto history = item->history();
@@ -588,19 +653,14 @@ std::shared_ptr<ClickHandler> SuggestChangesClickHandler(
 					? item->sublistPeerId()
 					: PeerId();
 				const auto previewDraft = Data::WebPageDraft::FromItem(item);
+				Core::App().materializeLocalDrafts();
 				history->setLocalEditDraft(std::make_unique<Data::Draft>(
 					editData,
 					FullReplyTo{
 						.messageId = FullMsgId(history->peer->id, item->id),
 						.monoforumPeerId = monoforumPeerId,
 					},
-					SuggestPostOptions{
-						.exists = uint32(1),
-						.priceWhole = uint32(suggestion->price.whole()),
-						.priceNano = uint32(suggestion->price.nano()),
-						.ton = uint32(suggestion->price.ton() ? 1 : 0),
-						.date = suggestion->date,
-					},
+					suggest,
 					cursor,
 					previewDraft));
 				history->session().changes().entryUpdated(
@@ -622,6 +682,20 @@ std::shared_ptr<ClickHandler> SuggestChangesClickHandler(
 		}, &st::menuIconSchedule);
 		menu->popup(QCursor::pos());
 	});
+}
+
+SuggestOptions SuggestOptionsFromItem(not_null<HistoryItem*> item) {
+	const auto suggestion = item->Get<HistoryMessageSuggestion>();
+	if (!suggestion) {
+		return {};
+	}
+	return {
+		.exists = uint32(1),
+		.priceWhole = uint32(suggestion->price.whole()),
+		.priceNano = uint32(suggestion->price.nano()),
+		.ton = uint32(suggestion->price.ton() ? 1 : 0),
+		.date = suggestion->date,
+	};
 }
 
 void AddOfferToMessage(

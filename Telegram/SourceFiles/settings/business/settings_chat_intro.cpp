@@ -14,6 +14,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
 #include "data/business/data_business_info.h"
+#include "data/data_changes.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_session.h"
@@ -30,21 +31,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/effects/path_shift_gradient.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/widgets/buttons.h"
-#include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/slide_wrap.h"
-#include "ui/painter.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/ui_utility.h"
 #include "ui/vertical_list.h"
 #include "window/themes/window_theme.h"
 #include "window/section_widget.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_layers.h"
 #include "styles/style_settings.h"
+
+#include <QtGui/QPainter>
 
 namespace Settings {
 namespace {
@@ -113,13 +115,13 @@ public:
 private:
 	void create(const Descriptor &descriptor);
 
+	QPointer<QWidget> _panelButton; // Outlives _panel for its hide callback.
 	base::unique_qptr<ChatHelpers::TabbedPanel> _panel;
-	QPointer<QWidget> _panelButton;
 	rpl::event_stream<CustomChosen> _someCustomChosen;
 
 };
 
-class ChatIntro final : public BusinessSection<ChatIntro> {
+class ChatIntro final : public Section<ChatIntro> {
 public:
 	ChatIntro(
 		QWidget *parent,
@@ -129,16 +131,16 @@ public:
 	[[nodiscard]] bool closeByOutsideClick() const override;
 	[[nodiscard]] rpl::producer<QString> title() override;
 
-	void setInnerFocus() override {
-		_setFocus();
-	}
+	void setInnerFocus() override;
 
 private:
+	void setupLoading(not_null<Window::SessionController*> controller);
 	void setupContent(not_null<Window::SessionController*> controller);
 	void save();
 
 	Fn<void()> _setFocus;
 
+	Data::ChatIntro _initial;
 	rpl::variable<Data::ChatIntro> _intro;
 
 };
@@ -175,7 +177,7 @@ rpl::producer<std::shared_ptr<StickerPlayer>> IconPlayerValue(
 	media->goodThumbnailWanted();
 
 	return rpl::single() | rpl::then(
-		sticker->owner().session().downloaderTaskFinished()
+		sticker->session().downloaderTaskFinished()
 	) | rpl::filter([=] {
 		return media->loaded();
 	}) | rpl::take(1) | rpl::map([=] {
@@ -231,20 +233,20 @@ rpl::producer<std::shared_ptr<StickerPlayer>> IconPlayerValue(
 	};
 	const auto state = right->lifetime().make_state<State>();
 	state->panel.someCustomChosen(
-	) | rpl::start_with_next([=](StickerPanel::CustomChosen chosen) {
+	) | rpl::on_next([=](StickerPanel::CustomChosen chosen) {
 		stickerChosen(chosen.sticker);
 	}, raw->lifetime());
 
 	std::move(
 		stickerValue
-	) | rpl::start_with_next([=](DocumentData *sticker) {
+	) | rpl::on_next([=](DocumentData *sticker) {
 		state->sticker = sticker;
 		if (sticker) {
 			right->resize(button.emojiWidth + button.added, right->height());
 			IconPlayerValue(
 				sticker,
 				[=] { right->update(); }
-			) | rpl::start_with_next([=](
+			) | rpl::on_next([=](
 					std::shared_ptr<StickerPlayer> player) {
 				state->player = std::move(player);
 				right->update();
@@ -260,14 +262,14 @@ rpl::producer<std::shared_ptr<StickerPlayer>> IconPlayerValue(
 	rpl::combine(
 		raw->sizeValue(),
 		right->widthValue()
-	) | rpl::start_with_next([=](QSize outer, int width) {
+	) | rpl::on_next([=](QSize outer, int width) {
 		right->resize(width, outer.height());
 		const auto skip = st::settingsButton.padding.right();
 		right->moveToRight(skip - button.added, 0, outer.width());
 	}, right->lifetime());
 
 	right->paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto p = QPainter(right);
 		const auto height = right->height();
 		if (state->player) {
@@ -323,7 +325,7 @@ PreviewDelegate::PreviewDelegate(
 }
 
 bool PreviewDelegate::elementAnimationsPaused() {
-	return _parent->window()->isActiveWindow();
+	return !_parent->window()->isActiveWindow();
 }
 
 auto PreviewDelegate::elementPathShiftGradient()
@@ -352,13 +354,13 @@ PreviewWrap::PreviewWrap(
 	_style->apply(_theme.get());
 
 	session->data().viewRepaintRequest(
-	) | rpl::start_with_next([=](not_null<const Element*> view) {
-		if (view == _view->view()) {
+	) | rpl::on_next([=](Data::RequestViewRepaint data) {
+		if (data.view == _view->view()) {
 			update();
 		}
 	}, lifetime());
 
-	session->downloaderTaskFinished() | rpl::start_with_next([=] {
+	session->downloaderTaskFinished() | rpl::on_next([=] {
 		update();
 	}, lifetime());
 
@@ -374,7 +376,7 @@ void PreviewWrap::prepare(rpl::producer<Data::ChatIntro> value) {
 		_history.get(),
 		_delegate.get());
 
-	std::move(value) | rpl::start_with_next([=](Data::ChatIntro intro) {
+	std::move(value) | rpl::on_next([=](Data::ChatIntro intro) {
 		_view->make(std::move(intro), true);
 		if (width() >= st::msgMinWidth) {
 			resizeTo(width());
@@ -385,7 +387,7 @@ void PreviewWrap::prepare(rpl::producer<Data::ChatIntro> value) {
 	widthValue(
 	) | rpl::filter([=](int width) {
 		return width >= st::msgMinWidth;
-	}) | rpl::start_with_next([=](int width) {
+	}) | rpl::on_next([=](int width) {
 		resizeTo(width);
 	}, lifetime());
 }
@@ -401,7 +403,7 @@ void PreviewWrap::resizeTo(int width) {
 }
 
 void PreviewWrap::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 
 	const auto clip = e->rect();
 	if (!clip.isEmpty()) {
@@ -415,6 +417,7 @@ void PreviewWrap::paintEvent(QPaintEvent *e) {
 
 	auto context = _theme->preparePaintContext(
 		_style.get(),
+		rect(),
 		rect(),
 		e->rect(),
 		!window()->isActiveWindow());
@@ -433,7 +436,7 @@ void StickerPanel::show(Descriptor &&descriptor) {
 		_panel->shownValue(
 		) | rpl::filter([=] {
 			return (_panelButton != nullptr);
-		}) | rpl::start_with_next([=](bool shown) {
+		}) | rpl::on_next([=](bool shown) {
 			if (shown) {
 				_panelButton->installEventFilter(_panel.get());
 			} else {
@@ -487,7 +490,7 @@ void StickerPanel::create(const Descriptor &descriptor) {
 	_panel->hide();
 
 	_panel->selector()->fileChosen(
-	) | rpl::start_with_next([=](ChatHelpers::FileChosen data) {
+	) | rpl::on_next([=](ChatHelpers::FileChosen data) {
 		_someCustomChosen.fire({ data.document });
 		_panel->hideAnimated();
 	}, _panel->lifetime());
@@ -496,8 +499,12 @@ void StickerPanel::create(const Descriptor &descriptor) {
 ChatIntro::ChatIntro(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
-: BusinessSection(parent, controller) {
-	setupContent(controller);
+: Section(parent, controller) {
+	if (controller->session().user()->isFullLoaded()) {
+		setupContent(controller);
+	} else {
+		setupLoading(controller);
+	}
 }
 
 ChatIntro::~ChatIntro() {
@@ -512,6 +519,14 @@ bool ChatIntro::closeByOutsideClick() const {
 
 rpl::producer<QString> ChatIntro::title() {
 	return tr::lng_chat_intro_title();
+}
+
+void ChatIntro::setInnerFocus() {
+	if (_setFocus) {
+		_setFocus();
+	} else {
+		AbstractSection::setInnerFocus();
+	}
 }
 
 [[nodiscard]] rpl::producer<Data::ChatIntro> IntroWithRandomSticker(
@@ -541,13 +556,36 @@ rpl::producer<QString> ChatIntro::title() {
 	});
 }
 
+void ChatIntro::setupLoading(
+		not_null<Window::SessionController*> controller) {
+	const auto loading = Ui::CreateChild<Ui::VerticalLayout>(this);
+	Ui::AddDividerText(loading, tr::lng_contacts_loading());
+	Ui::ResizeFitChild(this, loading);
+
+	const auto user = controller->session().user();
+	controller->session().changes().peerUpdates(
+		user,
+		Data::PeerUpdate::Flag::FullInfo
+	) | rpl::filter([=] {
+		return user->isFullLoaded();
+	}) | rpl::take(1) | rpl::on_next([=] {
+		delete loading;
+		setupContent(controller);
+		if (Ui::InFocusChain(this)) {
+			_setFocus();
+		}
+	}, lifetime());
+	user->updateFull();
+}
+
 void ChatIntro::setupContent(
 		not_null<Window::SessionController*> controller) {
 	using namespace rpl::mappers;
 
 	const auto content = Ui::CreateChild<Ui::VerticalLayout>(this);
 	const auto session = &controller->session();
-	_intro = controller->session().user()->businessDetails().intro;
+	_initial = controller->session().user()->businessDetails().intro;
+	_intro = _initial;
 
 	const auto change = [=](Fn<void(Data::ChatIntro &)> modify) {
 		auto intro = _intro.current();
@@ -560,7 +598,7 @@ void ChatIntro::setupContent(
 			content,
 			session,
 			IntroWithRandomSticker(session, _intro.value())),
-		{});
+		style::margins());
 
 	const auto title = AddPartInput(
 		content,
@@ -585,13 +623,13 @@ void ChatIntro::setupContent(
 		}));
 	Ui::AddSkip(content);
 
-	title->changes() | rpl::start_with_next([=] {
+	title->changes() | rpl::on_next([=] {
 		change([&](Data::ChatIntro &intro) {
 			intro.title = title->getLastText();
 		});
 	}, title->lifetime());
 
-	description->changes() | rpl::start_with_next([=] {
+	description->changes() | rpl::on_next([=] {
 		change([&](Data::ChatIntro &intro) {
 			intro.description = description->getLastText();
 		});
@@ -626,10 +664,14 @@ void ChatIntro::setupContent(
 		title->setFocus();
 	});
 
+	content->show();
 	Ui::ResizeFitChild(this, content);
 }
 
 void ChatIntro::save() {
+	if (_intro.current() == _initial) {
+		return;
+	}
 	const auto fail = [=](QString error) {
 	};
 	controller()->session().data().businessInfo().saveChatIntro(

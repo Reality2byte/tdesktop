@@ -7,23 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/filters/edit_filter_chats_list.h"
 
+#include "base/object_ptr.h"
 #include "core/ui_integration.h"
 #include "data/data_chat_filters.h"
 #include "data/data_premium_limits.h"
 #include "data/data_session.h"
 #include "history/history.h"
-#include "window/window_session_controller.h"
 #include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/painter.h"
-#include "main/main_app_config.h"
-#include "main/main_account.h"
-#include "main/main_session.h"
-#include "base/object_ptr.h"
-#include "data/data_user.h"
-#include "styles/style_window.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_window.h"
 
 namespace {
 
@@ -57,7 +56,6 @@ public:
 	PaintRoundImageCallback generatePaintUserpicCallback(
 		bool forceRound) override;
 
-private:
 	[[nodiscard]] Flag flag() const;
 
 };
@@ -74,7 +72,7 @@ public:
 		bool forceRound) override;
 
 	void paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -196,7 +194,7 @@ PaintRoundImageCallback ExceptionRow::generatePaintUserpicCallback(
 	if (forceRound && peer->isForum()) {
 		return ForceRoundUserpicCallback(peer);
 	}
-	return [=](Painter &p, int x, int y, int outerWidth, int size) mutable {
+	return [=](QPainter &p, int x, int y, int outerWidth, int size) mutable {
 		using namespace Ui;
 		if (saved) {
 			EmptyUserpic::PaintSavedMessages(p, x, y, outerWidth, size);
@@ -209,7 +207,7 @@ PaintRoundImageCallback ExceptionRow::generatePaintUserpicCallback(
 }
 
 void ExceptionRow::paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -232,8 +230,10 @@ void ExceptionRow::paintStatusText(
 			.outerWidth = outerWidth,
 			.availableWidth = availableWidth,
 			.palette = &st::defaultTextPalette,
+			.spoiler = Ui::Text::DefaultSpoilerCache(),
 			.now = crl::now(),
 			.pausedEmoji = false,
+			.pausedSpoiler = true,
 			.elisionLines = 1,
 		});
 	}
@@ -384,7 +384,7 @@ object_ptr<Ui::RpWidget> CreatePeerListSectionSubtitle(
 
 	const auto raw = result.data();
 	raw->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(raw);
 		p.fillRect(clip, st::searchedBarBg);
 	}, raw->lifetime());
@@ -394,7 +394,7 @@ object_ptr<Ui::RpWidget> CreatePeerListSectionSubtitle(
 		std::move(text),
 		st::windowFilterChatsSectionSubtitle);
 	raw->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		const auto padding = st::windowFilterChatsSectionSubtitlePadding;
 		const auto available = width - padding.left() - padding.right();
 		label->resizeToNaturalWidth(available);
@@ -533,12 +533,12 @@ object_ptr<Ui::RpWidget> EditFilterChatsListController::prepareTypesList() {
 		tr::lng_filters_edit_chats()));
 
 	controller->selectedChanges(
-	) | rpl::start_with_next([=](Flags selected) {
+	) | rpl::on_next([=](Flags selected) {
 		_selected = selected;
 	}, _lifetime);
 
 	controller->rowSelectionChanges(
-	) | rpl::start_with_next([=](RowSelectionChange update) {
+	) | rpl::on_next([=](RowSelectionChange update) {
 		this->delegate()->peerListSetForeignRowChecked(
 			update.row,
 			update.checked,
@@ -548,6 +548,7 @@ object_ptr<Ui::RpWidget> EditFilterChatsListController::prepareTypesList() {
 	_deselectOption = [=](PeerListRowId itemId) {
 		if (const auto row = _typesDelegate->peerListFindRow(itemId)) {
 			_typesDelegate->peerListSetRowChecked(row, false);
+			_selected &= ~static_cast<TypeRow*>(row)->flag();
 		}
 	};
 
@@ -556,6 +557,9 @@ object_ptr<Ui::RpWidget> EditFilterChatsListController::prepareTypesList() {
 
 auto EditFilterChatsListController::createRow(not_null<History*> history)
 -> std::unique_ptr<Row> {
+	if (history->peer->isSecretChat()) {
+		return nullptr;
+	}
 	const auto business = (_options & (Flag::NewChats | Flag::ExistingChats))
 		|| (!_options && !_chatlist);
 	if (business && (history->peer->isSelf() || !history->peer->isUser())) {

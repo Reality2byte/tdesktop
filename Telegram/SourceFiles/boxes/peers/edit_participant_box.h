@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/layers/box_content.h"
 #include "base/unique_qptr.h"
 #include "data/data_chat_participant_status.h"
+#include "ui/layers/box_content.h"
 
 namespace Ui {
 class FlatLabel;
@@ -22,11 +22,8 @@ template <typename Widget>
 class SlideWrap;
 } // namespace Ui
 
-namespace Core {
-struct CloudPasswordResult;
-} // namespace Core
-
-class PasscodeBox;
+class ChannelOwnershipTransfer;
+class EditTagControl;
 
 class EditParticipantBox : public Ui::BoxContent {
 public:
@@ -61,8 +58,7 @@ private:
 	not_null<UserData*> _user;
 	bool _hasAdminRights = false;
 
-	class Inner;
-	QPointer<Inner> _inner;
+	QPointer<Ui::VerticalLayout> _inner;
 
 };
 
@@ -87,7 +83,7 @@ public:
 			Fn<void(
 				ChatAdminRightsInfo,
 				ChatAdminRightsInfo,
-				const QString &rank)> callback) {
+				const std::optional<QString> &rank)> callback) {
 		_saveCallback = std::move(callback);
 	}
 
@@ -97,22 +93,14 @@ protected:
 private:
 	[[nodiscard]] ChatAdminRightsInfo defaultRights() const;
 
-	not_null<Ui::InputField*> addRankInput(
-		not_null<Ui::VerticalLayout*> container);
 	void transferOwnership();
-	void transferOwnershipChecked();
-	bool handleTransferPasswordError(const QString &error);
-	void requestTransferPassword(not_null<ChannelData*> channel);
-	void sendTransferRequestFrom(
-		QPointer<PasscodeBox> box,
-		not_null<ChannelData*> channel,
-		const Core::CloudPasswordResult &result);
-	bool canSave() const {
+	[[nodiscard]] bool canSave() const {
 		return _saveCallback != nullptr;
 	}
 	void finishAddAdmin();
+	void confirmGuardBotSave(ChatAdminRightsInfo rights, Fn<void()> done);
 	void refreshButtons();
-	bool canTransferOwnership() const;
+	[[nodiscard]] bool canTransferOwnership() const;
 	not_null<Ui::SlideWrap<Ui::RpWidget>*> setupTransferButton(
 		not_null<Ui::VerticalLayout*> container,
 		bool isGroup);
@@ -122,19 +110,20 @@ private:
 	Fn<void(
 		ChatAdminRightsInfo,
 		ChatAdminRightsInfo,
-		const QString &rank)> _saveCallback;
+		const std::optional<QString> &rank)> _saveCallback;
 
-	QPointer<Ui::BoxContent> _confirmBox;
+	base::weak_qptr<Ui::BoxContent> _confirmBox;
 	Ui::Checkbox *_addAsAdmin = nullptr;
 	Ui::SlideWrap<Ui::VerticalLayout> *_adminControlsWrap = nullptr;
-	Ui::InputField *_rank = nullptr;
-	mtpRequestId _checkTransferRequestId = 0;
-	mtpRequestId _transferRequestId = 0;
+	EditTagControl *_tagControl = nullptr;
+
 	Fn<void()> _save, _finishSave;
 
 	TimeId _promotedSince = 0;
 	UserData *_by = nullptr;
 	std::optional<EditAdminBotFields> _addingBot;
+
+	std::unique_ptr<ChannelOwnershipTransfer> _ownershipTransfer;
 
 };
 
@@ -149,6 +138,7 @@ public:
 		not_null<UserData*> user,
 		bool hasAdminRights,
 		ChatRestrictionsInfo rights,
+		const QString &rank,
 		UserData *by,
 		TimeId since);
 
@@ -174,6 +164,8 @@ private:
 	TimeId getRealUntilValue() const;
 
 	const ChatRestrictionsInfo _oldRights;
+	const QString _oldRank;
+	EditTagControl *_tagControl = nullptr;
 	UserData *_by = nullptr;
 	TimeId _since = 0;
 	TimeId _until = 0;

@@ -7,24 +7,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_button.h"
 
+#include "base/event_filter.h"
+#include "core/click_handler_types.h"
+#include "data/data_changes.h"
+#include "data/data_message_reactions.h"
+#include "data/data_peer.h"
+#include "data/data_peer_values.h"
+#include "data/data_session.h"
 #include "history/view/history_view_cursor_state.h"
-#include "history/history_item.h"
 #include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "ui/chat/chat_style.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/ui_utility.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_peer_values.h"
-#include "data/data_peer.h"
-#include "data/data_message_reactions.h"
-#include "lang/lang_keys.h"
-#include "core/click_handler_types.h"
-#include "main/main_session.h"
-#include "base/event_filter.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_menu_icons.h"
+
+#include <QtGui/QPainter>
 
 namespace HistoryView::Reactions {
 namespace {
@@ -39,14 +42,6 @@ constexpr auto kButtonHideDelay = crl::time(300);
 constexpr auto kButtonExpandedHideDelay = crl::time(0);
 constexpr auto kMaxReactionsScrollAtOnce = 2;
 constexpr auto kRefreshListDelay = crl::time(100);
-
-[[nodiscard]] QPoint LocalPosition(not_null<QWheelEvent*> e) {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-	return e->position().toPoint();
-#else // Qt >= 6.0
-	return e->pos();
-#endif // Qt >= 6.0
-}
 
 [[nodiscard]] QSize CountMaxSizeWithMargins(style::margins margins) {
 	return QRect(
@@ -78,6 +73,11 @@ Button::~Button() = default;
 
 bool Button::isHidden() const {
 	return (_state == State::Hidden) && !_opacityAnimation.animating();
+}
+
+bool Button::isExpanded() const {
+	return (_state == State::Inside)
+		&& (_expandedHeight > _collapsed.height());
 }
 
 QRect Button::geometry() const {
@@ -116,7 +116,7 @@ bool Button::consumeWheelEvent(not_null<QWheelEvent*> e) {
 	const auto scrollMax = (_expandedInnerHeight - _expandedHeight);
 	if (_state != State::Inside
 		|| scrollMax <= 0
-		|| !_geometry.contains(LocalPosition(e))) {
+		|| !_geometry.contains(e->position().toPoint())) {
 		return false;
 	}
 	const auto delta = e->angleDelta();
@@ -151,8 +151,9 @@ void Button::applyParameters(
 	const auto active = inner.marginsAdded(
 		st::reactionCornerActiveAreaPadding
 	).contains(parameters.pointer);
-	const auto inside = inner.contains(parameters.pointer)
-		|| (active && (_state == State::Inside));
+	const auto inside = !parameters.textWins
+		&& (inner.contains(parameters.pointer)
+			|| (active && (_state == State::Inside)));
 	if (_state != State::Inside && !_heightAnimation.animating()) {
 		updateExpandDirection(parameters);
 	}
@@ -554,8 +555,8 @@ ClickHandlerPtr Manager::resolveButtonLink(const ReactionId &id) const {
 	return _reactionsLinks.emplace(id, std::move(handler)).first->second;
 }
 
-TextState Manager::buttonTextState(QPoint position) const {
-	if (overCurrentButton(position)) {
+TextState Manager::buttonTextState(QPoint position, bool textWins) const {
+	if (!textWins && overCurrentButton(position)) {
 		auto result = TextState(nullptr, computeButtonLink(position));
 		result.itemId = _buttonContext;
 		return result;
@@ -570,6 +571,10 @@ bool Manager::overCurrentButton(QPoint position) const {
 		return false;
 	}
 	return _button && buttonInner().contains(position);
+}
+
+bool Manager::overExpandedButton(QPoint position) const {
+	return overCurrentButton(position) && _button->isExpanded();
 }
 
 void Manager::remove(FullMsgId context) {
@@ -848,7 +853,7 @@ void SetupManagerList(
 		items
 	) | rpl::filter([=](HistoryItem *item) {
 		return (item != state->item);
-	}) | rpl::start_with_next([=](HistoryItem *item) {
+	}) | rpl::on_next([=](HistoryItem *item) {
 		state->item = item;
 		if (!item) {
 			return;
@@ -871,11 +876,11 @@ void SetupManagerList(
 				session
 			) | rpl::skip(
 				1
-			) | rpl::start_with_next(push, state->sessionLifetime);
+			) | rpl::on_next(push, state->sessionLifetime);
 
 			session->changes().messageUpdates(
 				Data::MessageUpdate::Flag::Destroyed
-			) | rpl::start_with_next([=](const Data::MessageUpdate &update) {
+			) | rpl::on_next([=](const Data::MessageUpdate &update) {
 				if (update.item == state->item) {
 					state->item = nullptr;
 					state->timer.cancel();
@@ -885,7 +890,7 @@ void SetupManagerList(
 			session->data().itemDataChanges(
 			) | rpl::filter([=](not_null<HistoryItem*> item) {
 				return (item == state->item);
-			}) | rpl::start_with_next(push, state->sessionLifetime);
+			}) | rpl::on_next(push, state->sessionLifetime);
 
 			const auto &reactions = session->data().reactions();
 			rpl::merge(
@@ -895,7 +900,7 @@ void SetupManagerList(
 				reactions.favoriteUpdates(),
 				reactions.myTagsUpdates(),
 				reactions.tagsUpdates()
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				if (!state->timer.isActive()) {
 					state->timer.callOnce(kRefreshListDelay);
 				}
@@ -906,7 +911,7 @@ void SetupManagerList(
 			state->peerLifetime = rpl::combine(
 				Data::PeerAllowedReactionsValue(peer),
 				Data::UniqueReactionsLimitValue(peer)
-			) | rpl::start_with_next(push);
+			) | rpl::on_next(push);
 		} else {
 			push();
 		}
@@ -915,7 +920,7 @@ void SetupManagerList(
 	manager->faveRequests(
 	) | rpl::filter([=] {
 		return (state->session != nullptr);
-	}) | rpl::start_with_next([=](const Data::ReactionId &id) {
+	}) | rpl::on_next([=](const Data::ReactionId &id) {
 		state->session->data().reactions().setFavorite(id);
 		manager->updateButton({});
 	}, manager->lifetime());

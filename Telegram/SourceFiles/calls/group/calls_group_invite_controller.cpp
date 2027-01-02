@@ -8,36 +8,37 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "calls/group/calls_group_invite_controller.h"
 
 #include "api/api_chat_participants.h"
+#include "apiwrap.h"
+#include "boxes/peer_lists_box.h"
 #include "calls/group/calls_group_call.h"
 #include "calls/group/calls_group_common.h"
 #include "calls/group/calls_group_menu.h"
 #include "calls/calls_call.h"
 #include "calls/calls_instance.h"
 #include "core/application.h"
-#include "boxes/peer_lists_box.h"
-#include "data/data_user.h"
 #include "data/data_channel.h"
-#include "data/data_session.h"
 #include "data/data_group_call.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "info/profile/info_profile_icon.h"
+#include "lang/lang_keys.h"
 #include "main/session/session_show.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/text/text_utilities.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/scroll_area.h"
-#include "ui/painter.h"
 #include "ui/vertical_list.h"
-#include "apiwrap.h"
-#include "lang/lang_keys.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h" // membersMarginTop
 #include "styles/style_calls.h"
 #include "styles/style_dialogs.h" // searchedBarHeight
 #include "styles/style_layers.h" // boxWideWidth
+
+#include <QtGui/QPainter>
 
 namespace Calls::Group {
 namespace {
@@ -51,7 +52,7 @@ namespace {
 
 	const auto raw = result.data();
 	raw->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(raw);
 		p.fillRect(clip, st::groupCallMembersBgOver);
 	}, raw->lifetime());
@@ -61,7 +62,7 @@ namespace {
 		std::move(text),
 		st::groupCallBoxLabel);
 	raw->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		const auto padding = st::groupCallInviteDividerPadding;
 		const auto available = width - padding.left() - padding.right();
 		label->resizeToNaturalWidth(available);
@@ -87,6 +88,7 @@ public:
 	void setAlreadyIn(bool alreadyIn);
 	void setVideo(bool video);
 
+	QSize rightActionSize() const override;
 	int elementsCount() const override;
 	QRect elementGeometry(int element, int outerWidth) const override;
 	bool elementDisabled(int element) const override;
@@ -97,7 +99,7 @@ public:
 		Fn<void()> updateCallback) override;
 	void elementsStopLastRipple() override;
 	void elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement) override;
@@ -156,6 +158,7 @@ protected:
 private:
 	[[nodiscard]] int fullCount() const;
 	void toggleRowSelected(not_null<PeerListRow*> row, bool video);
+	void setRowVideo(not_null<PeerListRow*> row, bool video);
 	[[nodiscard]] bool toggleRowGetChecked(
 		not_null<PeerListRow*> row,
 		bool video);
@@ -215,6 +218,23 @@ const style::IconButton &ConfInviteRow::buttonSt(int element) const {
 	return (element == 1)
 		? (_st.video ? *_st.video : st::createCallVideo)
 		: (_st.audio ? *_st.audio : st::createCallAudio);
+}
+
+QSize ConfInviteRow::rightActionSize() const {
+	if (_alreadyIn) {
+		return QSize();
+	}
+	// The name and the status end before both call buttons.
+	const auto &video = buttonSt(1);
+	const auto &audio = buttonSt(2);
+	return QSize(
+		(st::createCallVideoMargins.right()
+			+ video.width
+			+ st::createCallAudioMargins.right()
+			+ audio.width),
+		std::max(
+			st::createCallVideoMargins.top() + video.height,
+			st::createCallAudioMargins.top() + audio.height));
 }
 
 int ConfInviteRow::elementsCount() const {
@@ -280,7 +300,7 @@ void ConfInviteRow::elementsStopLastRipple() {
 }
 
 void ConfInviteRow::elementsPaint(
-		Painter &p,
+		QPainter &p,
 		int outerWidth,
 		bool selected,
 		int selectedElement) {
@@ -323,7 +343,7 @@ void ConfInviteRow::elementsPaint(
 		std::vector<not_null<UserData*>> users,
 		Fn<bool(not_null<PeerListRow*>, bool, anim::type)> toggleGetChecked,
 		Fn<bool()> lastSelectWithVideo,
-		Fn<void(bool)> setLastSelectWithVideo) {
+		Fn<void(not_null<PeerListRow*>, bool)> setRowVideo) {
 	class PrioritizedController final : public PeerListController {
 	public:
 		PrioritizedController(
@@ -334,17 +354,17 @@ void ConfInviteRow::elementsPaint(
 				bool,
 				anim::type)> toggleGetChecked,
 			Fn<bool()> lastSelectWithVideo,
-			Fn<void(bool)> setLastSelectWithVideo)
+			Fn<void(not_null<PeerListRow*>, bool)> setRowVideo)
 		: _st(st)
 		, _users(std::move(users))
 		, _toggleGetChecked(std::move(toggleGetChecked))
 		, _lastSelectWithVideo(std::move(lastSelectWithVideo))
-		, _setLastSelectWithVideo(std::move(setLastSelectWithVideo)) {
+		, _setRowVideo(std::move(setRowVideo)) {
 			Expects(!_users.empty());
 		}
 
 		void prepare() override {
-			for (const auto user : _users) {
+			for (const auto &user : _users) {
 				delegate()->peerListAppendRow(
 					std::make_unique<ConfInviteRow>(user, _st));
 			}
@@ -359,9 +379,7 @@ void ConfInviteRow::elementsPaint(
 				not_null<PeerListRow*> row,
 				int element) override {
 			if (row->checked()) {
-				static_cast<ConfInviteRow*>(row.get())->setVideo(
-					element == 1);
-				_setLastSelectWithVideo(element == 1);
+				_setRowVideo(row, element == 1);
 			} else if (element == 1) {
 				toggleRowSelected(row, true);
 			} else if (element == 2) {
@@ -388,7 +406,7 @@ void ConfInviteRow::elementsPaint(
 		std::vector<not_null<UserData*>> _users;
 		Fn<bool(not_null<PeerListRow*>, bool, anim::type)> _toggleGetChecked;
 		Fn<bool()> _lastSelectWithVideo;
-		Fn<void(bool)> _setLastSelectWithVideo;
+		Fn<void(not_null<PeerListRow*>, bool)> _setRowVideo;
 
 	};
 
@@ -404,7 +422,7 @@ void ConfInviteRow::elementsPaint(
 		users,
 		toggleGetChecked,
 		lastSelectWithVideo,
-		setLastSelectWithVideo);
+		std::move(setRowVideo));
 	controller->setStyleOverrides(&st::createCallList);
 	const auto content = container->add(object_ptr<PeerListContent>(
 		container,
@@ -412,7 +430,7 @@ void ConfInviteRow::elementsPaint(
 	const auto activate = [=] {
 		content->submitted();
 	};
-	content->noSearchSubmits() | rpl::start_with_next([=] {
+	content->noSearchSubmits() | rpl::on_next([=] {
 		controller->toggleFirst();
 	}, content->lifetime());
 
@@ -485,7 +503,7 @@ ConfInviteController::ConfInviteController(
 , _shareLink(std::move(shareLink)) {
 	if (!_shareLink) {
 		_skip.reserve(_prioritize.size());
-		for (const auto user : _prioritize) {
+		for (const auto &user : _prioritize) {
 			_skip.emplace(user);
 		}
 	}
@@ -540,8 +558,7 @@ void ConfInviteController::rowElementClicked(
 		not_null<PeerListRow*> row,
 		int element) {
 	if (row->checked()) {
-		static_cast<ConfInviteRow*>(row.get())->setVideo(element == 1);
-		_lastSelectWithVideo = (element == 1);
+		setRowVideo(row, element == 1);
 	} else if (element == 1) {
 		toggleRowSelected(row, true);
 	} else if (element == 2) {
@@ -577,28 +594,34 @@ void ConfInviteController::toggleRowSelected(
 	_hasSelected = (delegate()->peerListSelectedRowsCount() > 0);
 }
 
-bool ConfInviteController::toggleRowGetChecked(
+void ConfInviteController::setRowVideo(
 		not_null<PeerListRow*> row,
 		bool video) {
-	auto count = fullCount();
-	const auto conferenceLimit = session().appConfig().confcallSizeLimit();
-	if (!row->checked() && count >= conferenceLimit) {
-		delegate()->peerListUiShow()->showToast(
-			tr::lng_group_call_invite_limit(tr::now));
-		return false;
-	}
-	const auto real = static_cast<ConfInviteRow*>(row.get());
-	if (!row->checked()) {
-		real->setVideo(video);
-		_lastSelectWithVideo = video;
-	}
+	static_cast<ConfInviteRow*>(row.get())->setVideo(video);
+	_lastSelectWithVideo = video;
 	const auto user = row->peer()->asUser();
-	if (!row->checked() && video) {
+	if (video) {
 		_withVideo.emplace(user);
 	} else {
 		_withVideo.remove(user);
 	}
-	return !row->checked();
+}
+
+bool ConfInviteController::toggleRowGetChecked(
+		not_null<PeerListRow*> row,
+		bool video) {
+	if (row->checked()) {
+		_withVideo.remove(row->peer()->asUser());
+		return false;
+	}
+	const auto conferenceLimit = session().appConfig().confcallSizeLimit();
+	if (fullCount() >= conferenceLimit) {
+		delegate()->peerListUiShow()->showToast(
+			tr::lng_group_call_invite_limit(tr::now));
+		return false;
+	}
+	setRowVideo(row, video);
+	return true;
 }
 
 void ConfInviteController::noSearchSubmit() {
@@ -642,7 +665,9 @@ void ConfInviteController::addPriorityInvites() {
 		_prioritize,
 		toggleGetChecked,
 		[=] { return _lastSelectWithVideo; },
-		[=](bool video) { _lastSelectWithVideo = video; });
+		[=](not_null<PeerListRow*> row, bool video) {
+			setRowVideo(row, video);
+		});
 	if (auto &scrollTo = _prioritizeRows.scrollToRequests) {
 		std::move(
 			scrollTo
@@ -676,7 +701,7 @@ void ConfInviteController::addShareLinkButton() {
 			: st::createCallInviteLinkIcon),
 		QPoint());
 	button->entity()->heightValue(
-	) | rpl::start_with_next([=](int height) {
+	) | rpl::on_next([=](int height) {
 		icon->moveToLeft(
 			st::createCallInviteLinkIconPosition.x(),
 			(height - st::groupCallInviteLinkIcon.height()) / 2);
@@ -686,7 +711,7 @@ void ConfInviteController::addShareLinkButton() {
 	button->entity()->events(
 	) | rpl::filter([=](not_null<QEvent*> e) {
 		return (e->type() == QEvent::Enter);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		delegate()->peerListMouseLeftGeometry();
 	}, button->lifetime());
 	delegate()->peerListSetAboveWidget(std::move(button));
@@ -747,7 +772,9 @@ std::unique_ptr<PeerListRow> InviteController::createRow(
 		|| user->isInaccessible()) {
 		return nullptr;
 	}
-	auto result = std::make_unique<PeerListRow>(user);
+	auto result = std::make_unique<Row>(
+		user,
+		Type{ .chatStyle = _chatStyle.get(), .circleCache = &_pillCircleCache });
 	_rowAdded.fire_copy(user);
 	_inGroup.emplace(user);
 	if (isAlreadyIn(user)) {
@@ -787,7 +814,7 @@ void InviteContactsController::prepareViewHook() {
 
 	std::move(
 		_discoveredInGroup
-	) | rpl::start_with_next([=](not_null<UserData*> user) {
+	) | rpl::on_next([=](not_null<UserData*> user) {
 		if (auto row = delegate()->peerListFindRow(user->id.value)) {
 			delegate()->peerListRemoveRow(row);
 		}
@@ -846,7 +873,7 @@ object_ptr<Ui::BoxContent> PrepareInviteBox(
 			&st::groupCallMultiSelect);
 		auto initBox = [=](not_null<PeerListBox*> box) {
 			box->setTitle(tr::lng_group_call_invite_conf());
-			raw->hasSelectedValue() | rpl::start_with_next([=](bool has) {
+			raw->hasSelectedValue() | rpl::on_next([=](bool has) {
 				box->clearButtons();
 				if (has) {
 					box->addButton(tr::lng_group_call_confcall_add(), [=] {
@@ -899,14 +926,14 @@ object_ptr<Ui::BoxContent> PrepareInviteBox(
 				showToast(tr::lng_group_call_invite_done_user(
 					tr::now,
 					lt_user,
-					Ui::Text::Bold(result.invited.front()->firstName),
-					Ui::Text::WithEntities));
+					tr::bold(result.invited.front()->firstName),
+					tr::marked));
 			} else if (result.invited.size() > 1) {
 				showToast(tr::lng_group_call_invite_done_many(
 					tr::now,
 					lt_count,
 					result.invited.size(),
-					Ui::Text::RichLangValue));
+					tr::rich));
 			}
 		});
 	};
@@ -943,7 +970,7 @@ object_ptr<Ui::BoxContent> PrepareInviteBox(
 			: (nonMembers.size() < users.size())
 			? tr::lng_group_call_add_to_group_some(tr::now, lt_group, name)
 			: tr::lng_group_call_add_to_group_all(tr::now, lt_group, name);
-		const auto shared = std::make_shared<QPointer<Ui::GenericBox>>();
+		const auto shared = std::make_shared<base::weak_qptr<Ui::GenericBox>>();
 		const auto finishWithConfirm = [=] {
 			if (*shared) {
 				(*shared)->closeBox();
@@ -983,7 +1010,7 @@ object_ptr<Ui::BoxContent> PrepareInviteBox(
 				return !controller->hasRowFor(user);
 			}) | ranges::to_vector;
 
-			const auto finish = [box = Ui::MakeWeak(box)]() {
+			const auto finish = [box = base::make_weak(box)]() {
 				if (box) {
 					box->closeBox();
 				}
@@ -1018,7 +1045,7 @@ object_ptr<Ui::BoxContent> PrepareInviteBox(
 		&st::groupCallMultiSelect);
 	auto initBox = [=](not_null<PeerListBox*> box) {
 		box->setTitle(tr::lng_group_call_invite_conf());
-		raw->hasSelectedValue() | rpl::start_with_next([=](bool has) {
+		raw->hasSelectedValue() | rpl::on_next([=](bool has) {
 			box->clearButtons();
 			if (has) {
 				box->addButton(tr::lng_group_call_invite_button(), [=] {
@@ -1042,19 +1069,19 @@ not_null<Ui::RpWidget*> CreateReActivateHeader(not_null<QWidget*> parent) {
 		st::boxRowPadding + st::confcallLinkHeaderIconPadding);
 
 	result->add(
-		object_ptr<Ui::CenterWrap<Ui::FlatLabel>>(
+		object_ptr<Ui::FlatLabel>(
 			result,
-			object_ptr<Ui::FlatLabel>(
-				result,
-				tr::lng_confcall_inactive_title(),
-				st::boxTitle)),
-		st::boxRowPadding + st::confcallLinkTitlePadding);
+			tr::lng_confcall_inactive_title(),
+			st::boxTitle),
+		st::boxRowPadding + st::confcallLinkTitlePadding,
+		style::al_top);
 	result->add(
 		object_ptr<Ui::FlatLabel>(
 			result,
 			tr::lng_confcall_inactive_about(),
 			st::confcallLinkCenteredText),
-		st::boxRowPadding + st::confcallLinkTitlePadding
+		st::boxRowPadding + st::confcallLinkTitlePadding,
+		style::al_top
 	)->setTryMakeSimilarLines(true);
 	Ui::AddDivider(result);
 
@@ -1067,7 +1094,7 @@ void InitReActivate(not_null<PeerListBox*> box) {
 
 	const auto header = CreateReActivateHeader(box);
 	header->resizeToWidth(st::boxWideWidth);
-	header->heightValue() | rpl::start_with_next([=](int height) {
+	header->heightValue() | rpl::on_next([=](int height) {
 		box->setAddedTopScrollSkip(height, true);
 	}, header->lifetime());
 	header->moveToLeft(0, 0);
@@ -1088,24 +1115,24 @@ object_ptr<Ui::BoxContent> PrepareInviteToEmptyBox(
 	const auto initBox = [=](not_null<PeerListBox*> box) {
 		InitReActivate(box);
 
-		box->noSearchSubmits() | rpl::start_with_next([=] {
+		box->noSearchSubmits() | rpl::on_next([=] {
 			raw->noSearchSubmit();
 		}, box->lifetime());
 
 		raw->prioritizeScrollRequests(
-		) | rpl::start_with_next([=](Ui::ScrollToRequest request) {
+		) | rpl::on_next([=](Ui::ScrollToRequest request) {
 			box->scrollTo(request);
 		}, box->lifetime());
 
 		const auto join = [=] {
-			const auto weak = Ui::MakeWeak(box);
+			const auto weak = base::make_weak(box);
 			auto selected = raw->requests(box->collectSelectedRows());
 			Core::App().calls().startOrJoinConferenceCall({
 				.call = call,
 				.joinMessageId = inviteMsgId,
 				.invite = std::move(selected),
 			});
-			if (const auto strong = weak.data()) {
+			if (const auto strong = weak.get()) {
 				strong->closeBox();
 			}
 		};
@@ -1171,12 +1198,12 @@ object_ptr<Ui::BoxContent> PrepareCreateCallBox(
 			box->setTitle(tr::lng_confcall_create_title());
 		}
 
-		box->noSearchSubmits() | rpl::start_with_next([=] {
+		box->noSearchSubmits() | rpl::on_next([=] {
 			raw->noSearchSubmit();
 		}, box->lifetime());
 
 		raw->prioritizeScrollRequests(
-		) | rpl::start_with_next([=](Ui::ScrollToRequest request) {
+		) | rpl::on_next([=](Ui::ScrollToRequest request) {
 			box->scrollTo(request);
 		}, box->lifetime());
 
@@ -1191,7 +1218,7 @@ object_ptr<Ui::BoxContent> PrepareCreateCallBox(
 				const auto &invite = selected.front();
 				Core::App().calls().startOutgoingCall(
 					invite.user,
-					invite.video);
+					{ invite.video });
 			}
 			finished(true);
 		};

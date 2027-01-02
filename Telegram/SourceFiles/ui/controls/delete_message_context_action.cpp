@@ -7,13 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/controls/delete_message_context_action.h"
 
-#include "ui/widgets/menu/menu_action.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/painter.h"
-#include "lang/lang_keys.h"
 #include "base/call_delayed.h"
-#include "base/unixtime.h"
 #include "base/timer.h"
+#include "base/unixtime.h"
+#include "lang/lang_keys.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/widgets/menu/menu_action.h"
+#include "ui/painter.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_menu_icons.h"
 
@@ -23,14 +24,11 @@ namespace {
 class ActionWithTimer final : public Menu::ItemBase {
 public:
 	ActionWithTimer(
-		not_null<RpWidget*> parent,
+		not_null<Menu::Menu*> parent,
 		const style::Menu &st,
 		TimeId destroyAt,
 		Fn<void()> callback,
 		Fn<void()> destroyByTimerCallback);
-
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
 
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
@@ -42,9 +40,8 @@ private:
 
 	void prepare();
 	void refreshAutoDeleteText();
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	const TimeId _destroyAt = 0;
 	const Fn<void()> _destroyByTimerCallback;
@@ -66,13 +63,12 @@ TextParseOptions MenuTextOptions = {
 };
 
 ActionWithTimer::ActionWithTimer(
-	not_null<RpWidget*> parent,
+	not_null<Menu::Menu*> parent,
 	const style::Menu &st,
 	TimeId destroyAt,
 	Fn<void()> callback,
 	Fn<void()> destroyByTimerCallback)
 : ItemBase(parent, st)
-, _dummyAction(new QAction(parent))
 , _st(st)
 , _destroyAt(destroyAt)
 , _destroyByTimerCallback(destroyByTimerCallback)
@@ -83,12 +79,12 @@ ActionWithTimer::ActionWithTimer(
 		+ st::ttlItemTimerFont->height
 		+ st::ttlItemPadding.bottom()) {
 	setAcceptBoth(true);
-	initResizeHook(parent->sizeValue());
-	setClickedCallback(std::move(callback));
+	fitToMenuWidth();
+	setActionTriggered(std::move(callback));
 
 	paintRequest(
-	) | rpl::start_with_next([=] {
-		Painter p(this);
+	) | rpl::on_next([=] {
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -96,7 +92,7 @@ ActionWithTimer::ActionWithTimer(
 	prepare();
 }
 
-void ActionWithTimer::paint(Painter &p) {
+void ActionWithTimer::paint(QPainter &p) {
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
 		p.fillRect(0, 0, width(), _height, _st.itemBg);
@@ -125,7 +121,8 @@ void ActionWithTimer::paint(Painter &p) {
 
 	p.setFont(st::ttlItemTimerFont);
 	p.setPen(selected ? _st.itemFgShortcutOver : _st.itemFgShortcut);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		_st.itemPadding.left(),
 		st::ttlItemPadding.top() + _st.itemStyle.font->height,
 		width(),
@@ -199,14 +196,6 @@ void ActionWithTimer::prepare() {
 	update();
 }
 
-bool ActionWithTimer::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> ActionWithTimer::action() const {
-	return _dummyAction;
-}
-
 QPoint ActionWithTimer::prepareRippleStartPosition() const {
 	return mapFromGlobal(QCursor::pos());
 }
@@ -240,10 +229,8 @@ base::unique_qptr<Menu::ItemBase> DeleteMessageContextAction(
 		return base::make_unique_q<Menu::Action>(
 			menu,
 			menu->st(),
-			Menu::CreateAction(
-				menu,
-				tr::lng_context_delete_msg(tr::now),
-				std::move(callback)),
+			tr::lng_context_delete_msg(tr::now),
+			std::move(callback),
 			&st::menuIconDelete,
 			&st::menuIconDelete);
 	}

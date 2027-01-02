@@ -7,12 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "support/support_preload.h"
 
-#include "history/history.h"
+#include "apiwrap.h"
+#include "data/data_histories.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
-#include "data/data_histories.h"
+#include "history/history.h"
 #include "main/main_session.h"
-#include "apiwrap.h"
 
 namespace Support {
 namespace {
@@ -38,7 +38,7 @@ int SendPreloadRequest(not_null<History*> history, Fn<void()> retry) {
 	auto &histories = history->owner().histories();
 	return histories.sendRequest(history, type, [=](Fn<void()> finish) {
 		return history->session().api().request(MTPmessages_GetHistory(
-			history->peer->input,
+			history->peer->input(),
 			MTP_int(offsetId),
 			MTP_int(offsetDate),
 			MTP_int(offset),

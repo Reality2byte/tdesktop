@@ -7,18 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/emoji_keywords.h"
 
-#include "emoji_suggestions_helper.h"
-#include "lang/lang_instance.h"
-#include "lang/lang_cloud_manager.h"
-#include "lang/lang_keys.h"
-#include "core/application.h"
-#include "base/platform/base_platform_info.h"
-#include "ui/emoji_config.h"
-#include "main/main_domain.h"
-#include "main/main_session.h"
 #include "apiwrap.h"
+#include "base/platform/base_platform_info.h"
 #include "core/application.h"
 #include "core/core_settings.h"
+#include "emoji_suggestions_helper.h"
+#include "lang/lang_cloud_manager.h"
+#include "lang/lang_keys.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "ui/emoji_config.h"
 
 #include <QtGui/QGuiApplication>
 
@@ -523,7 +521,7 @@ void EmojiKeywords::handleSessionChanges() {
 	Core::App().domain().activeSessionValue( // #TODO multi someSessionValue
 	) | rpl::map([](Main::Session *session) {
 		return session ? &session->api() : nullptr;
-	}) | rpl::start_with_next([=](ApiWrap *api) {
+	}) | rpl::on_next([=](ApiWrap *api) {
 		apiChanged(api);
 	}, _lifetime);
 }
@@ -536,7 +534,7 @@ void EmojiKeywords::apiChanged(ApiWrap *api) {
 			) | rpl::filter([=] {
 				// Refresh with the suggested language if we already were asked.
 				return !_data.empty();
-			}) | rpl::start_with_next([=] {
+			}) | rpl::on_next([=] {
 				refresh();
 			}, _suggestedChangeLifetime);
 		}));
@@ -672,7 +670,7 @@ std::vector<Result> EmojiKeywords::PrioritizeRecent(
 }
 
 std::vector<Result> EmojiKeywords::ApplyVariants(std::vector<Result> list) {
-	auto &settings = Core::App().settings();
+	const auto &settings = Core::App().settings();
 	for (auto &item : list) {
 		item.emoji = settings.lookupEmojiVariant(item.emoji);
 	}

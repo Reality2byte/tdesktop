@@ -9,21 +9,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/unixtime.h"
 #include "boxes/peers/edit_peer_permissions_box.h"
+#include "boxes/premium_limits_box.h" // FileSizeLimitBox.
 #include "chat_helpers/compose/compose_show.h"
-#include "data/data_chat.h"
 #include "data/data_channel.h"
+#include "data/data_chat.h"
 #include "data/data_forum_topic.h"
 #include "data/data_peer_values.h"
+#include "data/data_secret_chat.h"
 #include "data/data_user.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/boxes/confirm_box.h"
 #include "ui/chat/attach/attach_prepare.h"
-#include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
+#include "ui/text/format_values.h" // FormatDurationWordsSlowmode.
 #include "ui/toast/toast.h"
 #include "window/window_session_controller.h"
-#include "styles/style_widgets.h"
 
 namespace {
 
@@ -48,6 +47,15 @@ namespace {
 			| (data.is_delete_stories() ? Flag::DeleteStories : Flag())
 			| (data.is_manage_direct_messages()
 				? Flag::ManageDirect
+				: Flag())
+			| (data.is_manage_ranks()
+				? Flag::ManageRanks
+				: Flag())
+			| (data.is_manage_linked_peers()
+				? Flag::ManageLinkedPeers
+				: Flag())
+			| (data.is_manage_welcome_messages()
+				? Flag::ManageWelcomeMessages
 				: Flag());
 	});
 }
@@ -68,12 +76,17 @@ namespace {
 			| (data.is_send_audios() ? Flag::SendMusic : Flag())
 			| (data.is_send_voices() ? Flag::SendVoiceMessages : Flag())
 			| (data.is_send_docs() ? Flag::SendFiles : Flag())
-			| (data.is_send_messages() ? Flag::SendOther : Flag())
+			| (data.is_send_plain() ? Flag::SendOther : Flag())
 			| (data.is_embed_links() ? Flag::EmbedLinks : Flag())
+			| (data.is_send_reactions() ? Flag::SendReactions : Flag())
 			| (data.is_change_info() ? Flag::ChangeInfo : Flag())
 			| (data.is_invite_users() ? Flag::AddParticipants : Flag())
 			| (data.is_pin_messages() ? Flag::PinMessages : Flag())
-			| (data.is_manage_topics() ? Flag::CreateTopics : Flag());
+			| (data.is_manage_topics() ? Flag::CreateTopics : Flag())
+			| (data.is_edit_rank() ? Flag::EditRank : Flag())
+			| (data.is_manage_linked_peers()
+				? Flag::ManageLinkedPeers
+				: Flag());
 	});
 }
 
@@ -112,6 +125,15 @@ MTPChatAdminRights AdminRightsToMTP(ChatAdminRightsInfo info) {
 		| ((flags & R::DeleteStories) ? Flag::f_delete_stories : Flag())
 		| ((flags & R::ManageDirect)
 			? Flag::f_manage_direct_messages
+			: Flag())
+		| ((flags & R::ManageRanks)
+			? Flag::f_manage_ranks
+			: Flag())
+		| ((flags & R::ManageLinkedPeers)
+			? Flag::f_manage_linked_peers
+			: Flag())
+		| ((flags & R::ManageWelcomeMessages)
+			? Flag::f_manage_welcome_messages
 			: Flag())));
 }
 
@@ -138,12 +160,17 @@ MTPChatBannedRights RestrictionsToMTP(ChatRestrictionsInfo info) {
 			| ((flags & R::SendMusic) ? Flag::f_send_audios : Flag())
 			| ((flags & R::SendVoiceMessages) ? Flag::f_send_voices : Flag())
 			| ((flags & R::SendFiles) ? Flag::f_send_docs : Flag())
-			| ((flags & R::SendOther) ? Flag::f_send_messages : Flag())
+			| ((flags & R::SendOther) ? Flag::f_send_plain : Flag())
 			| ((flags & R::EmbedLinks) ? Flag::f_embed_links : Flag())
+			| ((flags & R::SendReactions) ? Flag::f_send_reactions : Flag())
 			| ((flags & R::ChangeInfo) ? Flag::f_change_info : Flag())
 			| ((flags & R::AddParticipants) ? Flag::f_invite_users : Flag())
 			| ((flags & R::PinMessages) ? Flag::f_pin_messages : Flag())
-			| ((flags & R::CreateTopics) ? Flag::f_manage_topics : Flag())),
+			| ((flags & R::CreateTopics) ? Flag::f_manage_topics : Flag())
+			| ((flags & R::EditRank) ? Flag::f_edit_rank : Flag())
+			| ((flags & R::ManageLinkedPeers)
+				? Flag::f_manage_linked_peers
+				: Flag())),
 		MTP_int(info.until));
 }
 
@@ -209,6 +236,9 @@ bool CanSendAnyOf(
 	if (peer->session().frozen()
 		&& !peer->isFreezeAppealChat()) {
 		return false;
+	} else if (const auto secretChat = peer->asSecretChat()) {
+		return (secretChat->state() == SecretChatState::Ready)
+			&& (rights & kSecretChatSendRights);
 	} else if (const auto user = peer->asUser()) {
 		if (user->isInaccessible()
 			|| user->isRepliesChat()
@@ -237,12 +267,9 @@ bool CanSendAnyOf(
 		if (!chat->amIn()) {
 			return false;
 		}
-		for (const auto right : AllSendRestrictionsList()) {
-			if ((rights & right) && !chat->amRestricted(right)) {
-				return true;
-			}
-		}
-		return false;
+		return chat->amCreator()
+			|| chat->hasAdminRights()
+			|| (rights & ~chat->defaultRestrictions());
 	} else if (const auto channel = peer->asChannel()) {
 		if (channel->monoforumDisabled()) {
 			return false;
@@ -254,17 +281,15 @@ bool CanSendAnyOf(
 			|| channel->isMonoforum();
 		if (!allowed || (forbidInForums && channel->isForum())) {
 			return false;
-		} else if (channel->canPostMessages()) {
-			return true;
-		} else if (channel->isBroadcast()) {
-			return false;
 		}
-		for (const auto right : AllSendRestrictionsList()) {
-			if ((rights & right) && !channel->amRestricted(right)) {
-				return true;
-			}
-		}
-		return false;
+		const auto restricted = channel->restrictions()
+			| (channel->unrestrictedByBoosts()
+				? ChatRestrictions()
+				: channel->defaultRestrictions());
+		return channel->canPostMessages()
+			|| (!channel->isBroadcast()
+				&& (channel->hasAdminRights()
+					|| (rights & ~restricted)));
 	}
 	Unexpected("Peer type in CanSendAnyOf.");
 }
@@ -279,7 +304,12 @@ SendError RestrictionError(
 			.text = tr::lng_frozen_restrict_title(tr::now),
 			.frozen = true,
 		});
-	} else if (const auto restricted = peer->amRestricted(restriction)) {
+	} else if (const auto user = peer->asUser()) {
+		if (user->isInaccessible()) {
+			return tr::lng_deleted(tr::now);
+		}
+	}
+	if (const auto restricted = peer->amRestricted(restriction)) {
 		if (const auto user = peer->asUser()) {
 			if (user->requiresPremiumToWrite()
 				&& !user->session().premium()) {
@@ -469,6 +499,9 @@ SendError FileRestrictionError(
 		std::optional<bool> compress) {
 	using Type = Ui::PreparedFile::Type;
 	using Restriction = ChatRestriction;
+	if (file.sendAsVoice) {
+		return RestrictionError(peer, Restriction::SendVoiceMessages);
+	}
 	const auto stickers = RestrictionError(peer, Restriction::SendStickers);
 	const auto gifs = RestrictionError(peer, Restriction::SendGifs);
 	const auto photos = RestrictionError(peer, Restriction::SendPhotos);
@@ -480,7 +513,9 @@ SendError FileRestrictionError(
 	}
 	switch (file.type) {
 	case Type::Photo:
-		if (compress == true && photos) {
+		if (compress == true && videos && file.hasAudioEditScene()) {
+			return videos;
+		} else if (compress == true && photos) {
 			return photos;
 		} else if (const auto other = file.isSticker() ? stickers : files) {
 			if ((compress == false || photos) && other) {
@@ -489,7 +524,9 @@ SendError FileRestrictionError(
 		}
 		break;
 	case Type::Video:
-		if (const auto error = file.isGifv() ? gifs : videos) {
+		if (const auto error = (file.isGifv() || file.sendsVideoAsGif())
+				? gifs
+				: videos) {
 			return error;
 		}
 		break;
@@ -527,9 +564,92 @@ void ShowSendErrorToast(
 		window->resolveBoostState(peer->asChannel(), error.boostsToLift);
 	};
 	show->showToast({
-		.text = Ui::Text::Link(*error),
+		.text = tr::link(*error),
 		.filter = [=](const auto &...) { boost(); return false; },
 	});
+}
+
+bool ShowSendError(
+		std::shared_ptr<ChatHelpers::Show> show,
+		not_null<PeerData*> peer,
+		const Ui::PreparedList &list,
+		std::optional<bool> compress,
+		bool ignoreSlowmodeLeft,
+		bool ignoreRestrictions) {
+	const auto error = [&]() -> Data::SendError {
+		if (!ignoreRestrictions) {
+			const auto error = Data::FileRestrictionError(
+				peer,
+				list,
+				compress);
+			if (error) {
+				return error;
+			} else if (const auto left = peer->slowmodeSecondsLeft()) {
+				if (!ignoreSlowmodeLeft) {
+					return tr::lng_slowmode_enabled(
+						tr::now,
+						lt_left,
+						Ui::FormatDurationWordsSlowmode(left));
+				}
+			}
+		}
+		using Error = Ui::PreparedList::Error;
+		switch (list.error) {
+		case Error::None: return QString();
+		case Error::EmptyFile:
+		case Error::Directory:
+		case Error::NonLocalUrl: return tr::lng_send_image_empty(
+			tr::now,
+			lt_name,
+			list.errorData);
+		case Error::TooLargeFile: return u"(toolarge)"_q;
+		}
+		return tr::lng_forward_send_files_cant(tr::now);
+	}();
+	if (!error) {
+		return false;
+	} else if (error.text == u"(toolarge)"_q) {
+		const auto max = ranges::max_element(
+			list.files,
+			{},
+			&Ui::PreparedFile::size);
+		const auto session = &show->session();
+		show->show(Box(FileSizeLimitBox, session, max->size, nullptr));
+		return true;
+	}
+	ShowSendErrorToast(show, peer, error);
+	return true;
+}
+
+bool ShowSendError(
+		std::shared_ptr<ChatHelpers::Show> show,
+		not_null<PeerData*> peer,
+		const Ui::PreparedBundle &bundle,
+		bool ignoreSlowmodeLeft,
+		bool ignoreRestrictions) {
+	if (!ignoreRestrictions
+		&& peer->slowmodeApplied()
+		&& bundle.groups.size() > 1) {
+		Data::ShowSendErrorToast(
+			show,
+			peer,
+			tr::lng_slowmode_no_many(tr::now));
+		return true;
+	}
+	const auto ignore = ignoreSlowmodeLeft;
+	const auto compress = bundle.way.sendImagesAsPhotos();
+	for (const auto &group : bundle.groups) {
+		if (ShowSendError(
+				show,
+				peer,
+				group.list,
+				compress,
+				ignore,
+				ignoreRestrictions)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 } // namespace Data

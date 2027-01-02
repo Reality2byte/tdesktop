@@ -20,11 +20,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/cached_round_corners.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_chat.h"
-#include "styles/style_settings.h"
+#include "styles/style_chat_style.h"
 #include "styles/style_layers.h"
-#include "styles/style_window.h"
+#include "styles/style_settings.h"
 
 #include <QtGui/QFontDatabase>
 
@@ -32,8 +33,6 @@ namespace Ui {
 namespace {
 
 constexpr auto kMinTextWidth = 120;
-constexpr auto kMaxTextWidth = 320;
-constexpr auto kMaxTextLines = 3;
 
 struct PreviewRequest {
 	QString family;
@@ -54,10 +53,10 @@ public:
 private:
 	void layout();
 
-	void paintBubble(Painter &p);
-	void paintContent(Painter &p);
-	void paintReply(Painter &p);
-	void paintMessage(Painter &p);
+	void paintBubble(QPainter &p);
+	void paintContent(QPainter &p);
+	void paintReply(QPainter &p);
+	void paintMessage(QPainter &p);
 
 	void validateBubbleCache();
 
@@ -179,13 +178,13 @@ Selector::Selector(
 , _rowHeight(_st.height + _st.padding.top() + _st.padding.bottom()) {
 	setMouseTracking(true);
 
-	std::move(filter) | rpl::start_with_next([=](const QString &query) {
+	std::move(filter) | rpl::on_next([=](const QString &query) {
 		applyFilter(query);
 	}, _lifetime);
 
 	std::move(
 		submits
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		if (_selected >= 0) {
 			choose(shownRowAt(_selected));
 		} else if (searching() && !_filtered.empty()) {
@@ -462,18 +461,19 @@ void Selector::leaveEventHook(QEvent *e) {
 }
 
 void Selector::mouseMoveEvent(QMouseEvent *e) {
+	const auto globalPoint = e->globalPosition().toPoint();
 	if (!_lastGlobalPoint) {
-		_lastGlobalPoint = e->globalPos();
+		_lastGlobalPoint = globalPoint;
 		if (_selectedByKeyboard) {
 			return;
 		}
-	} else if (*_lastGlobalPoint == e->globalPos() && _selectedByKeyboard) {
+	} else if (*_lastGlobalPoint == globalPoint && _selectedByKeyboard) {
 		return;
 	} else {
-		_lastGlobalPoint = e->globalPos();
+		_lastGlobalPoint = globalPoint;
 	}
 	_selectedByKeyboard = false;
-	const auto y = e->y() - _rowsSkip;
+	const auto y = e->pos().y() - _rowsSkip;
 	const auto index = (y >= 0) ? (y / _rowHeight) : -1;
 	updateSelected((index >= 0 && index < shownRowsCount()) ? index : -1);
 }
@@ -529,8 +529,7 @@ void Selector::addRipple(int index, QPoint position) {
 std::vector<Selector::Entry> Selector::FullList(const QString &now) {
 	using namespace TextUtilities;
 
-	auto database = QFontDatabase();
-	auto families = database.families();
+	auto families = QFontDatabase::families();
 	auto result = std::vector<Entry>();
 	result.reserve(families.size() + 3);
 	const auto add = [&](const QString &text, const QString &id = {}) {
@@ -543,7 +542,7 @@ std::vector<Selector::Entry> Selector::FullList(const QString &now) {
 	add(tr::lng_font_default(tr::now));
 	add(tr::lng_font_system(tr::now), style::SystemFontTag());
 	for (const auto &family : families) {
-		if (database.isScalable(family)) {
+		if (QFontDatabase::isScalable(family)) {
 			result.push_back({ .id = family });
 		}
 	}
@@ -585,7 +584,7 @@ PreviewPainter::PreviewPainter(const QImage &bg, PreviewRequest request)
 : _request(request)
 , _msgBg(_request.msgBg)
 , _msgShadow(_request.msgShadow)
-, _nameFontOwned(_request.family, style::FontFlag::Semibold, st::fsize)
+, _nameFontOwned(_request.family, style::FontFlag::Bold, st::fsize)
 , _nameFont(_nameFontOwned.font())
 , _nameStyle(st::semiboldTextStyle)
 , _textFontOwned(_request.family, 0, st::fsize)
@@ -602,14 +601,14 @@ PreviewPainter::PreviewPainter(const QImage &bg, PreviewRequest request)
 		QImage::Format_ARGB32_Premultiplied);
 	_result.setDevicePixelRatio(ratio);
 
-	auto p = Painter(&_result);
+	auto p = QPainter(&_result);
 	p.drawImage(0, 0, bg);
 
 	p.translate(_bubble.topLeft());
 	paintBubble(p);
 }
 
-void PreviewPainter::paintBubble(Painter &p) {
+void PreviewPainter::paintBubble(QPainter &p) {
 	validateBubbleCache();
 	const auto bubble = QRect(QPoint(), _bubble.size());
 	const auto cornerShadow = _bubbleShadowBottomRight.size()
@@ -645,7 +644,7 @@ void PreviewPainter::validateBubbleCache() {
 		= Ui::PrepareCornerPixmaps(radius, _msgShadow.color()).p[3];
 }
 
-void PreviewPainter::paintContent(Painter &p) {
+void PreviewPainter::paintContent(QPainter &p) {
 	paintReply(p);
 
 	p.translate(_message.topLeft());
@@ -654,7 +653,7 @@ void PreviewPainter::paintContent(Painter &p) {
 	paintMessage(p);
 }
 
-void PreviewPainter::paintReply(Painter &p) {
+void PreviewPainter::paintReply(QPainter &p) {
 	{
 		auto hq = PainterHighQualityEnabler(p);
 		p.setPen(Qt::NoPen);
@@ -697,7 +696,7 @@ void PreviewPainter::paintReply(Painter &p) {
 		_outer.width());
 }
 
-void PreviewPainter::paintMessage(Painter &p) {
+void PreviewPainter::paintMessage(QPainter &p) {
 	p.setPen(_request.textFg);
 	_messageText.drawLeft(p, 0, 0, _message.width(), _message.width());
 }
@@ -803,14 +802,14 @@ void PreviewPainter::layout() {
 	const auto state = raw->lifetime().make_state<State>();
 
 	state->bg = generatePreviewBg();
-	style::PaletteChanged() | rpl::start_with_next([=] {
+	style::PaletteChanged() | rpl::on_next([=] {
 		state->bg = generatePreviewBg();
 	}, raw->lifetime());
 
 	rpl::combine(
 		rpl::single(rpl::empty) | rpl::then(style::PaletteChanged()),
 		std::move(family)
-	) | rpl::start_with_next([=](const auto &, QString family) {
+	) | rpl::on_next([=](const auto &, QString family) {
 		state->family = family;
 		if (state->preview.isNull()) {
 			state->preview = GeneratePreview(
@@ -819,7 +818,7 @@ void PreviewPainter::layout() {
 			const auto ratio = state->preview.devicePixelRatio();
 			raw->resize(state->preview.size() / int(ratio));
 		} else {
-			const auto weak = Ui::MakeWeak(raw);
+			const auto weak = base::make_weak(raw);
 			const auto request = PrepareRequest(family);
 			crl::async([=, bg = state->bg] {
 				crl::on_main([
@@ -827,7 +826,7 @@ void PreviewPainter::layout() {
 					state,
 					preview = GeneratePreview(bg, request)
 				]() mutable {
-					if (const auto strong = weak.data()) {
+					if (const auto strong = weak.get()) {
 						state->preview = std::move(preview);
 						const auto ratio = state->preview.devicePixelRatio();
 						strong->resize(
@@ -840,7 +839,7 @@ void PreviewPainter::layout() {
 		}
 	}, raw->lifetime());
 
-	raw->paintRequest() | rpl::start_with_next([=](QRect clip) {
+	raw->paintRequest() | rpl::on_next([=](QRect clip) {
 		QPainter(raw).drawImage(0, 0, state->preview);
 	}, raw->lifetime());
 
@@ -922,7 +921,7 @@ void ChooseFontBox(
 	rpl::combine(
 		box->heightValue(),
 		top->heightValue()
-	) | rpl::start_with_next([=](int box, int top) {
+	) | rpl::on_next([=](int box, int top) {
 		selector->setMinHeight(box - top);
 	}, selector->lifetime());
 
@@ -953,7 +952,7 @@ void ChooseFontBox(
 		});
 	};
 	state->family.value(
-	) | rpl::start_with_next(refreshButtons, box->lifetime());
+	) | rpl::on_next(refreshButtons, box->lifetime());
 
 	box->setFocusCallback([=] {
 		filter->setInnerFocus();

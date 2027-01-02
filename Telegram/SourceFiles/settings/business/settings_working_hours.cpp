@@ -8,7 +8,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/business/settings_working_hours.h"
 
 #include "base/event_filter.h"
-#include "base/unixtime.h"
 #include "core/application.h"
 #include "data/business/data_business_info.h"
 #include "data/data_session.h"
@@ -17,17 +16,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "settings/business/settings_recipients_helper.h"
 #include "ui/layers/generic_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/vertical_drum_picker.h"
-#include "ui/wrap/vertical_layout.h"
 #include "ui/wrap/slide_wrap.h"
-#include "ui/vertical_list.h"
+#include "ui/wrap/vertical_layout.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
-#include "styles/style_boxes.h"
+
+#include "styles/style_edit_peer_members.h"
 #include "styles/style_layers.h"
 #include "styles/style_settings.h"
 
@@ -35,10 +34,9 @@ namespace Settings {
 namespace {
 
 constexpr auto kDay = Data::WorkingInterval::kDay;
-constexpr auto kWeek = Data::WorkingInterval::kWeek;
 constexpr auto kInNextDayMax = Data::WorkingInterval::kInNextDayMax;
 
-class WorkingHours : public BusinessSection<WorkingHours> {
+class WorkingHours : public Section<WorkingHours> {
 public:
 	WorkingHours(
 		QWidget *parent,
@@ -50,9 +48,12 @@ public:
 
 private:
 	void setupContent(not_null<Window::SessionController*> controller);
+	[[nodiscard]] Data::WorkingHours collect() const;
 	void save();
 
-	rpl::variable<Data::WorkingHours> _hours;
+	Data::WorkingHours _initial;
+	std::array<rpl::variable<Data::WorkingIntervals>, 7> _days;
+	rpl::variable<QString> _timezoneId;
 	rpl::variable<bool> _enabled;
 
 };
@@ -118,7 +119,7 @@ private:
 	auto result = QStringList();
 	result.reserve(data.list.size());
 	for (const auto &interval : data.list) {
-		const auto start = FormatDayTime(interval.start);
+		const auto start = FormatDayTime(interval.start, true);
 		const auto end = FormatDayTime(interval.end);
 		result.push_back(start + u" - "_q + end);
 	}
@@ -143,37 +144,18 @@ void EditTimeBox(
 			int count,
 			int startIndex,
 			Fn<void(QPainter &p, QRectF rect, int index)> paint) {
-		auto paintCallback = [=](
-				QPainter &p,
-				int index,
-				float64 y,
-				float64 distanceFromCenter,
-				int outerWidth) {
-			const auto r = QRectF(0, y, outerWidth, itemHeight);
-			const auto progress = std::abs(distanceFromCenter);
-			const auto revProgress = 1. - progress;
-			p.save();
-			p.translate(r.center());
-			constexpr auto kMinYScale = 0.2;
-			const auto yScale = kMinYScale
-				+ (1. - kMinYScale) * anim::easeOutCubic(1., revProgress);
-			p.scale(1., yScale);
-			p.translate(-r.center());
-			p.setOpacity(revProgress);
-			p.setFont(font);
-			p.setPen(st::defaultFlatLabel.textFg);
-			paint(p, r, index);
-			p.restore();
-		};
 		return Ui::CreateChild<Ui::VerticalDrumPicker>(
 			content,
-			std::move(paintCallback),
+			Ui::VerticalDrumPicker::DefaultPaintCallback(
+				font,
+				itemHeight,
+				paint),
 			count,
 			itemHeight,
 			startIndex);
 	};
 
-	const auto hoursCount = (high - low + 3600) / 3600;
+	const auto hoursCount = (high / 3600) - (low / 3600) + 1;
 	const auto hoursStartIndex = (value / 3600) - (low / 3600);
 	const auto hoursPaint = [=](QPainter &p, QRectF rect, int index) {
 		p.drawText(
@@ -192,7 +174,7 @@ void EditTimeBox(
 	rpl::combine(
 		content->sizeValue(),
 		minutes->value()
-	) | rpl::start_with_next([=](QSize s, Ui::VerticalDrumPicker *minutes) {
+	) | rpl::on_next([=](QSize s, Ui::VerticalDrumPicker *minutes) {
 		const auto half = (s.width() - separatorWidth) / 2;
 		hours->setGeometry(0, 0, half, s.height());
 		if (minutes) {
@@ -203,7 +185,7 @@ void EditTimeBox(
 	Ui::SendPendingMoveResizeEvents(hours);
 
 	const auto minutesStart = content->lifetime().make_state<TimeId>();
-	hours->value() | rpl::start_with_next([=](int hoursIndex) {
+	hours->value() | rpl::on_next([=](int hoursIndex) {
 		const auto start = std::max(low, (hoursIndex + (low / 3600)) * 3600);
 		const auto end = std::min(high, ((start / 3600) * 60 + 59) * 60);
 		const auto minutesCount = (end - start + 60) / 60;
@@ -232,7 +214,7 @@ void EditTimeBox(
 	}, hours->lifetime());
 
 	content->paintRequest(
-	) | rpl::start_with_next([=](const QRect &r) {
+	) | rpl::on_next([=](const QRect &r) {
 		auto p = QPainter(content);
 
 		p.fillRect(r, Qt::transparent);
@@ -255,12 +237,12 @@ void EditTimeBox(
 	});
 
 	box->addButton(tr::lng_settings_save(), [=] {
-		const auto weak = Ui::MakeWeak(box);
+		const auto weak = base::make_weak(box);
 		save(std::clamp(
 			((*minutesStart) / 60 + minutes->current()->index()) * 60,
 			low,
 			high));
-		if (const auto strong = weak.data()) {
+		if (const auto strong = weak.get()) {
 			strong->closeBox();
 		}
 	});
@@ -372,7 +354,7 @@ void EditDayBox(
 	});
 
 	state->data.value(
-	) | rpl::start_with_next([=](const Data::WorkingIntervals &data) {
+	) | rpl::on_next([=](const Data::WorkingIntervals &data) {
 		const auto count = int(data.list.size());
 		for (auto i = 0; i != count; ++i) {
 			const auto min = (i == 0) ? 0 : (data.list[i - 1].end + 60);
@@ -398,9 +380,9 @@ void EditDayBox(
 	AddDividerText(container, tr::lng_hours_about_day());
 
 	box->addButton(tr::lng_settings_save(), [=] {
-		const auto weak = Ui::MakeWeak(box);
+		const auto weak = base::make_weak(box);
 		save(state->data.current());
-		if (const auto strong = weak.data()) {
+		if (const auto strong = weak.get()) {
 			strong->closeBox();
 		}
 	});
@@ -457,9 +439,9 @@ void ChooseTimezoneBox(
 		});
 	}
 	group->setChangedCallback([=](int index) {
-		const auto weak = Ui::MakeWeak(box);
+		const auto weak = base::make_weak(box);
 		save(list[index].id);
-		if (const auto strong = weak.data()) {
+		if (const auto strong = weak.get()) {
 			strong->closeBox();
 		}
 	});
@@ -472,7 +454,7 @@ void AddWeekButton(
 		not_null<Ui::VerticalLayout*> container,
 		not_null<Window::SessionController*> controller,
 		int index,
-		not_null<rpl::variable<Data::WorkingHours>*> data) {
+		not_null<rpl::variable<Data::WorkingIntervals>*> data) {
 	auto label = [&] {
 		switch (index) {
 		case 0: return tr::lng_hours_monday();
@@ -492,17 +474,12 @@ void AddWeekButton(
 		st);
 	button->setClickedCallback([=] {
 		const auto done = [=](Data::WorkingIntervals intervals) {
-			auto now = data->current();
-			now.intervals = ReplaceDayIntervals(
-				now.intervals,
-				index,
-				std::move(intervals));
-			*data = now.normalized();
+			*data = std::move(intervals);
 		};
 		controller->show(Box(
 			EditDayBox,
 			rpl::duplicate(label),
-			ExtractDayIntervals(data->current().intervals, index),
+			data->current(),
 			crl::guard(button, done)));
 	});
 
@@ -516,17 +493,15 @@ void AddWeekButton(
 		[=] { toggleButton->update(); });
 
 	auto status = data->value(
-	) | rpl::map([=](const Data::WorkingHours &data) -> rpl::producer<QString> {
-		using namespace Data;
-
-		const auto intervals = ExtractDayIntervals(data.intervals, index);
+	) | rpl::map([=](const Data::WorkingIntervals &intervals)
+	-> rpl::producer<QString> {
 		const auto empty = intervals.list.empty();
 		if (checkView->checked() == empty) {
 			checkView->setChecked(!empty, anim::type::instant);
 		}
 		if (!intervals) {
 			return tr::lng_hours_closed();
-		} else if (IsFullOpen(intervals)) {
+		} else if (intervals.list.size() == 1 && IsFullOpen(intervals)) {
 			return tr::lng_hours_open_full();
 		}
 		return rpl::single(JoinIntervals(intervals));
@@ -543,13 +518,13 @@ void AddWeekButton(
 
 	const auto separator = Ui::CreateChild<Ui::RpWidget>(container.get());
 	separator->paintRequest(
-	) | rpl::start_with_next([=, bg = st.textBgOver] {
+	) | rpl::on_next([=, bg = st.textBgOver] {
 		auto p = QPainter(separator);
 		p.fillRect(separator->rect(), bg);
 	}, separator->lifetime());
 	const auto separatorHeight = st.height - 2 * st.toggle.border;
 	button->geometryValue(
-	) | rpl::start_with_next([=](const QRect &r) {
+	) | rpl::on_next([=](const QRect &r) {
 		const auto w = st::rightsButtonToggleWidth;
 		toggleButton->setGeometry(
 			r.x() + r.width() - w,
@@ -566,12 +541,12 @@ void AddWeekButton(
 	const auto checkWidget = Ui::CreateChild<Ui::RpWidget>(toggleButton);
 	checkWidget->resize(checkView->getSize());
 	checkWidget->paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto p = QPainter(checkWidget);
 		checkView->paint(p, 0, 0, checkWidget->width());
 	}, checkWidget->lifetime());
 	toggleButton->sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		checkWidget->moveToRight(
 			st.toggleSkip,
 			(s.height() - checkWidget->height()) / 2);
@@ -580,21 +555,16 @@ void AddWeekButton(
 	toggleButton->setClickedCallback([=] {
 		const auto enabled = !checkView->checked();
 		checkView->setChecked(enabled, anim::type::normal);
-		auto now = data->current();
-		now.intervals = ReplaceDayIntervals(
-			now.intervals,
-			index,
-			(enabled
-				? Data::WorkingIntervals{ { { 0, kDay } } }
-				: Data::WorkingIntervals()));
-		*data = now.normalized();
+		*data = enabled
+			? Data::WorkingIntervals{ { { 0, kDay } } }
+			: Data::WorkingIntervals();
 	});
 }
 
 WorkingHours::WorkingHours(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
-: BusinessSection(parent, controller) {
+: Section(parent, controller) {
 	setupContent(controller);
 }
 
@@ -626,14 +596,15 @@ void WorkingHours::setupContent(
 	const auto state = content->lifetime().make_state<State>(State{
 		.timezones = info->timezonesValue(),
 	});
-	_hours = controller->session().user()->businessDetails().hours;
+	const auto hours = controller->session().user()->businessDetails().hours;
+	_timezoneId = hours.timezoneId;
 
 	AddDividerTextWithLottie(content, {
 		.lottie = u"hours"_q,
 		.lottieSize = st::settingsCloudPasswordIconSize,
 		.lottieMargins = st::peerAppearanceIconPadding,
 		.showFinished = showFinishes(),
-		.about = tr::lng_hours_about(Ui::Text::WithEntities),
+		.about = tr::lng_hours_about(tr::marked),
 		.aboutMargins = st::peerAppearanceCoverLabelMargin,
 	});
 
@@ -642,7 +613,7 @@ void WorkingHours::setupContent(
 		content,
 		tr::lng_hours_show(),
 		st::settingsButtonNoIcon
-	))->toggleOn(rpl::single(bool(_hours.current())));
+	))->toggleOn(rpl::single(bool(hours)));
 
 	_enabled = enabled->toggledValue();
 
@@ -657,7 +628,8 @@ void WorkingHours::setupContent(
 	Ui::AddSkip(inner);
 
 	for (auto i = 0; i != 7; ++i) {
-		AddWeekButton(inner, controller, i, &_hours);
+		_days[i] = ExtractDayIntervals(hours.intervals, i);
+		AddWeekButton(inner, controller, i, &_days[i]);
 	}
 
 	Ui::AddSkip(inner);
@@ -667,35 +639,29 @@ void WorkingHours::setupContent(
 	state->timezones.value(
 	) | rpl::filter([=](const Data::Timezones &value) {
 		return !value.list.empty();
-	}) | rpl::start_with_next([=](const Data::Timezones &value) {
-		const auto now = _hours.current().timezoneId;
+	}) | rpl::on_next([=](const Data::Timezones &value) {
+		const auto now = _timezoneId.current();
 		if (!ranges::contains(value.list, now, &Data::Timezone::id)) {
-			auto copy = _hours.current();
-			copy.timezoneId = Data::FindClosestTimezoneId(value.list);
-			_hours = std::move(copy);
+			_timezoneId = Data::FindClosestTimezoneId(value.list);
 		}
 	}, inner->lifetime());
 
 	auto timezoneLabel = rpl::combine(
-		_hours.value(),
+		_timezoneId.value(),
 		state->timezones.value()
 	) | rpl::map([](
-			const Data::WorkingHours &hours,
+			const QString &timezoneId,
 			const Data::Timezones &timezones) {
 		const auto i = ranges::find(
 			timezones.list,
-			hours.timezoneId,
+			timezoneId,
 			&Data::Timezone::id);
 		return (i != end(timezones.list)) ? TimezoneFullName(*i) : QString();
 	});
 	const auto editTimezone = [=](const std::vector<Data::Timezone> &list) {
-		const auto was = _hours.current().timezoneId;
+		const auto was = _timezoneId.current();
 		controller->show(Box(ChooseTimezoneBox, list, was, [=](QString id) {
-			if (id != was) {
-				auto copy = _hours.current();
-				copy.timezoneId = id;
-				_hours = std::move(copy);
-			}
+			_timezoneId = id;
 		}));
 	};
 	AddButtonWithLabel(
@@ -716,7 +682,7 @@ void WorkingHours::setupContent(
 		state->timezones.value(
 		) | rpl::filter([](const Data::Timezones &value) {
 			return !value.list.empty();
-		}) | rpl::start_with_next([=](const Data::Timezones &value) {
+		}) | rpl::on_next([=](const Data::Timezones &value) {
 			if (state->timezoneEditPending) {
 				state->timezoneEditPending = false;
 				editTimezone(value.list);
@@ -727,13 +693,32 @@ void WorkingHours::setupContent(
 	wrap->toggleOn(enabled->toggledValue());
 	wrap->finishAnimating();
 
+	_initial = collect();
+
 	Ui::ResizeFitChild(this, content);
 }
 
+Data::WorkingHours WorkingHours::collect() const {
+	if (!_enabled.current()) {
+		return {};
+	}
+	auto result = Data::WorkingHours{ .timezoneId = _timezoneId.current() };
+	for (auto i = 0; i != 7; ++i) {
+		for (const auto &interval : _days[i].current().list) {
+			result.intervals.list.push_back(interval.shifted(i * kDay));
+		}
+	}
+	return result.normalized();
+}
+
 void WorkingHours::save() {
+	const auto value = collect();
+	if (value == _initial) {
+		return;
+	}
 	const auto show = controller()->uiShow();
 	controller()->session().data().businessInfo().saveWorkingHours(
-		_enabled.current() ? _hours.current() : Data::WorkingHours(),
+		value,
 		[=](QString error) { show->showToast(error); });
 }
 

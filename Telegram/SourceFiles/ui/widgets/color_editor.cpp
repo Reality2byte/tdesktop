@@ -9,15 +9,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/platform/base_platform_info.h"
 #include "lang/lang_keys.h"
+#include "ui/widgets/fields/masked_input_field.h"
+#include "ui/widgets/shadow.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/ui_utility.h"
-#include "ui/widgets/fields/masked_input_field.h"
-#include "ui/widgets/shadow.h"
-#include "styles/style_boxes.h"
-#include "styles/style_media_view.h"
 
-class ColorEditor::Picker : public TWidget {
+#include "styles/style_color_editor.h"
+#include "styles/style_widgets.h"
+
+class ColorEditor::Picker : public Ui::RpWidget {
 public:
 	Picker(QWidget *parent, Mode mode, QColor color);
 
@@ -78,7 +79,7 @@ QCursor ColorEditor::Picker::generateCursor() {
 	cursor.fill(Qt::transparent);
 	{
 		auto p = QPainter(&cursor);
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 
 		p.setBrush(Qt::NoBrush);
 		auto pen = QPen(Qt::white);
@@ -94,7 +95,7 @@ QCursor ColorEditor::Picker::generateCursor() {
 }
 
 ColorEditor::Picker::Picker(QWidget *parent, Mode mode, QColor color)
-: TWidget(parent)
+: RpWidget(parent)
 , _mode(mode) {
 	setCursor(generateCursor());
 
@@ -130,7 +131,7 @@ void ColorEditor::Picker::paintEvent(QPaintEvent *e) {
 
 	const auto x = anim::interpolate(0, width() - 1, _x);
 	const auto y = anim::interpolate(0, height() - 1, _y);
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 
 	p.drawEllipse(QRect(x, y, 0, 0) + Margins(st::colorPickerMarkRadius));
 }
@@ -292,7 +293,7 @@ void ColorEditor::Picker::setFromColor(QColor color) {
 	}
 }
 
-class ColorEditor::Slider : public TWidget {
+class ColorEditor::Slider : public Ui::RpWidget {
 public:
 	enum class Direction {
 		Horizontal,
@@ -365,7 +366,7 @@ ColorEditor::Slider::Slider(
 	Direction direction,
 	Type type,
 	QColor color)
-: TWidget(parent)
+: RpWidget(parent)
 , _direction(direction)
 , _type(type)
 , _color(color.red(), color.green(), color.blue())
@@ -917,6 +918,7 @@ void ColorEditor::prepare() {
 	connect(_blueField, &Ui::MaskedInputField::submitted, submitted);
 	connect(_result, &Ui::MaskedInputField::submitted, submitted);
 
+	setNaturalWidth(st::colorEditWidth);
 	const auto height = st::colorEditSkip
 		+ st::colorPickerSize
 		+ st::colorEditSkip
@@ -929,7 +931,7 @@ void ColorEditor::prepare() {
 		(_hueSlider ? _hueSlider->changed() : rpl::never<>()),
 		(_opacitySlider ? _opacitySlider->changed() : rpl::never<>()),
 		(_lightnessSlider ? _lightnessSlider->changed() : rpl::never<>())
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updateFromControls();
 	}, lifetime());
 
@@ -1093,7 +1095,7 @@ void ColorEditor::resizeEvent(QResizeEvent *e) {
 }
 
 void ColorEditor::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 	Ui::Shadow::paint(
 		p,
 		_picker->geometry(),

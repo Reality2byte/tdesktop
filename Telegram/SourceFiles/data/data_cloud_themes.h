@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/timer.h"
+#include "base/weak_ptr.h"
 #include "data/data_wall_paper.h"
 
 class DocumentData;
@@ -22,6 +23,7 @@ class Controller;
 
 namespace Data {
 
+struct UniqueGift;
 class DocumentMedia;
 
 enum class CloudThemeType {
@@ -38,6 +40,7 @@ struct CloudTheme {
 	UserId createdBy = 0;
 	int usersCount = 0;
 	QString emoticon;
+	std::shared_ptr<UniqueGift> unique;
 
 	using Type = CloudThemeType;
 	struct Settings {
@@ -47,10 +50,15 @@ struct CloudTheme {
 		std::vector<QColor> outgoingMessagesColors;
 	};
 	base::flat_map<Type, Settings> settings;
+	base::weak_ptr<Main::Session> papersSession;
 
 	static CloudTheme Parse(
 		not_null<Main::Session*> session,
 		const MTPDtheme &data,
+		bool parseSettings = false);
+	static CloudTheme Parse(
+		not_null<Main::Session*> session,
+		const MTPDchatThemeUniqueGift &data,
 		bool parseSettings = false);
 	static CloudTheme Parse(
 		not_null<Main::Session*> session,
@@ -73,9 +81,18 @@ public:
 	void refreshChatThemes();
 	[[nodiscard]] const std::vector<CloudTheme> &chatThemes() const;
 	[[nodiscard]] rpl::producer<> chatThemesUpdated() const;
-	[[nodiscard]] std::optional<CloudTheme> themeForEmoji(
-		const QString &emoticon) const;
-	[[nodiscard]] auto themeForEmojiValue(const QString &emoticon)
+
+	void myGiftThemesLoadMore(bool reload = false);
+	[[nodiscard]] const std::vector<QString> &myGiftThemesTokens() const;
+	[[nodiscard]] rpl::producer<> myGiftThemesUpdated() const;
+	[[nodiscard]] QString processGiftThemeGetToken(
+		const MTPDchatThemeUniqueGift &data);
+	[[nodiscard]] bool myGiftThemesReady() const;
+
+	void refreshChatThemesFor(const QString &token);
+	[[nodiscard]] std::optional<CloudTheme> themeForToken(
+		const QString &token) const;
+	[[nodiscard]] auto themeForTokenValue(const QString &token)
 		-> rpl::producer<std::optional<CloudTheme>>;
 
 	[[nodiscard]] static bool TestingColors();
@@ -110,6 +127,7 @@ private:
 
 	void parseThemes(const QVector<MTPTheme> &list);
 	void checkCurrentTheme();
+	void checkAppliedChatTheme();
 
 	void install();
 	void setupReload();
@@ -139,6 +157,14 @@ private:
 	mtpRequestId _chatThemesRequestId = 0;
 	std::vector<CloudTheme> _chatThemes;
 	rpl::event_stream<> _chatThemesUpdates;
+
+	mtpRequestId _myGiftThemesRequestId = 0;
+	base::flat_map<uint64, CloudTheme> _giftThemes;
+	std::vector<QString> _myGiftThemesTokens;
+	rpl::event_stream<> _myGiftThemesUpdates;
+	uint64 _myGiftThemesHash = 0;
+	QString _myGiftThemesNextOffset;
+	bool _myGiftThemesLoaded = false;
 
 	base::Timer _reloadCurrentTimer;
 	LoadingDocument _updatingFrom;

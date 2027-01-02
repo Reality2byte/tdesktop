@@ -17,6 +17,16 @@ inline constexpr auto kTextCommand = 0x10;
 inline constexpr auto kTextCommandLangTag = 0x20;
 constexpr auto kTagReplacementSize = 4;
 
+[[nodiscard]] bool IsRightToLeftLanguage(const QString &languageId);
+void UpdateTextDirection(bool rightToLeft);
+[[nodiscard]] bool IsBareUrl(QStringView text);
+[[nodiscard]] bool IsolateReplacement(const QString &replacement);
+[[nodiscard]] QString IsolatedReplacement(const QString &replacement);
+
+[[nodiscard]] bool IsTagReplacementAt(
+	const QString &text,
+	int index,
+	int till);
 [[nodiscard]] int FindTagReplacementPosition(
 	const QString &original,
 	ushort tag);
@@ -26,18 +36,22 @@ struct ShortenedCount {
 	QString string;
 	bool shortened = false;
 };
-[[nodiscard]] ShortenedCount FormatCountToShort(int64 number);
+[[nodiscard]] ShortenedCount FormatCountToShort(
+	int64 number,
+	bool onlyK = false);
 [[nodiscard]] QString FormatCountDecimal(int64 number);
 [[nodiscard]] QString FormatExactCountDecimal(float64 number);
 [[nodiscard]] ShortenedCount FormatCreditsAmountToShort(
 	CreditsAmount amount);
 [[nodiscard]] QString FormatCreditsAmountDecimal(CreditsAmount amount);
 [[nodiscard]] QString FormatCreditsAmountRounded(CreditsAmount amount);
+[[nodiscard]] QString DecimalPoint();
 
 struct PluralResult {
 	int keyShift = 0;
 	QString replacement;
 };
+inline constexpr auto kPluralKeyBaseForCloudValue = ushort(-1);
 PluralResult Plural(
 	ushort keyBase,
 	float64 value,
@@ -64,7 +78,10 @@ struct ReplaceTag<QString> {
 		if (replacementPosition < 0) {
 			return std::move(original);
 		}
-		return Replace(std::move(original), replacement, replacementPosition);
+		return Replace(
+			std::move(original),
+			IsolatedReplacement(replacement),
+			replacementPosition);
 	}
 	static QString Replace(QString &&original, const QString &replacement, int start);
 

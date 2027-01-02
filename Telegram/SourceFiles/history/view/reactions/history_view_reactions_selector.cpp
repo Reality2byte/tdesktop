@@ -7,37 +7,40 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/reactions/history_view_reactions_selector.h"
 
-#include "ui/widgets/labels.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/widgets/popup_menu.h"
-#include "ui/widgets/shadow.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/text/text_custom_emoji.h"
-#include "ui/text/text_utilities.h"
-#include "ui/platform/ui_platform_utility.h"
-#include "ui/integration.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "history/view/media/history_view_sticker.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "data/data_document.h"
-#include "data/data_document_media.h"
-#include "data/data_session.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "lang/lang_keys.h"
-#include "main/main_session.h"
-#include "menu/menu_send.h"
+#include "apiwrap.h"
+#include "base/call_delayed.h"
+#include "boxes/premium_preview_box.h"
 #include "chat_helpers/emoji_list_widget.h"
 #include "chat_helpers/stickers_list_footer.h"
 #include "chat_helpers/stickers_list_widget.h"
-#include "window/window_session_controller.h"
-#include "boxes/premium_preview_box.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_session.h"
+#include "history/view/media/history_view_sticker.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "mainwidget.h"
-#include "apiwrap.h"
-#include "base/call_delayed.h"
-#include "styles/style_chat_helpers.h"
+#include "menu/menu_send.h"
+#include "ui/platform/ui_platform_utility.h"
+#include "ui/text/text_custom_emoji.h"
+#include "ui/text/text_utilities.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/widgets/shadow.h"
+#include "ui/wrap/vertical_layout.h"
+#include "ui/integration.h"
+#include "ui/rect.h"
+#include "ui/ui_utility.h"
+#include "window/window_session_controller.h"
+
+#include <QtGui/QPainter>
+#include <QCoreApplication>
 #include "styles/style_chat.h"
+#include "styles/style_chat_helpers.h"
 
 namespace HistoryView::Reactions {
 namespace {
@@ -46,6 +49,7 @@ constexpr auto kExpandDuration = crl::time(300);
 constexpr auto kScaleDuration = crl::time(120);
 constexpr auto kFullDuration = kExpandDuration + kScaleDuration;
 constexpr auto kExpandDelay = crl::time(40);
+constexpr auto kAcceptClicksAfter = crl::time(300);
 constexpr auto kDefaultColumns = 8;
 constexpr auto kMinNonTransparentColumns = 7;
 
@@ -181,14 +185,14 @@ UnifiedFactoryOwner::RecentFactory UnifiedFactoryOwner::factory() {
 			&& !i->second.custom();
 		const auto manager = &_session->data().customEmojiManager();
 		auto result = isDefaultReaction
-			? std::make_unique<Ui::Text::ShiftedEmoji>(
+			? MakeWrappedEmoji<Ui::Text::ShiftedEmoji>(
 				manager->create(id, std::move(repaint), tag, sizeOverride),
 				_defaultReactionShift)
 			: manager->create(id, std::move(repaint), tag);
 		const auto j = _defaultReactionInStripMap.find(id);
 		if (j != end(_defaultReactionInStripMap)) {
 			Assert(_strip != nullptr);
-			return std::make_unique<StripEmoji>(
+			return MakeWrappedEmoji<StripEmoji>(
 				std::move(result),
 				_strip,
 				-_stripPaintOneShift,
@@ -207,7 +211,8 @@ Selector::Selector(
 	Fn<void(bool fast)> close,
 	IconFactory iconFactory,
 	Fn<bool()> paused,
-	bool child)
+	bool child,
+	QWidget *mediaPreviewParent)
 : Selector(
 	parent,
 	st,
@@ -223,31 +228,9 @@ Selector::Selector(
 	std::move(iconFactory),
 	std::move(paused),
 	std::move(close),
-	child) {
+	child,
+	mediaPreviewParent) {
 }
-
-#if 0 // not ready
-Selector::Selector(
-	not_null<QWidget*> parent,
-	const style::EmojiPan &st,
-	std::shared_ptr<ChatHelpers::Show> show,
-	ChatHelpers::EmojiListMode mode,
-	std::vector<DocumentId> recent,
-	Fn<void(bool fast)> close,
-	bool child)
-: Selector(
-	parent,
-	st,
-	std::move(show),
-	{ .customAllowed = true },
-	mode,
-	std::move(recent),
-	{},
-	nullptr,
-	close,
-	child) {
-}
-#endif
 
 Selector::Selector(
 	not_null<QWidget*> parent,
@@ -260,7 +243,8 @@ Selector::Selector(
 	IconFactory iconFactory,
 	Fn<bool()> paused,
 	Fn<void(bool fast)> close,
-	bool child)
+	bool child,
+	QWidget *mediaPreviewParent)
 : RpWidget(parent)
 , _st(st)
 , _show(std::move(show))
@@ -268,6 +252,7 @@ Selector::Selector(
 , _recent(std::move(recent))
 , _listMode(mode)
 , _paused(std::move(paused))
+, _mediaPreviewParent(mediaPreviewParent)
 , _jumpedToPremium([=] { close(false); })
 , _cachedRound(
 	QSize(2 * st::reactStripSkip + st::reactStripSize, st::reactStripHeight),
@@ -277,7 +262,9 @@ Selector::Selector(
 	_st,
 	QRect(0, 0, st::reactStripSize, st::reactStripSize),
 	st::reactStripImage,
-	crl::guard(this, [=] { update(_inner); }),
+	crl::guard(this, [=] {
+		update(_inner.translated(0, -skipYBubbleUpShift()));
+	}),
 	std::move(iconFactory)))
 , _about(about.empty()
 	? nullptr
@@ -358,10 +345,11 @@ int Selector::effectPreviewHeight() const {
 	if (_listMode != ChatHelpers::EmojiListMode::MessageEffects) {
 		return 0;
 	}
-	return st::previewMenu.shadow.extend.top()
+	const auto extend = Ui::BoxShadow::ExtendFor(st::previewMenu.shadow);
+	return extend.top()
 		+ HistoryView::Sticker::MessageEffectSize().height()
 		+ st::effectPreviewSend.height
-		+ st::previewMenu.shadow.extend.bottom();
+		+ extend.bottom();
 }
 
 QMargins Selector::marginsForShadow() const {
@@ -457,6 +445,28 @@ void Selector::setSpecialExpandTopSkip(int skip) {
 	_specialExpandTopSkip = skip;
 }
 
+void Selector::setBubbleUp(bool bubbleUp) {
+	if (_bubbleUp == bubbleUp) {
+		return;
+	}
+	_bubbleUp = bubbleUp;
+	if (!_appearing && !_expandScheduled) {
+		_paintBuffer = QImage();
+	}
+}
+
+void Selector::setExpandDown(bool expandDown) {
+	_expandDown = expandDown;
+}
+
+void Selector::setLowersAfterAppearance(bool low) {
+	_lowersAfterAppearance = low;
+}
+
+int Selector::collapsedTopInParent() const {
+	return y() + _outer.top() + marginsForShadow().top();
+}
+
 void Selector::initGeometry(int innerTop) {
 	const auto margins = marginsForShadow();
 	const auto parent = parentWidget()->rect();
@@ -466,10 +476,11 @@ void Selector::initGeometry(int innerTop) {
 		? (innerWidth + margins.left() + margins.right())
 		: parent.width();
 	const auto forAbout = width - margins.left() - margins.right();
-	_collapsedTopSkip = _useTransparency
+	const auto categoriesAndAboutTop = _useTransparency
 		? (extendTopForCategoriesAndAbout(forAbout) + _specialExpandTopSkip)
 		: opaqueExtendTopAbout(forAbout);
-	_topAddOnExpand = _collapsedTopSkip - _aboutExtend;
+	_collapsedTopSkip = _expandDown ? _aboutExtend : categoriesAndAboutTop;
+	_topAddOnExpand = categoriesAndAboutTop - _aboutExtend;
 	const auto height = margins.top()
 		+ _aboutExtend
 		+ innerHeight
@@ -486,12 +497,18 @@ void Selector::initGeometry(int innerTop) {
 	setGeometry(_outerWithBubble.marginsAdded(
 		{ 0, _outer.y(), 0, 0}
 	).translated(left, top));
+	if (!_about) {
+		setMask(QRect(QPoint(0, _outer.y()), _outerWithBubble.size()));
+	}
 	_inner = _outer.marginsRemoved(
 		margins + QMargins{ 0, _aboutExtend, 0, 0 });
 	if (_about) {
 		_about->move(
 			_inner.x() + (_inner.width() - _about->width()) / 2,
-			_outer.y() + margins.top() + _st.aboutPadding.top());
+			_outer.y()
+				+ margins.top()
+				+ _st.aboutPadding.top()
+				- skipYBubbleUpShift());
 		_aboutCache = Ui::GrabWidgetToImage(_about.get());
 	}
 
@@ -501,6 +518,9 @@ void Selector::initGeometry(int innerTop) {
 }
 
 void Selector::beforeDestroy() {
+	if (_keyboard.enabled) {
+		QCoreApplication::instance()->removeEventFilter(this);
+	}
 	if (_list) {
 		_list->beforeHiding();
 	}
@@ -539,7 +559,10 @@ void Selector::updateShowState(
 	} else if (_toggling && !isHidden()) {
 		hide();
 	}
-	if (!_appearing && !_low) {
+	if (!_appearing
+		&& !_low
+		&& _lowersAfterAppearance
+		&& !(_keyboard.enabled && _expandScheduled)) {
 		_low = true;
 		lower();
 	}
@@ -564,8 +587,13 @@ void Selector::paintAppearing(QPainter &p) {
 	const auto appearedWidth = countAppearedWidth(_appearProgress);
 	const auto fullWidth = _inner.x() + appearedWidth + margins.right();
 	const auto size = QSize(fullWidth, _outer.height());
-
-	q.translate(_inner.topLeft() - QPoint(0, _outer.y()));
+	if (_bubbleUp) {
+		q.translate(_inner.topLeft()
+			- QPoint(0, _outer.y())
+			+ QPoint(0, -skipYBubbleUpShift()));
+	} else {
+		q.translate(_inner.topLeft() - QPoint(0, _outer.y()));
+	}
 	_strip->paint(
 		q,
 		{ _skipx, _skipy },
@@ -573,10 +601,16 @@ void Selector::paintAppearing(QPainter &p) {
 		{ 0, 0, appearedWidth, _inner.height() },
 		1.,
 		false);
+	q.resetTransform();
 
 	_cachedRound.setBackgroundColor(_st.bg->c);
 	_cachedRound.setShadowColor(st::shadowFg->c);
-	q.translate(QPoint(0, _outer.y()) - _inner.topLeft());
+	if (_bubbleUp) {
+		const auto centerY = _paintBuffer.height() / (2. * factor);
+		q.translate(0, centerY);
+		q.scale(1., -1.);
+		q.translate(0, -centerY);
+	}
 	const auto radius = st::reactStripHeight / 2;
 	_cachedRound.overlayExpandedBorder(
 		q,
@@ -622,6 +656,12 @@ void Selector::paintBackgroundToBuffer() {
 	_cachedRound.setShadowColor(st::shadowFg->c);
 
 	auto p = QPainter(&_paintBuffer);
+	if (_bubbleUp) {
+		const auto centerY = _paintBuffer.height() / (2. * factor);
+		p.translate(0, centerY);
+		p.scale(1., -1.);
+		p.translate(0, -centerY);
+	}
 	const auto radius = _inner.height() / 2.;
 	const auto frame = _cachedRound.validateFrame(0, 1., radius);
 	const auto outer = _outer.translated(0, -_outer.y());
@@ -630,6 +670,13 @@ void Selector::paintBackgroundToBuffer() {
 		p.fillRect(fill, _st.bg);
 	}
 	paintBubble(p, _inner.width());
+}
+
+int Selector::skipYBubbleUpShift() const {
+	if (!_bubbleUp) {
+		return 0;
+	}
+	return -_st.icons.stripBubble.height() + marginsForShadow().bottom();
 }
 
 void Selector::paintCollapsed(QPainter &p) {
@@ -643,16 +690,17 @@ void Selector::paintCollapsed(QPainter &p) {
 	} else {
 		p.fillRect(_outer.marginsRemoved(marginsForShadow()), _st.bg);
 	}
+	paintKeyboardSelection(p);
 	_strip->paint(
 		p,
-		_inner.topLeft() + QPoint(_skipx, _skipy),
+		_inner.topLeft() + QPoint(_skipx, _skipy - skipYBubbleUpShift()),
 		{ _size, 0 },
 		_inner,
 		1.,
 		false);
 }
 
-void Selector::paintExpanding(Painter &p, float64 progress) {
+void Selector::paintExpanding(QPainter &p, float64 progress) {
 	const auto rects = updateExpandingRects(progress);
 	paintExpandingBg(p, rects);
 	progress /= kFullDuration;
@@ -764,7 +812,7 @@ void Selector::paintFadingExpandIcon(QPainter &p, float64 progress) {
 	const auto expandIconRect = QRect(
 		expandIconPosition,
 		QSize(_size, _size)
-	).marginsRemoved({ sub, sub, sub, sub });
+	).marginsRemoved(Margins(sub)).translated(0, -skipYBubbleUpShift());
 	p.drawImage(expandIconRect, _expandIconCache);
 	p.setOpacity(1.);
 }
@@ -778,7 +826,7 @@ void Selector::paintNonTransparentExpandRect(
 		inner.y() + inner.height(),
 		inner.width(),
 		st::lineWidth,
-		st::defaultPopupMenu.shadow.fallback);
+		st::defaultPopupMenu.shadowFallback);
 }
 
 void Selector::paintExpanded(QPainter &p) {
@@ -813,7 +861,12 @@ void Selector::finishExpand() {
 		_footer->show();
 	}
 	_scroll->show();
-	_list->afterShown();
+	if (_keyboard.expanding) {
+		setFocus(Qt::OtherFocusReason);
+		moveGridSelection(Qt::Key_Home);
+	} else {
+		_list->afterShown();
+	}
 	_show->session().api().updateCustomEmoji();
 }
 
@@ -830,7 +883,7 @@ void Selector::paintBubble(QPainter &p, int innerWidth) {
 }
 
 void Selector::paintEvent(QPaintEvent *e) {
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	if (_strip && _appearing && _useTransparency) {
 		paintAppearing(p);
 	} else if (_strip && !_expanded) {
@@ -843,11 +896,22 @@ void Selector::paintEvent(QPaintEvent *e) {
 	}
 }
 
+void Selector::showEvent(QShowEvent *e) {
+	_shownAt = crl::now();
+}
+
 void Selector::mouseMoveEvent(QMouseEvent *e) {
-	if (!_strip) {
+	if (!_strip || _keyboard.index >= 0) {
 		return;
 	}
 	setSelected(lookupSelectedIndex(e->pos()));
+}
+
+bool Selector::inVisibleArea(QPoint position) const {
+	return !_strip
+		|| _expandScheduled
+		|| _outerWithBubble.isEmpty()
+		|| _outerWithBubble.contains(position);
 }
 
 int Selector::lookupSelectedIndex(QPoint position) const {
@@ -880,24 +944,48 @@ void Selector::setSelected(int index) {
 }
 
 void Selector::leaveEventHook(QEvent *e) {
-	if (!_strip) {
+	if (!_strip || _keyboard.index >= 0) {
 		return;
 	}
 	setSelected(-1);
 }
 
 void Selector::mousePressEvent(QMouseEvent *e) {
-	if (!_strip) {
+	if (!inVisibleArea(e->pos())) {
+		e->ignore();
+		return;
+	} else if (!_strip) {
 		return;
 	}
+	_shownAt = 0;
 	_pressed = lookupSelectedIndex(e->pos());
 }
 
 void Selector::mouseReleaseEvent(QMouseEvent *e) {
-	if (!_strip || _pressed != lookupSelectedIndex(e->pos())) {
+	if (!inVisibleArea(e->pos())) {
+		e->ignore();
+		return;
+	} else if (!_strip) {
+		return;
+	} else if (e->button() == Qt::RightButton
+		&& crl::now() < _shownAt + kAcceptClicksAfter) {
+		_pressed = -1;
 		return;
 	}
+	if (_pressed != lookupSelectedIndex(e->pos())) {
+#ifdef Q_OS_UNIX
+		if (!_over || e->button() != Qt::RightButton) {
+			return;
+		}
+#else
+		return;
+#endif // !Q_OS_UNIX
+	}
 	_pressed = -1;
+	activateStripSelection();
+}
+
+void Selector::activateStripSelection() {
 	const auto selected = _strip->selected();
 	if (selected == Strip::AddedButton::Expand) {
 		expand();
@@ -950,6 +1038,7 @@ void Selector::expand() {
 		return;
 	}
 	_expandScheduled = true;
+	const auto parentTopBefore = parentWidget()->y();
 	_willExpand.fire({});
 	preloadAllRecentsAnimations();
 	const auto parent = parentWidget()->geometry();
@@ -958,16 +1047,55 @@ void Selector::expand() {
 		? st::emojiPanMaxHeight
 		: minimalHeight(width());
 	const auto opaqueAdded = _useTransparency ? 0 : _opaqueHeightExpand;
+	const auto shift = _bubbleUp ? -skipYBubbleUpShift() : 0;
+	const auto parentGrown = parentWidget()->y() - parentTopBefore;
+	const auto additionalTop = _expandDown ? _topAddOnExpand : 0;
 	const auto willBeHeight = std::min(
-		parent.height() - y() + opaqueAdded,
+		parent.height()
+			- y()
+			+ opaqueAdded
+			+ additionalTop
+			- shift
+			- parentGrown,
 		margins.top() + heightLimit + margins.bottom());
 	const auto additionalBottom = willBeHeight - height();
 	const auto additional = _specialExpandTopSkip + additionalBottom;
 	if (additionalBottom < 0 || additional <= 0) {
+		_expandScheduled = false;
 		return;
-	} else if (additionalBottom > 0) {
-		resize(width(), height() + additionalBottom);
+	} else if (additionalBottom > 0 || additionalTop > 0) {
+		setGeometry(
+			x(),
+			y() - additionalTop + shift + parentGrown,
+			width(),
+			height()
+				+ additionalTop
+				+ additionalBottom
+				- shift
+				- parentGrown);
+		if (additionalTop > 0) {
+			_outer.translate(0, additionalTop);
+			_outerWithBubble.translate(0, additionalTop);
+			_inner.translate(0, additionalTop);
+			if (_about) {
+				_about->move(
+					_about->x(),
+					_about->y() + additionalTop - shift);
+			}
+		}
+	}
+	if (_keyboard.enabled
+		|| additionalBottom > 0
+		|| additionalTop > 0) {
 		raise();
+	}
+	if (_bubbleUp) {
+		_bubbleUp = false;
+		paintBackgroundToBuffer();
+	}
+	clearMask();
+	if (!_keyboard.enabled) {
+		QCoreApplication::instance()->installEventFilter(this);
 	}
 
 	createList();
@@ -1051,11 +1179,16 @@ void Selector::createList() {
 			.customRecentFactory = _unifiedFactoryOwner->factory(),
 			.freeEffects = std::move(freeEffects),
 			.st = st,
+			.mediaPreviewParent = _mediaPreviewParent
+				? _mediaPreviewParent
+				: this,
+			.mediaPreviewMargins = marginsForShadow(),
+			.mediaPreviewPanelStyle = (_mediaPreviewParent == nullptr),
 		}));
 	if (!_reactions.stickers.empty()) {
 		auto descriptors = ranges::views::all(
 			_reactions.stickers
-		) | ranges::view::transform([](const Data::Reaction &reaction) {
+		) | ranges::views::transform([](const Data::Reaction &reaction) {
 			return ChatHelpers::StickerCustomRecentDescriptor{
 				reaction.selectAnimation,
 				reaction.title
@@ -1080,7 +1213,7 @@ void Selector::createList() {
 		(_stickers
 			? _stickers->chosen()
 			: rpl::never<ChatHelpers::FileChosen>())
-	) | rpl::start_with_next([=](ChatHelpers::FileChosen data) {
+	) | rpl::on_next([=](ChatHelpers::FileChosen data) {
 		_chosen.fire({
 			.id = _unifiedFactoryOwner->lookupReactionId(data.document->id),
 			.icon = data.messageSendingFrom.frame,
@@ -1089,7 +1222,7 @@ void Selector::createList() {
 	}, _list->lifetime());
 
 	_list->jumpedToPremium(
-	) | rpl::start_with_next(_jumpedToPremium, _list->lifetime());
+	) | rpl::on_next(_jumpedToPremium, _list->lifetime());
 
 	const auto inner = rect().marginsRemoved(marginsForShadow());
 	const auto footer = _reactions.customAllowed
@@ -1109,7 +1242,7 @@ void Selector::createList() {
 		rpl::combine(
 			_shadowTop.value(),
 			_shadowSkip.value()
-		) | rpl::start_with_next([=](int top, int skip) {
+		) | rpl::on_next([=](int top, int skip) {
 			_shadow->setGeometry(
 				inner.x() + skip,
 				top,
@@ -1130,10 +1263,10 @@ void Selector::createList() {
 		lists->setVisibleTopBottom(scrollTop, scrollBottom);
 	};
 	_scroll->scrollTopChanges(
-	) | rpl::start_with_next(updateVisibleTopBottom, lists->lifetime());
+	) | rpl::on_next(updateVisibleTopBottom, lists->lifetime());
 
 	_list->scrollToRequests(
-	) | rpl::start_with_next([=](int y) {
+	) | rpl::on_next([=](int y) {
 		_scroll->scrollToY(y);
 		if (_shadow) {
 			_shadow->update();
@@ -1151,28 +1284,28 @@ void Selector::createList() {
 		_stickers->setMinimalHeight(geometry.width(), 0);
 
 		_list->searchQueries(
-		) | rpl::start_with_next([=](std::vector<QString> &&query) {
+		) | rpl::on_next([=](std::vector<QString> &&query) {
 			_stickers->applySearchQuery(std::move(query));
 		}, _stickers->lifetime());
 
 		rpl::combine(
 			_list->heightValue(),
 			_stickers->heightValue()
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			InvokeQueued(lists, updateVisibleTopBottom);
 		}, _stickers->lifetime());
 
 		rpl::combine(
 			_list->recentShownCount(),
 			_stickers->recentShownCount()
-		) | rpl::start_with_next([=](int emoji, int stickers) {
+		) | rpl::on_next([=](int emoji, int stickers) {
 			_showEmptySearch = !emoji && !stickers;
 			_scroll->update();
 		}, _scroll->lifetime());
 
 		_scroll->paintRequest() | rpl::filter([=] {
 			return _showEmptySearch;
-		}) | rpl::start_with_next([=] {
+		}) | rpl::on_next([=] {
 			auto p = QPainter(_scroll);
 			p.setPen(st::windowSubTextFg);
 			p.setFont(st::normalFont);
@@ -1212,7 +1345,7 @@ bool AdjustMenuGeometryForSelector(
 		selector->effectPreviewHeight());
 	const auto willBeHeightWithoutBottomPadding = fullTop
 		+ height
-		- menu->st().shadow.extend.top();
+		- Ui::BoxShadow::ExtendFor(menu->st().shadow).top();
 	const auto additionalPaddingBottom
 		= (willBeHeightWithoutBottomPadding >= minimalHeight
 			? 0
@@ -1275,123 +1408,6 @@ bool AdjustMenuGeometryForSelector(
 	return menu->prepareGeometryFor(desiredPosition);
 }
 
-#if 0 // not ready
-AttachSelectorResult MakeJustSelectorMenu(
-		not_null<Ui::PopupMenu*> menu,
-		not_null<Window::SessionController*> controller,
-		QPoint desiredPosition,
-		ChatHelpers::EmojiListMode mode,
-		std::vector<DocumentId> recent,
-		Fn<void(ChosenReaction)> chosen) {
-	const auto selector = Ui::CreateChild<Selector>(
-		menu.get(),
-		st::reactPanelEmojiPan,
-		controller->uiShow(),
-		mode,
-		std::move(recent),
-		[=](bool fast) { menu->hideMenu(fast); },
-		false); // child
-	if (!AdjustMenuGeometryForSelector(menu, desiredPosition, selector)) {
-		return AttachSelectorResult::Failed;
-	}
-	if (mode != ChatHelpers::EmojiListMode::RecentReactions) {
-		Ui::Platform::FixPopupMenuNativeEmojiPopup(menu);
-	}
-	const auto selectorInnerTop = menu->preparedPadding().top()
-		- st::reactStripExtend.top();
-	menu->animatePhaseValue(
-	) | rpl::start_with_next([=](Ui::PopupMenu::AnimatePhase phase) {
-		if (phase == Ui::PopupMenu::AnimatePhase::StartHide) {
-			selector->beforeDestroy();
-		}
-	}, selector->lifetime());
-	selector->initGeometry(selectorInnerTop);
-	selector->show();
-
-	selector->chosen() | rpl::start_with_next([=](ChosenReaction reaction) {
-		menu->hideMenu();
-		chosen(std::move(reaction));
-	}, selector->lifetime());
-
-	const auto correctTop = selector->y();
-	menu->showStateValue(
-	) | rpl::start_with_next([=](Ui::PopupMenu::ShowState state) {
-		const auto origin = menu->preparedOrigin();
-		using Origin = Ui::PanelAnimation::Origin;
-		if (origin == Origin::BottomLeft || origin == Origin::BottomRight) {
-			const auto add = state.appearing
-				? (menu->rect().marginsRemoved(
-					menu->preparedPadding()
-				).height() - state.appearingHeight)
-				: 0;
-			selector->move(selector->x(), correctTop + add);
-		}
-		selector->updateShowState(
-			state.widthProgress * state.heightProgress,
-			state.opacity,
-			state.appearing,
-			state.toggling);
-	}, selector->lifetime());
-
-	const auto weak = base::make_weak(controller);
-	controller->enableGifPauseReason(
-		Window::GifPauseReason::MediaPreview);
-	QObject::connect(menu.get(), &QObject::destroyed, [weak] {
-		if (const auto strong = weak.get()) {
-			strong->disableGifPauseReason(
-				Window::GifPauseReason::MediaPreview);
-		}
-	});
-
-	return AttachSelectorResult::Attached;
-}
-#endif
-
-AttachSelectorResult AttachSelectorToMenu(
-		not_null<Ui::PopupMenu*> menu,
-		not_null<Window::SessionController*> controller,
-		QPoint desiredPosition,
-		not_null<HistoryItem*> item,
-		Fn<void(ChosenReaction)> chosen,
-		TextWithEntities about,
-		IconFactory iconFactory) {
-	const auto result = AttachSelectorToMenu(
-		menu,
-		desiredPosition,
-		st::reactPanelEmojiPan,
-		controller->uiShow(),
-		Data::LookupPossibleReactions(item, true),
-		std::move(about),
-		std::move(iconFactory));
-	if (!result) {
-		return result.error();
-	}
-	const auto selector = *result;
-	const auto itemId = item->fullId();
-
-	selector->chosen() | rpl::start_with_next([=](ChosenReaction reaction) {
-		menu->hideMenu();
-		reaction.context = itemId;
-		chosen(std::move(reaction));
-	}, selector->lifetime());
-
-	selector->escapes() | rpl::start_with_next([=] {
-		menu->hideMenu();
-	}, selector->lifetime());
-
-	const auto weak = base::make_weak(controller);
-	controller->enableGifPauseReason(
-		Window::GifPauseReason::MediaPreview);
-	QObject::connect(menu.get(), &QObject::destroyed, [weak] {
-		if (const auto strong = weak.get()) {
-			strong->disableGifPauseReason(
-				Window::GifPauseReason::MediaPreview);
-		}
-	});
-
-	return AttachSelectorResult::Attached;
-}
-
 auto AttachSelectorToMenu(
 	not_null<Ui::PopupMenu*> menu,
 	QPoint desiredPosition,
@@ -1416,6 +1432,7 @@ auto AttachSelectorToMenu(
 		std::move(iconFactory),
 		std::move(paused),
 		false); // child
+	selector->setLowersAfterAppearance(true);
 	if (!AdjustMenuGeometryForSelector(menu, desiredPosition, selector)) {
 		return base::make_unexpected(AttachSelectorResult::Failed);
 	}
@@ -1426,7 +1443,7 @@ auto AttachSelectorToMenu(
 		? (menu->preparedPadding().top() - st::reactStripExtend.top())
 		: st::lineWidth;
 	menu->animatePhaseValue(
-	) | rpl::start_with_next([=](Ui::PopupMenu::AnimatePhase phase) {
+	) | rpl::on_next([=](Ui::PopupMenu::AnimatePhase phase) {
 		if (phase == Ui::PopupMenu::AnimatePhase::StartHide) {
 			selector->beforeDestroy();
 		}
@@ -1436,7 +1453,7 @@ auto AttachSelectorToMenu(
 
 	const auto correctTop = selector->y();
 	menu->showStateValue(
-	) | rpl::start_with_next([=](Ui::PopupMenu::ShowState state) {
+	) | rpl::on_next([=](Ui::PopupMenu::ShowState state) {
 		const auto origin = menu->preparedOrigin();
 		using Origin = Ui::PanelAnimation::Origin;
 		if (origin == Origin::BottomLeft || origin == Origin::BottomRight) {
@@ -1465,10 +1482,10 @@ TextWithEntities ItemReactionsAbout(not_null<HistoryItem*> item) {
 		: tr::lng_subscribe_tag_about(
 			tr::now,
 			lt_link,
-			Ui::Text::Link(
+			tr::link(
 				tr::lng_subscribe_tag_link(tr::now),
 				u"internal:about_tags"_q),
-			Ui::Text::WithEntities);
+			tr::marked);
 }
 
 } // namespace HistoryView::Reactions

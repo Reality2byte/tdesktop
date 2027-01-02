@@ -7,47 +7,66 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/history_item_helpers.h"
 
+#include "api/api_reactions_notify_settings.h"
+#include "api/api_sending.h"
 #include "api/api_text_entities.h"
+#include "apiwrap.h"
+#include "base/unixtime.h"
 #include "boxes/premium_preview_box.h"
 #include "calls/calls_instance.h"
+#include "core/application.h"
+#include "core/click_handler_types.h" // ClickHandlerContext.
+#include "data/components/ephemeral_messages.h"
 #include "data/components/sponsored_messages.h"
-#include "data/stickers/data_custom_emoji.h"
 #include "data/notify/data_notify_settings.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
-#include "data/data_changes.h"
 #include "data/data_document.h"
-#include "data/data_group_call.h"
 #include "data/data_forum.h"
 #include "data/data_forum_topic.h"
+#include "data/data_group_call.h"
+#include "data/data_location.h"
 #include "data/data_message_reactions.h"
+#include "data/data_messages.h"
+#include "data/data_poll.h"
+#include "data/data_premium_limits.h"
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "data/data_user.h"
+#include "history/view/controls/compose_controls_common.h"
 #include "history/view/controls/history_view_suggest_options.h"
 #include "history/history.h"
+#include "history/history_item.h"
 #include "history/history_item_components.h"
+#include "history/history_paid_send.h"
+#include "iv/iv_rich_page.h"
+#include "lang/lang_keys.h"
 #include "main/main_account.h"
+#include "main/main_app_config.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "menu/menu_sponsored.h"
 #include "platform/platform_notifications_manager.h"
-#include "window/window_controller.h"
-#include "window/window_session_controller.h"
-#include "apiwrap.h"
-#include "base/unixtime.h"
-#include "core/application.h"
-#include "core/click_handler_types.h" // ClickHandlerContext.
+#include "secret_chats/secret_chats_forward.h"
 #include "settings/settings_credits_graphics.h"
 #include "storage/storage_account.h"
 #include "ui/boxes/confirm_box.h"
+#include "ui/boxes/emoji_stake_box.h" // InsufficientTonBox
+#include "ui/chat/attach/attach_prepare.h"
+#include "ui/controls/ton_common.h"
 #include "ui/text/format_values.h"
-#include "ui/text/text_utilities.h"
+#include "ui/text/text_options.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/item_text_options.h"
-#include "lang/lang_keys.h"
+#include "wallet/wallet_fiat.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
+
+#include "styles/style_layers.h"
 
 namespace {
 
@@ -62,33 +81,108 @@ bool PeerCallKnown(not_null<PeerData*> peer) {
 	return true;
 }
 
+void SendDisplacedVoice(
+		not_null<SendPaymentHelper*> payment,
+		std::shared_ptr<Main::SessionShow> show,
+		const HistoryView::Controls::VoiceToSend &data,
+		Api::SendAction action,
+		int messagesCount,
+		PaidConfirmStyles styles,
+		int starsApproved) {
+	if ((data.outdated && data.outdated())
+		|| !CanSendVoiceTo(action, data.video)) {
+		return;
+	}
+	action.options.starsApproved = starsApproved;
+	const auto checked = payment->check(
+		show,
+		action.history->peer,
+		action.options,
+		messagesCount,
+		nullptr,
+		styles,
+		PrepareDisplacedVoiceSend(
+			payment,
+			show,
+			data,
+			action,
+			messagesCount,
+			styles));
+	if (!checked) {
+		return;
+	}
+	action.options.skipComposerCleanup = true;
+	action.history->session().api().sendVoiceMessage(
+		data.bytes,
+		data.waveform,
+		data.duration,
+		data.video,
+		data.videoSource,
+		data.transcription,
+		action);
+	if (data.clearVoiceDraft) {
+		data.clearVoiceDraft();
+	}
+}
+
+[[nodiscard]] int CountTextParts(
+		not_null<Main::Session*> session,
+		const TextWithTags &text,
+		int32 prepareFlags,
+		bool trimAtCuts) {
+	auto result = 0;
+	auto sending = TextWithEntities();
+	auto left = TextWithEntities{
+		text.text,
+		TextUtilities::ConvertTextTagsToEntities(text.tags)
+	};
+	const auto messageLengthLimit = Data::PremiumLimits(
+		session
+	).messageLengthCurrent();
+	TextUtilities::PrepareForSending(left, prepareFlags);
+
+	while (TextUtilities::CutPart(sending, left, messageLengthLimit)) {
+		if (trimAtCuts) {
+			TextUtilities::Trim(left);
+		}
+		++result;
+	}
+	return result;
+}
+
 } // namespace
 
 int ComputeSendingMessagesCount(
 		not_null<History*> history,
 		const SendingErrorRequest &request) {
 	auto result = 0;
-	if (request.text && !request.text->empty()) {
-		auto sending = TextWithEntities();
-		auto left = TextWithEntities{
-			request.text->text,
-			TextUtilities::ConvertTextTagsToEntities(request.text->tags)
-		};
-		auto prepareFlags = Ui::ItemTextOptions(
+	if (request.richMessage) {
+		++result;
+	} else if (request.text && !request.text->empty()) {
+		const auto prepareFlags = Ui::ItemTextOptions(
 			history,
 			history->session().user()).flags;
-		TextUtilities::PrepareForSending(left, prepareFlags);
-
-		while (TextUtilities::CutPart(sending, left, MaxMessageSize)) {
-			++result;
-		}
-		if (!result) {
-			++result;
-		}
+		result = std::max(
+			CountTextParts(
+				&history->session(),
+				*request.text,
+				prepareFlags,
+				false),
+			1);
 	}
 	return result
 		+ (request.story ? 1 : 0)
 		+ (request.forward ? int(request.forward->size()) : 0);
+}
+
+int CountSharedTextParts(
+		not_null<Main::Session*> session,
+		const TextWithTags &text) {
+	return CountTextParts(
+		session,
+		text,
+		Ui::ItemTextBotDefaultOptions().flags,
+		true);
 }
 
 Data::SendError GetErrorForSending(
@@ -101,20 +195,30 @@ Data::SendError GetErrorForSending(
 	const auto thread = topic
 		? not_null<Data::Thread*>(topic)
 		: peer->owner().history(peer);
+	const auto messageLengthLimit = Data::PremiumLimits(
+		&thread->owningHistory()->session()
+	).messageLengthCurrent();
 	if (request.story) {
 		if (const auto error = request.story->errorTextForForward(thread)) {
 			return error;
 		}
 	}
-	if (request.forward) {
+	if (request.forward
+		&& !request.forward->empty()
+		&& peer->isSecretChat()) {
+		if (!SecretChats::CanForward(peer, *request.forward)) {
+			return tr::lng_secret_forward_unavailable(tr::now);
+		}
+	} else if (request.forward) {
 		for (const auto &item : *request.forward) {
 			if (const auto error = item->errorTextForForward(thread)) {
 				return error;
 			}
 		}
 	}
-	const auto hasText = (request.text && !request.text->empty());
-	if (hasText) {
+	const auto hasText = request.richMessage
+		|| (request.text && !request.text->empty());
+	if (hasText && !request.ignoreRestrictions) {
 		const auto error = Data::RestrictionError(
 			peer,
 			ChatRestriction::SendOther);
@@ -124,7 +228,7 @@ Data::SendError GetErrorForSending(
 			return tr::lng_forward_cant(tr::now);
 		}
 	}
-	if (peer->slowmodeApplied()) {
+	if (peer->slowmodeApplied() && !request.ignoreRestrictions) {
 		const auto count = request.messagesCount
 			? request.messagesCount
 			: ComputeSendingMessagesCount(thread->owningHistory(), request);
@@ -135,12 +239,15 @@ Data::SendError GetErrorForSending(
 				return tr::lng_slowmode_no_many(tr::now);
 			}
 		}
-		if (request.text && request.text->text.size() > MaxMessageSize) {
+		if (request.text && request.text->text.size() > messageLengthLimit) {
 			return tr::lng_slowmode_too_long(tr::now);
 		} else if ((hasText || request.story) && count > 1) {
 			return tr::lng_slowmode_no_many(tr::now);
 		} else if (count > 1) {
 			const auto albumForward = [&] {
+				if (!request.forward || request.forward->empty()) {
+					return false;
+				}
 				const auto first = request.forward->front();
 				if (const auto groupId = first->groupId()) {
 					for (const auto &item : *request.forward) {
@@ -158,7 +265,7 @@ Data::SendError GetErrorForSending(
 		}
 	}
 	if (const auto left = peer->slowmodeSecondsLeft()) {
-		if (!request.ignoreSlowmodeCountdown) {
+		if (!request.ignoreSlowmodeCountdown && !request.ignoreRestrictions) {
 			return tr::lng_slowmode_enabled(
 				tr::now,
 				lt_left,
@@ -178,7 +285,7 @@ Data::SendError GetErrorForSending(
 Data::SendErrorWithThread GetErrorForSending(
 		const std::vector<not_null<Data::Thread*>> &threads,
 		SendingErrorRequest request) {
-	for (const auto thread : threads) {
+	for (const auto &thread : threads) {
 		const auto error = GetErrorForSending(thread, request);
 		if (error) {
 			return Data::SendErrorWithThread{ error, thread };
@@ -223,7 +330,7 @@ std::optional<SendPaymentDetails> ComputePaymentDetails(
 
 bool SuggestPaymentDataReady(
 		not_null<PeerData*> peer,
-		SuggestPostOptions suggest) {
+		SuggestOptions suggest) {
 	if (!suggest.exists || !suggest.price() || peer->amMonoforumAdmin()) {
 		return true;
 	} else if (suggest.ton && !peer->session().credits().tonLoaded()) {
@@ -244,11 +351,11 @@ object_ptr<Ui::BoxContent> MakeSendErrorBox(
 	auto text = TextWithEntities();
 	if (withTitle) {
 		text.append(
-			Ui::Text::Bold(error.thread->chatListName())
+			tr::bold(error.thread->chatListName())
 		).append("\n\n");
 	}
 	if (error.error.boostsToLift) {
-		text.append(Ui::Text::Link(error.error.text));
+		text.append(tr::link(error.error.text));
 	} else {
 		text.append(error.error.text);
 	}
@@ -356,7 +463,7 @@ void ShowSendPaidConfirm(
 	const auto messages = details.messages;
 	const auto stars = details.stars;
 	show->showBox(Box([=](not_null<Ui::GenericBox*> box) {
-		const auto trust = std::make_shared<QPointer<Ui::Checkbox>>();
+		const auto trust = std::make_shared<base::weak_qptr<Ui::Checkbox>>();
 		const auto proceed = [=](Fn<void()> close) {
 			if (singlePeer && (*trust)->checked()) {
 				const auto session = &singlePeer->session();
@@ -374,15 +481,15 @@ void ShowSendPaidConfirm(
 					lt_count,
 					stars / messages,
 					lt_name,
-					Ui::Text::Bold(singlePeer->shortName()),
-					Ui::Text::RichLangValue)
+					tr::bold(singlePeer->shortName()),
+					tr::rich)
 				: (usersOnly
 					? tr::lng_payment_confirm_users
 					: tr::lng_payment_confirm_chats)(
 						tr::now,
 						lt_count,
 						int(peers.size()),
-						Ui::Text::RichLangValue)).append(' ').append(
+						tr::rich)).append(' ').append(
 							tr::lng_payment_confirm_sure(
 								tr::now,
 								lt_count,
@@ -392,8 +499,8 @@ void ShowSendPaidConfirm(
 									tr::now,
 									lt_count,
 									stars,
-									Ui::Text::RichLangValue),
-								Ui::Text::RichLangValue)),
+									tr::rich),
+								tr::rich)),
 			.confirmed = proceed,
 			.confirmText = tr::lng_payment_confirm_button(
 				lt_count,
@@ -422,14 +529,16 @@ bool SendPaymentHelper::check(
 		Api::SendOptions options,
 		int messagesCount,
 		Fn<void(int)> resend,
-		PaidConfirmStyles styles) {
+		PaidConfirmStyles styles,
+		Fn<void(int)> resendDisplaced) {
 	return check(
 		navigation->uiShow(),
 		peer,
 		options,
 		messagesCount,
 		std::move(resend),
-		styles);
+		styles,
+		std::move(resendDisplaced));
 }
 
 bool SendPaymentHelper::check(
@@ -438,8 +547,14 @@ bool SendPaymentHelper::check(
 		Api::SendOptions options,
 		int messagesCount,
 		Fn<void(int)> resend,
-		PaidConfirmStyles styles) {
-	clear();
+		PaidConfirmStyles styles,
+		Fn<void(int)> resendDisplaced) {
+	const auto retained = !resend;
+	if (retained) {
+		resend = std::move(resendDisplaced);
+	} else {
+		clearRetry();
+	}
 
 	const auto admin = peer->amMonoforumAdmin();
 	const auto suggest = options.suggest;
@@ -453,18 +568,24 @@ bool SendPaymentHelper::check(
 	const auto details = ComputePaymentDetails(peer, messagesCount);
 	const auto suggestDetails = SuggestPaymentDataReady(peer, suggest);
 	if (!details || !suggestDetails) {
-		_resend = [=] { resend(starsApproved); };
+		if (retained) {
+			_displaced.push_back([=] { resend(starsApproved); });
+		} else {
+			_resend = [=] { resend(starsApproved); };
+			if (resendDisplaced) {
+				_resendDisplaced = [=] { resendDisplaced(starsApproved); };
+			}
+		}
+		auto &lifetime = retained ? displacedLifetime() : _lifetime;
 
 		if ((!details || !suggest.ton)
 			&& !peer->session().credits().loaded()) {
 			peer->session().credits().loadedValue(
 			) | rpl::filter(
 				rpl::mappers::_1
-			) | rpl::take(1) | rpl::start_with_next([=] {
-				if (const auto callback = base::take(_resend)) {
-					callback();
-				}
-			}, _lifetime);
+			) | rpl::take(1) | rpl::on_next([=] {
+				resendWaiting();
+			}, lifetime);
 		}
 
 		if ((!suggestDetails && suggest.ton)
@@ -472,27 +593,33 @@ bool SendPaymentHelper::check(
 			peer->session().credits().tonLoadedValue(
 			) | rpl::filter(
 				rpl::mappers::_1
-			) | rpl::take(1) | rpl::start_with_next([=] {
-				if (const auto callback = base::take(_resend)) {
-					callback();
-				}
-			}, _lifetime);
+			) | rpl::take(1) | rpl::on_next([=] {
+				resendWaiting();
+			}, lifetime);
 		}
 
 		peer->session().changes().peerUpdates(
 			peer,
 			Data::PeerUpdate::Flag::FullInfo
-		) | rpl::start_with_next([=] {
-			if (const auto callback = base::take(_resend)) {
-				callback();
-			}
-		}, _lifetime);
+		) | rpl::on_next([=] {
+			resendWaiting();
+		}, lifetime);
 
 		return false;
 	} else if (const auto stars = details->stars; stars > starsApproved) {
-		ShowSendPaidConfirm(show, peer, *details, [=] {
-			resend(stars);
-		}, styles, checkSuggestPriceStars);
+		const auto send = [=] { resend(stars); };
+		const auto confirm = HistoryView::WithPaidSendUndo(
+			peer,
+			options,
+			*details,
+			send);
+		ShowSendPaidConfirm(
+			show,
+			peer,
+			*details,
+			confirm,
+			styles,
+			checkSuggestPriceStars);
 		return false;
 	} else if (checkSuggestPriceStars
 		&& (CreditsAmount(details->stars + checkSuggestPriceStars)
@@ -515,10 +642,12 @@ bool SendPaymentHelper::check(
 			done);
 		return false;
 	}
+	const auto session = &peer->session();
 	if (checkSuggestPriceTon
-		&& checkSuggestPriceTon > peer->session().credits().tonBalance()) {
+		&& checkSuggestPriceTon > session->credits().tonBalance()) {
 		using namespace HistoryView;
-		show->show(Box(InsufficientTonBox, peer, checkSuggestPriceTon));
+		show->show(
+			Box(Ui::InsufficientTonBox, session, checkSuggestPriceTon));
 		return false;
 	}
 	return true;
@@ -527,6 +656,90 @@ bool SendPaymentHelper::check(
 void SendPaymentHelper::clear() {
 	_lifetime.destroy();
 	_resend = nullptr;
+	_resendDisplaced = nullptr;
+	_displaced.clear();
+	_displacedLifetime = nullptr;
+}
+
+void SendPaymentHelper::clearRetry() {
+	if (_resendDisplaced) {
+		_displaced.push_back(base::take(_resendDisplaced));
+		displacedLifetime().add(std::move(_lifetime));
+	}
+	_lifetime.destroy();
+	_resend = nullptr;
+}
+
+void SendPaymentHelper::resendWaiting() {
+	_lifetime.destroy();
+	_resendDisplaced = nullptr;
+	const auto resend = base::take(_resend);
+	if (_displaced.empty()) {
+		if (resend) {
+			resend();
+		}
+		return;
+	}
+	_displacedLifetime->destroy();
+	const auto displaced = base::take(_displaced);
+	const auto alive = std::weak_ptr<rpl::lifetime>(_displacedLifetime);
+	for (const auto &callback : displaced) {
+		callback();
+		if (alive.expired()) {
+			return;
+		}
+	}
+	if (resend) {
+		resend();
+	}
+}
+
+rpl::lifetime &SendPaymentHelper::displacedLifetime() {
+	if (!_displacedLifetime) {
+		_displacedLifetime = std::make_shared<rpl::lifetime>();
+	}
+	return *_displacedLifetime;
+}
+
+bool CanSendVoiceTo(const Api::SendAction &action, bool video) {
+	const auto history = action.history;
+	const auto replyTo = action.replyTo.messageId
+		? history->owner().message(action.replyTo.messageId)
+		: nullptr;
+	const auto topicRootId = action.replyTo.topicRootId
+		? action.replyTo.topicRootId
+		: replyTo
+		? replyTo->topicRootId()
+		: Data::ForumTopic::kGeneralId;
+	const auto topic = history->peer->forumTopicFor(topicRootId);
+	const auto right = video
+		? ChatRestriction::SendVideoMessages
+		: ChatRestriction::SendVoiceMessages;
+	return topic
+		? Data::CanSend(topic, right)
+		: Data::CanSend(history->peer, right);
+}
+
+Fn<void(int)> PrepareDisplacedVoiceSend(
+		not_null<SendPaymentHelper*> payment,
+		std::shared_ptr<Main::SessionShow> show,
+		const HistoryView::Controls::VoiceToSend &data,
+		const Api::SendAction &action,
+		int messagesCount,
+		PaidConfirmStyles styles) {
+	if (!data.preview.null()) {
+		return nullptr;
+	}
+	return [=](int starsApproved) {
+		SendDisplacedVoice(
+			payment,
+			show,
+			data,
+			action,
+			messagesCount,
+			styles,
+			starsApproved);
+	};
 }
 
 void RequestDependentMessageItem(
@@ -603,7 +816,7 @@ QString NewMessagePostAuthor(const Api::SendAction &action) {
 bool ShouldSendSilent(
 		not_null<PeerData*> peer,
 		const Api::SendOptions &options) {
-	return options.silent
+	return options.sendSilent()
 		|| (peer->isBroadcast()
 			&& peer->owner().notifySettings().silentPosts(peer))
 		|| (peer->session().supportMode()
@@ -633,24 +846,186 @@ bool LookupReplyIsTopicPost(HistoryItem *replyTo) {
 		&& (replyTo->topicRootId() != Data::ForumTopic::kGeneralId);
 }
 
+bool CanReplyToEphemeral(not_null<const HistoryItem*> item) {
+	const auto &session = item->history()->session();
+	return session.ephemeralMessages().replyBot(item) != nullptr;
+}
+
+bool IsAnchoredEphemeral(not_null<const HistoryItem*> item) {
+	const auto &session = item->history()->session();
+	return session.ephemeralMessages().anchored(item);
+}
+
+bool CanReplyToItem(not_null<const HistoryItem*> item) {
+	return item->isRegular()
+		? !IsAnchoredEphemeral(item)
+		: CanReplyToEphemeral(item);
+}
+
+std::vector<ForwardRange> CollectForwardRanges(
+		const std::vector<not_null<HistoryItem*>> &items) {
+	auto ordered = items;
+	ranges::sort(ordered, ranges::less(), &HistoryItem::position);
+	auto result = std::vector<ForwardRange>();
+	for (const auto &item : ordered) {
+		if (item->isSavedMusicItem()) {
+			result.push_back({ .items = { item } });
+			continue;
+		}
+		const auto fromEphemeral = item->isEphemeral();
+		if (fromEphemeral
+				? !item->history()->session().ephemeralMessages().lookupId(
+					item)
+				: !IsServerMsgId(item->id)) {
+			continue;
+		}
+		if (result.empty()
+			|| result.back().items.front()->isSavedMusicItem()
+			|| result.back().fromEphemeral != fromEphemeral) {
+			result.push_back({ .fromEphemeral = fromEphemeral });
+		}
+		result.back().items.push_back(item);
+	}
+	return result;
+}
+
+QVector<MTPint> ForwardRangeIds(
+		not_null<Main::Session*> session,
+		const ForwardRange &range) {
+	auto result = QVector<MTPint>();
+	result.reserve(int(range.items.size()));
+	for (const auto &item : range.items) {
+		Expects(range.fromEphemeral || IsServerMsgId(item->id));
+		result.push_back(range.fromEphemeral
+			? MTP_int(session->ephemeralMessages().lookupId(item))
+			: MTP_int(item->id));
+	}
+	return result;
+}
+
+bool ShowEphemeralReplyTextOnlyError(
+		std::shared_ptr<ChatHelpers::Show> show,
+		not_null<Main::Session*> session,
+		FullMsgId replyToId) {
+	const auto item = session->data().message(replyToId);
+	if (!item || !item->isEphemeral()) {
+		return false;
+	}
+	show->showToast(tr::lng_ephemeral_reply_text_only(tr::now));
+	return true;
+}
+
+void StripEphemeralReply(Api::SendAction &action) {
+	auto &replyTo = action.replyTo;
+	const auto history = action.history;
+	const auto item = history->owner().message(replyTo.messageId);
+	if (!item || (!item->isEphemeral() && !IsAnchoredEphemeral(item))) {
+		return;
+	}
+	const auto itemRootId = (history->isForum()
+		&& item->history() == history
+		&& item->topicRootId() != Data::ForumTopic::kGeneralId)
+		? item->topicRootId()
+		: MsgId();
+	const auto rootId = replyTo.topicRootId
+		? replyTo.topicRootId
+		: itemRootId;
+	replyTo = {
+		.messageId = (rootId
+			? FullMsgId(history->peer->id, rootId)
+			: FullMsgId()),
+		.topicRootId = replyTo.topicRootId,
+		.monoforumPeerId = replyTo.monoforumPeerId,
+	};
+}
+
+bool CanRetryPaidMedia(
+		not_null<Main::Session*> session,
+		const FullReplyTo &original,
+		const FullReplyTo &current) {
+	return (current == original)
+		&& !session->ephemeralMessages().isEphemeralBotReply(
+			original.messageId);
+}
+
+bool IsEphemeralCommandFileCaption(
+		not_null<History*> history,
+		const TextWithTags &caption) {
+	return !caption.text.isEmpty()
+		&& history->session().ephemeralMessages().hasEphemeralCommand(
+			history->peer,
+			Api::PrepareConfirmedFileCaption(history, caption).text);
+}
+
+bool IsEphemeralCommandFile(
+		not_null<History*> history,
+		const Ui::PreparedBundle &bundle,
+		const Api::SendOptions &options) {
+	return (bundle.totalCount == 1)
+		&& !options.scheduled
+		&& IsEphemeralCommandFileCaption(
+			history,
+			bundle.groups.front().list.files.front().caption);
+}
+
+void ConfirmDeleteSelectedEphemeral(
+		std::shared_ptr<ChatHelpers::Show> show,
+		std::vector<not_null<HistoryItem*>> items,
+		Fn<void()> confirmed) {
+	if (items.empty()) {
+		return;
+	}
+	const auto session = &items.front()->history()->session();
+	auto ids = std::vector<FullMsgId>();
+	ids.reserve(items.size());
+	for (const auto &item : items) {
+		ids.push_back(item->fullId());
+	}
+	const auto count = int(ids.size());
+	show->show(Ui::MakeConfirmBox({
+		.text = tr::lng_selected_delete_sure(tr::now, lt_count, count),
+		.confirmed = [=](Fn<void()> &&close) {
+			close();
+			const auto owner = &session->data();
+			for (const auto &id : ids) {
+				if (const auto item = owner->message(id)) {
+					session->ephemeralMessages().deleteMessage(item);
+				}
+			}
+			if (const auto onstack = confirmed) {
+				onstack();
+			}
+		},
+		.confirmText = tr::lng_box_delete(),
+		.confirmStyle = &st::attentionBoxButton,
+	}));
+}
+
 TextWithEntities DropDisallowedCustomEmoji(
 		not_null<PeerData*> to,
 		TextWithEntities text) {
 	if (to->session().premium() || to->isSelf()) {
 		return text;
 	}
+	const auto isLocalIconEmoji = [](const EntityInText &entity) {
+		return entity.data().startsWith(u"icon-emoji-"_q);
+	};
 	const auto channel = to->asMegagroup();
 	const auto allowSetId = channel ? channel->mgInfo->emojiSet.id : 0;
 	if (!allowSetId) {
+		const auto predicate = [&](const EntityInText &entity) {
+			return (entity.type() == EntityType::CustomEmoji)
+				&& !isLocalIconEmoji(entity);
+		};
 		text.entities.erase(
-			ranges::remove(
-				text.entities,
-				EntityType::CustomEmoji,
-				&EntityInText::type),
+			ranges::remove_if(text.entities, predicate),
 			text.entities.end());
 	} else {
 		const auto predicate = [&](const EntityInText &entity) {
 			if (entity.type() != EntityType::CustomEmoji) {
+				return false;
+			}
+			if (isLocalIconEmoji(entity)) {
 				return false;
 			}
 			if (const auto id = Data::ParseCustomEmojiData(entity.data())) {
@@ -692,6 +1067,14 @@ HistoryItem *MessageByGlobalId(GlobalMsgId globalId) {
 	return nullptr;
 }
 
+std::vector<not_null<DocumentData*>> ItemRichPageAudio(
+		not_null<const HistoryItem*> item) {
+	const auto page = item->richPage();
+	return page
+		? Iv::CollectRichPageAudio(*page)
+		: std::vector<not_null<DocumentData*>>();
+}
+
 QDateTime ItemDateTime(not_null<const HistoryItem*> item) {
 	return base::unixtime::parse(item->date());
 }
@@ -713,22 +1096,19 @@ bool IsItemScheduledUntilOnline(not_null<const HistoryItem*> item) {
 ClickHandlerPtr JumpToMessageClickHandler(
 		not_null<HistoryItem*> item,
 		FullMsgId returnToId,
-		TextWithEntities highlightPart,
-		int highlightPartOffsetHint) {
+		MessageHighlightId highlight) {
 	return JumpToMessageClickHandler(
 		item->history()->peer,
 		item->id,
 		returnToId,
-		std::move(highlightPart),
-		highlightPartOffsetHint);
+		std::move(highlight));
 }
 
 ClickHandlerPtr JumpToMessageClickHandler(
 		not_null<PeerData*> peer,
 		MsgId msgId,
 		FullMsgId returnToId,
-		TextWithEntities highlightPart,
-		int highlightPartOffsetHint) {
+		MessageHighlightId highlight) {
 	return std::make_shared<LambdaClickHandler>([=] {
 		const auto separate = Core::App().separateWindowFor(peer);
 		const auto controller = separate
@@ -736,10 +1116,10 @@ ClickHandlerPtr JumpToMessageClickHandler(
 			: peer->session().tryResolveWindow(peer);
 		if (controller) {
 			auto params = Window::SectionShow{
-				Window::SectionShow::Way::Forward
+				Window::SectionShow::Way::Forward,
 			};
-			params.highlightPart = highlightPart;
-			params.highlightPartOffsetHint = highlightPartOffsetHint;
+			params.highlight = highlight;
+			params.allowDuplicateInStack = true;
 			params.origin = Window::SectionShow::OriginMessage{
 				returnToId
 			};
@@ -847,6 +1227,12 @@ MessageFlags FlagsFromMTP(
 			? Flag::TonPaidSuggested
 			: (flags & MTP::f_paid_suggested_post_stars)
 			? Flag::StarsPaidSuggested
+			: Flag())
+		| ((flags & MTP::f_summary_from_language)
+			? Flag::CanBeSummarized
+			: Flag())
+		| ((flags & MTP::f_guestchat_via_from)
+			? Flag::GuestChatViaFrom
 			: Flag());
 }
 
@@ -884,22 +1270,38 @@ MTPMessageReplyHeader NewMessageReplyHeader(const Api::SendAction &action) {
 			? PeerId()
 			: replyTo.messageId.peer;
 		const auto replyToTop = LookupReplyToTop(action.history, replyTo);
-		auto quoteEntities = Api::EntitiesToMTP(
-			&action.history->session(),
-			replyTo.quote.entities,
-			Api::ConvertOption::SkipLocal);
+		const auto topicPost = replyTo.topicRootId
+			&& (replyTo.topicRootId != Data::ForumTopic::kGeneralId);
+		const auto rich = replyTo.messageId
+			? replyTo.richQuote.get()
+			: nullptr;
+		auto quoteEntities = rich
+			? MTPVector<MTPMessageEntity>()
+			: Api::EntitiesToMTP(
+				&action.history->session(),
+				replyTo.quote.entities,
+				Api::ConvertOption::SkipLocal);
 		return MTP_messageReplyHeader(
 			MTP_flags(Flag::f_reply_to_msg_id
 				| (replyToTop ? Flag::f_reply_to_top_id : Flag())
 				| (externalPeerId ? Flag::f_reply_to_peer_id : Flag())
-				| (replyTo.quote.empty()
+				| (rich
+					? (Flag::f_quote
+						| Flag::f_quote_rich
+						| (rich->offset ? Flag::f_quote_offset : Flag()))
+					: replyTo.quote.empty()
 					? Flag()
 					: (Flag::f_quote
 						| Flag::f_quote_text
 						| Flag::f_quote_offset))
 				| (quoteEntities.v.empty()
 					? Flag()
-					: Flag::f_quote_entities)),
+					: Flag::f_quote_entities)
+				| (replyTo.todoItemId ? Flag::f_todo_item_id : Flag())
+				| (replyTo.pollOption.isEmpty()
+					? Flag()
+					: Flag::f_poll_option)
+				| (topicPost ? Flag::f_forum_topic : Flag())),
 			MTP_int(replyTo.messageId.msg),
 			peerToMTP(externalPeerId),
 			MTPMessageFwdHeader(), // reply_from
@@ -907,7 +1309,10 @@ MTPMessageReplyHeader NewMessageReplyHeader(const Api::SendAction &action) {
 			MTP_int(replyToTop),
 			MTP_string(replyTo.quote.text),
 			quoteEntities,
-			MTP_int(replyTo.quoteOffset));
+			MTP_int(rich ? rich->offset.value_or(0) : replyTo.quoteOffset),
+			MTP_int(replyTo.todoItemId),
+			MTP_bytes(replyTo.pollOption),
+			(rich ? rich->fragments : MTPVector<MTPRichText>())); // quote_rich
 	}
 	return MTPMessageReplyHeader();
 }
@@ -919,50 +1324,44 @@ MediaCheckResult CheckMessageMedia(const MTPMessageMedia &media) {
 	}, [](const MTPDmessageMediaContact &) {
 		return Result::Good;
 	}, [](const MTPDmessageMediaGeo &data) {
-		return data.vgeo().match([](const MTPDgeoPoint &) {
-			return Result::Good;
-		}, [](const MTPDgeoPointEmpty &) {
-			return Result::Empty;
-		});
+		return Data::LocationPoint::FromMTP(data.vgeo())
+			? Result::Good
+			: Result::Empty;
 	}, [](const MTPDmessageMediaVenue &data) {
-		return data.vgeo().match([](const MTPDgeoPoint &) {
-			return Result::Good;
-		}, [](const MTPDgeoPointEmpty &) {
-			return Result::Empty;
-		});
+		return Data::LocationPoint::FromMTP(data.vgeo())
+			? Result::Good
+			: Result::Empty;
 	}, [](const MTPDmessageMediaGeoLive &data) {
-		return data.vgeo().match([](const MTPDgeoPoint &) {
-			return Result::Good;
-		}, [](const MTPDgeoPointEmpty &) {
-			return Result::Empty;
-		});
+		return Data::LocationPoint::FromMTP(data.vgeo())
+			? Result::Good
+			: Result::Empty;
 	}, [](const MTPDmessageMediaPhoto &data) {
 		const auto photo = data.vphoto();
-		if (data.vttl_seconds()) {
-			return Result::HasUnsupportedTimeToLive;
-		} else if (!photo) {
-			return Result::Empty;
+		if (!photo) {
+			return data.vttl_seconds()
+				? Result::HasExpiredMediaTimeToLive
+				: Result::Empty;
 		}
 		return photo->match([](const MTPDphoto &) {
 			return Result::Good;
-		}, [](const MTPDphotoEmpty &) {
-			return Result::Empty;
+		}, [&](const MTPDphotoEmpty &) {
+			return data.vttl_seconds()
+				? Result::HasExpiredMediaTimeToLive
+				: Result::Empty;
 		});
 	}, [](const MTPDmessageMediaDocument &data) {
 		const auto document = data.vdocument();
-		if (data.vttl_seconds()) {
-			if (data.is_video()) {
-				return Result::HasUnsupportedTimeToLive;
-			} else if (!document) {
-				return Result::HasExpiredMediaTimeToLive;
-			}
-		} else if (!document) {
-			return Result::Empty;
+		if (!document) {
+			return data.vttl_seconds()
+				? Result::HasExpiredMediaTimeToLive
+				: Result::Empty;
 		}
 		return document->match([](const MTPDdocument &) {
 			return Result::Good;
-		}, [](const MTPDdocumentEmpty &) {
-			return Result::Empty;
+		}, [&](const MTPDdocumentEmpty &) {
+			return data.vttl_seconds()
+				? Result::HasExpiredMediaTimeToLive
+				: Result::Empty;
 		});
 	}, [](const MTPDmessageMediaWebPage &data) {
 		return data.vwebpage().match([](const MTPDwebPage &) {
@@ -995,6 +1394,10 @@ MediaCheckResult CheckMessageMedia(const MTPMessageMedia &media) {
 	}, [](const MTPDmessageMediaGiveawayResults &) {
 		return Result::Good;
 	}, [](const MTPDmessageMediaPaidMedia &) {
+		return Result::Good;
+	}, [](const MTPDmessageMediaVideoStream &) {
+		return Result::Good;
+	}, [](const MTPDmessageMediaWidget &) {
 		return Result::Good;
 	}, [](const MTPDmessageMediaUnsupported &) {
 		return Result::Unsupported;
@@ -1032,14 +1435,14 @@ PreparedServiceText GenerateJoinedText(
 			: tr::lng_action_add_you)(
 				tr::now,
 				lt_from,
-				Ui::Text::Link(inviter->name(), QString()),
-				Ui::Text::WithEntities);
+				tr::link(inviter->name(), QString()),
+				tr::marked);
 		return result;
 	} else if (history->peer->isMegagroup()) {
 		if (viaRequest) {
 			return { tr::lng_action_you_joined_by_request(
 				tr::now,
-				Ui::Text::WithEntities) };
+				tr::marked) };
 		}
 		auto self = history->session().user();
 		auto result = PreparedServiceText();
@@ -1047,15 +1450,15 @@ PreparedServiceText GenerateJoinedText(
 		result.text = tr::lng_action_user_joined(
 			tr::now,
 			lt_from,
-			Ui::Text::Link(self->name(), QString()),
-			Ui::Text::WithEntities);
+			tr::link(self->name(), QString()),
+			tr::marked);
 		return result;
 	}
 	return { viaRequest
 		? tr::lng_action_you_joined_by_request_channel(
 			tr::now,
-			Ui::Text::WithEntities)
-		: tr::lng_action_you_joined(tr::now, Ui::Text::WithEntities) };
+			tr::marked)
+		: tr::lng_action_you_joined(tr::now, tr::marked) };
 }
 
 not_null<HistoryItem*> GenerateJoinedMessage(
@@ -1160,15 +1563,22 @@ void CheckReactionNotificationSchedule(
 	if (!item->hasUnreadReaction()) {
 		return;
 	}
+	const auto from = item->history()->session().api()
+		.reactionsNotifySettings().messagesFromCurrent();
+	if (from == Api::ReactionsNotifyFrom::None) {
+		return;
+	}
 	for (const auto &[emoji, reactions] : item->recentReactions()) {
 		for (const auto &reaction : reactions) {
 			if (!reaction.unread) {
 				continue;
 			}
 			const auto user = reaction.peer->asUser();
-			if (!user
-				|| !user->isContact()
-				|| ranges::contains(wasUsers, user)) {
+			if (!user || ranges::contains(wasUsers, user)) {
+				continue;
+			}
+			if (from == Api::ReactionsNotifyFrom::Contacts
+				&& !user->isContact()) {
 				continue;
 			}
 			using Status = PeerData::BlockStatus;
@@ -1177,7 +1587,7 @@ void CheckReactionNotificationSchedule(
 			}
 			const auto notification = Data::ItemNotification{
 				.item = item,
-				.reactionSender = user,
+				.reactionOrVoteSender = user,
 				.type = Data::ItemNotificationType::Reaction,
 			};
 			item->notificationThread()->pushNotification(notification);
@@ -1185,6 +1595,55 @@ void CheckReactionNotificationSchedule(
 			return;
 		}
 	}
+}
+
+PollData *LookupNotificationPoll(not_null<const HistoryItem*> item) {
+	const auto media = item->media();
+	return media ? media->poll() : nullptr;
+}
+
+void CheckPollVoteNotificationSchedule(
+		not_null<HistoryItem*> item,
+		const std::vector<not_null<PeerData*>> &wasRecentVoters) {
+	const auto poll = LookupNotificationPoll(item);
+	if (!poll || !poll->creator()) {
+		return;
+	}
+	const auto from = item->history()->session().api()
+		.reactionsNotifySettings().pollVotesFromCurrent();
+	if (from == Api::ReactionsNotifyFrom::None) {
+		return;
+	}
+	for (const auto &answer : poll->answers) {
+		for (const auto &voter : answer.recentVoters) {
+			const auto user = voter->asUser();
+			if (!user
+				|| user->isSelf()
+				|| ranges::contains(wasRecentVoters, voter)) {
+				continue;
+			}
+			if (from == Api::ReactionsNotifyFrom::Contacts
+				&& !user->isContact()) {
+				continue;
+			}
+			using Status = PeerData::BlockStatus;
+			if (user->blockStatus() == Status::Unknown) {
+				user->updateFull();
+			}
+			const auto notification = Data::ItemNotification{
+				.item = item,
+				.reactionOrVoteSender = user,
+				.type = Data::ItemNotificationType::PollVote,
+			};
+			item->notificationThread()->pushNotification(notification);
+			Core::App().notifications().schedule(notification);
+			return;
+		}
+	}
+}
+
+bool CanHoldItemNotification(not_null<const HistoryItem*> item) {
+	return item->isHistoryEntry() || LookupNotificationPoll(item);
 }
 
 [[nodiscard]] MessageFlags NewForwardedFlags(
@@ -1248,6 +1707,36 @@ void CheckReactionNotificationSchedule(
 	return result;
 }
 
+QString PrepareGramAmountText(int64 nanos) {
+	return tr::lng_action_gram_transfer_amount(
+		tr::now,
+		lt_count,
+		nanos / float64(Ui::kNanosInOne),
+		lt_amount,
+		Ui::FormatTonAmount(nanos).full);
+}
+
+TextWithEntities PrepareGramAmountWithFiat(
+		not_null<Main::Session*> session,
+		int64 nanos,
+		TextWithEntities amount) {
+	const auto usdPerGram = session->appConfig().get<float64>(
+		u"ton_usd_rate"_q,
+		0.);
+	if (usdPerGram > 0.) {
+		return tr::lng_action_gram_transfer_amount_fiat(
+			tr::now,
+			lt_amount,
+			std::move(amount),
+			lt_fiat,
+			tr::marked(Wallet::FormatFiat(
+				nanos,
+				Wallet::FiatRate{ u"USD"_q, usdPerGram })),
+			tr::marked);
+	}
+	return amount;
+}
+
 void ShowTrialTranscribesToast(int left, TimeId until) {
 	const auto window = Core::App().activeWindow();
 	if (!window) {
@@ -1269,14 +1758,14 @@ void ShowTrialTranscribesToast(int left, TimeId until) {
 			left,
 			lt_date,
 			{ date },
-			Ui::Text::WithEntities)
+			tr::marked)
 		: tr::lng_audio_transcribe_trials_over(
 			tr::now,
 			lt_date,
-			Ui::Text::Bold(date),
+			tr::bold(date),
 			lt_link,
-			Ui::Text::Link(tr::lng_settings_privacy_premium_link(tr::now)),
-			Ui::Text::WithEntities);
+			tr::link(tr::lng_settings_privacy_premium_link(tr::now)),
+			tr::marked);
 	window->uiShow()->showToast(Ui::Toast::Config{
 		.text = text,
 		.filter = filter,
@@ -1301,8 +1790,10 @@ int ItemsForwardCaptionsCount(const HistoryItemsList &list) {
 	auto result = 0;
 	for (const auto &item : list) {
 		if (const auto media = item->media()) {
-			if (!item->originalText().text.isEmpty()
-				&& media->allowsEditCaption()) {
+			const auto hasCaption = !item->originalText().text.isEmpty()
+				|| !media->consumedMessageText().text.isEmpty();
+			if (hasCaption
+				&& (media->allowsEditCaption() || media->poll())) {
 				++result;
 			}
 		}

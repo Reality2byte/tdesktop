@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "info/media/info_media_common.h"
 #include "base/weak_ptr.h"
+#include "info/media/info_media_common.h"
 
 namespace Data {
 struct DownloadedId;
@@ -45,6 +45,7 @@ public:
 	rpl::producer<> refreshed() override;
 
 	void setSearchQuery(QString query) override;
+	void jumpToMessage(MsgId messageId, Fn<void(FullMsgId)> callback) override;
 
 	std::vector<Media::ListSection> fillSections(
 		not_null<Overview::Layout::Delegate*> delegate) override;
@@ -114,13 +115,14 @@ private:
 	void performAdd();
 	void addElementNow(Element &&element);
 	void remove(not_null<const HistoryItem*> item);
+	void removeSession(not_null<Main::Session*> session);
 	void trackItemSession(not_null<const HistoryItem*> item);
 
 	[[nodiscard]] Media::BaseLayout *getLayout(
-		Element element,
+		const Element &element,
 		not_null<Overview::Layout::Delegate*> delegate);
 	[[nodiscard]] std::unique_ptr<Media::BaseLayout> createLayout(
-		Element element,
+		const Element &element,
 		not_null<Overview::Layout::Delegate*> delegate);
 
 	const not_null<AbstractController*> _controller;
@@ -128,9 +130,10 @@ private:
 	std::vector<Element> _elements;
 	std::optional<int> _fullCount;
 	base::flat_set<not_null<const HistoryItem*>> _downloading;
-	base::flat_set<not_null<const HistoryItem*>> _downloaded;
+	std::unordered_set<not_null<const HistoryItem*>> _downloaded;
+	int _storiesAddToAlbumId = 0;
 
-	std::vector<Element> _addPostponed;
+	std::unordered_map<not_null<const HistoryItem*>, Element> _addPostponed;
 
 	std::unordered_map<
 		not_null<const HistoryItem*>,

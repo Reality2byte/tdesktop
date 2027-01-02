@@ -7,25 +7,33 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/media/info_media_provider.h"
 
-#include "info/media/info_media_widget.h"
-#include "info/media/info_media_list_section.h"
-#include "info/info_controller.h"
-#include "layout/layout_selection.h"
-#include "main/main_session.h"
-#include "lang/lang_keys.h"
+#include "apiwrap.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_document.h"
+#include "data/data_forum_topic.h"
+#include "data/data_histories.h"
+#include "data/data_peer_values.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "data/data_session.h"
-#include "data/data_chat.h"
-#include "data/data_channel.h"
-#include "data/data_forum_topic.h"
-#include "data/data_user.h"
-#include "data/data_peer_values.h"
-#include "data/data_document.h"
-#include "data/data_saved_sublist.h"
-#include "styles/style_info.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
+#include "lang/lang_keys.h"
+#include "layout/layout_selection.h"
+#include "main/main_app_config.h"
+#include "main/main_session.h"
+#include "storage/storage_facade.h"
+#include "storage/storage_shared_media.h"
+
+#include "styles/style_chat_helpers.h"
 #include "styles/style_overview.h"
+
+#include <QtGui/QPainter>
 
 namespace Info::Media {
 namespace {
@@ -33,6 +41,76 @@ namespace {
 constexpr auto kPreloadedScreensCount = 4;
 constexpr auto kPreloadedScreensCountFull
 	= kPreloadedScreensCount + 1 + kPreloadedScreensCount;
+
+[[nodiscard]] bool IsSquareCell(Type type) {
+	return (type == Type::Photo)
+		|| (type == Type::Video)
+		|| (type == Type::PhotoVideo);
+}
+
+class UnavailableItem final : public BaseLayout {
+public:
+	UnavailableItem(
+		not_null<Overview::Layout::Delegate*> delegate,
+		not_null<HistoryItem*> item,
+		Type type);
+
+	void initDimensions() override;
+	int32 resizeGetHeight(int32 width) override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		TextSelection selection,
+		const Overview::Layout::PaintContext *context) override;
+
+private:
+	const Type _type;
+
+};
+
+UnavailableItem::UnavailableItem(
+	not_null<Overview::Layout::Delegate*> delegate,
+	not_null<HistoryItem*> item,
+	Type type)
+: ItemBase(delegate, item)
+, _type(type) {
+}
+
+void UnavailableItem::initDimensions() {
+	if (IsSquareCell(_type)) {
+		_maxw = 2 * st::overviewPhotoMinSize;
+		_minh = _maxw;
+	} else if (_type == Type::GIF) {
+		_maxw = std::max(st::inlineMediaHeight, st::inlineResultsMinWidth);
+		_minh = st::inlineMediaHeight + st::inlineResultsSkip;
+	} else {
+		_minh = MinItemHeight(_type, 0);
+	}
+}
+
+int32 UnavailableItem::resizeGetHeight(int32 width) {
+	if (IsSquareCell(_type)) {
+		_width = std::min(width, _maxw);
+		_height = _width;
+	} else {
+		_width = width;
+		_height = _minh;
+	}
+	return _height;
+}
+
+void UnavailableItem::paint(
+		QPainter &p,
+		const QRect &clip,
+		TextSelection selection,
+		const Overview::Layout::PaintContext *context) {
+	const auto selected = (selection == FullSelection);
+	p.fillRect(0, 0, _width, _height, st::overviewPhotoBg);
+	if (selected) {
+		p.fillRect(0, 0, _width, _height, st::overviewPhotoSelectOverlay);
+	}
+	paintBottomRightCheckbox(p, selected, context);
+}
 
 } // namespace
 
@@ -49,14 +127,24 @@ Provider::Provider(not_null<AbstractController*> controller)
 , _type(_controller->section().mediaType())
 , _slice(sliceKey(_universalAroundId)) {
 	_controller->session().data().itemRemoved(
-	) | rpl::start_with_next([this](auto item) {
+	) | rpl::on_next([this](auto item) {
 		itemRemoved(item);
 	}, _lifetime);
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		for (auto &layout : _layouts) {
 			layout.second.item->invalidateCache();
+		}
+	}, _lifetime);
+
+	_controller->session().appConfig().ignoredRestrictionReasonsChanges(
+	) | rpl::on_next([=](std::vector<QString> &&changed) {
+		const auto sensitive = Data::UnavailableReason::Sensitive();
+		if (ranges::contains(changed, sensitive.reason)) {
+			for (auto &[id, layout] : _layouts) {
+				layout.item->maybeClearSensitiveSpoiler();
+			}
 		}
 	}, _lifetime);
 }
@@ -79,8 +167,13 @@ bool Provider::hasSelectRestriction() {
 }
 
 rpl::producer<bool> Provider::hasSelectRestrictionChanges() {
-	if (_peer->isUser()) {
-		return rpl::never<bool>();
+	if (const auto user = _peer->asUser()) {
+		return rpl::combine(
+			Data::PeerFlagValue(user, UserDataFlag::NoForwardsMyEnabled),
+			Data::PeerFlagValue(user, UserDataFlag::NoForwardsPeerEnabled)
+		) | rpl::map([=] {
+			return hasSelectRestriction();
+		}) | rpl::distinct_until_changed() | rpl::skip(1);
 	}
 	const auto chat = _peer->asChat();
 	const auto channel = _peer->asChannel();
@@ -89,7 +182,7 @@ rpl::producer<bool> Provider::hasSelectRestrictionChanges() {
 		: Data::PeerFlagValue(
 			channel,
 			ChannelDataFlag::NoForwards
-		) | rpl::type_erased();
+		) | rpl::type_erased;
 
 	auto rights = chat
 		? chat->adminRightsValue()
@@ -114,6 +207,7 @@ bool Provider::sectionHasFloatingHeader() {
 	case Type::Photo:
 	case Type::GIF:
 	case Type::Video:
+	case Type::PhotoVideo:
 	case Type::RoundFile:
 	case Type::RoundVoiceFile:
 	case Type::MusicFile:
@@ -130,6 +224,7 @@ QString Provider::sectionTitle(not_null<const BaseLayout*> item) {
 	case Type::Photo:
 	case Type::GIF:
 	case Type::Video:
+	case Type::PhotoVideo:
 	case Type::RoundFile:
 	case Type::RoundVoiceFile:
 	case Type::File:
@@ -154,6 +249,7 @@ bool Provider::sectionItemBelongsHere(
 	case Type::Photo:
 	case Type::GIF:
 	case Type::Video:
+	case Type::PhotoVideo:
 	case Type::RoundFile:
 	case Type::RoundVoiceFile:
 	case Type::File:
@@ -178,10 +274,21 @@ bool Provider::isPossiblyMyPeerId(PeerId peerId) const {
 }
 
 std::optional<int> Provider::fullCount() {
-	return _slice.fullCount();
+	const auto clearing = [](not_null<PeerData*> peer) {
+		const auto history = peer->owner().historyLoaded(peer);
+		return history && history->pendingClear();
+	};
+	if (clearing(_peer) && (!_migrated || clearing(_migrated))) {
+		return 0;
+	}
+	const auto count = _slice.fullCount();
+	return count
+		? std::make_optional(std::max(0, *count - _hiddenCount))
+		: std::nullopt;
 }
 
 void Provider::restart() {
+	_hiddenCount = 0;
 	_layouts.clear();
 	_universalAroundId = kDefaultAroundId;
 	_idsLimit = kMinimalIdsLimit;
@@ -223,7 +330,7 @@ void Provider::checkPreload(
 				sliceKey(_universalAroundId),
 				sliceKey(universalId));
 			Assert(delta != std::nullopt);
-			preloadRequired = (qAbs(*delta) >= minUniversalIdDelta);
+			preloadRequired = (std::abs(*delta) >= minUniversalIdDelta);
 		}
 		if (preloadRequired) {
 			_idsLimit = preloadIdsLimit;
@@ -246,7 +353,7 @@ void Provider::refreshViewer() {
 		idForViewer,
 		_idsLimit,
 		_idsLimit
-	) | rpl::start_with_next([=](SparseIdsMergedSlice &&slice) {
+	) | rpl::on_next([=](SparseIdsMergedSlice &&slice) {
 		if (!slice.fullCount()) {
 			// Don't display anything while full count is unknown.
 			return;
@@ -265,6 +372,7 @@ rpl::producer<> Provider::refreshed() {
 
 std::vector<ListSection> Provider::fillSections(
 		not_null<Overview::Layout::Delegate*> delegate) {
+	_hiddenCount = 0;
 	markLayoutsStale();
 	const auto guard = gsl::finally([&] { clearStaleLayouts(); });
 
@@ -331,6 +439,72 @@ void Provider::setSearchQuery(QString query) {
 	Unexpected("Media::Provider::setSearchQuery.");
 }
 
+void Provider::jumpToMessage(
+		MsgId messageId,
+		Fn<void(FullMsgId)> callback) {
+	_viewerLifetime.destroy();
+
+	const auto peer = _controller->session().data().peer(_peer->id);
+	const auto key = SharedMediaLoadableKey(Storage::SharedMediaKey(
+		peer->id,
+		_topicRootId,
+		_monoforumPeerId,
+		_type,
+		messageId));
+	const auto request = Api::PrepareSearchRequest(
+		peer,
+		key.topicRootId,
+		key.monoforumPeerId,
+		key.type,
+		QString(),
+		messageId,
+		Data::LoadDirection::Around);
+
+	if (!request) {
+		return;
+	}
+
+	const auto finish = [=] {
+		const auto fullId = FullMsgId(_peer->id, messageId);
+		_universalAroundId = GetUniversalId(fullId);
+		if (callback) {
+			callback(fullId);
+		}
+		_idsLimit = kMinimalIdsLimit * 2;
+		refreshViewer();
+	};
+
+	_controller->session().api().request(
+		std::move(*request)
+	).done(crl::guard(this, [=](const Api::SearchRequestResult &result) {
+		auto parsed = Api::ParseSearchResult(
+			peer,
+			key.type,
+			messageId,
+			Data::LoadDirection::Around,
+			result);
+
+		if (!parsed.messageIds.empty()) {
+			peer->session().storage().add(Storage::SharedMediaAddSlice(
+				peer->id,
+				key.topicRootId,
+				key.monoforumPeerId,
+				key.type,
+				std::move(parsed.messageIds),
+				parsed.noSkipRange,
+				parsed.fullCount));
+		}
+		finish();
+	})).fail(crl::guard(this, [=] {
+		finish();
+	})).send();
+}
+
+bool Provider::anchorWhileAtTop() {
+	const auto after = _slice.skippedAfter();
+	return !after || (*after > 0);
+}
+
 SparseIdsMergedSlice::Key Provider::sliceKey(
 		UniversalMsgId universalId) const {
 	using Key = SparseIdsMergedSlice::Key;
@@ -356,9 +530,17 @@ SparseIdsMergedSlice::Key Provider::sliceKey(
 
 void Provider::itemRemoved(not_null<const HistoryItem*> item) {
 	const auto id = GetUniversalId(item);
-	if (const auto i = _layouts.find(id); i != end(_layouts)) {
-		_layoutRemoved.fire(i->second.item.get());
-		_layouts.erase(i);
+	const auto i = _layouts.find(id);
+	if (i == end(_layouts) || i->second.item->getItem() != item) {
+		return;
+	}
+	_layoutRemoved.fire(i->second.item.get());
+	// The list widget handles layoutRemoved() synchronously and may
+	// refresh its height from there, which can reach refreshViewer()
+	// -> refreshRows() -> fillSections() -> clearStaleLayouts() before
+	// we get back here, erasing this very entry, so look it up again.
+	if (const auto j = _layouts.find(id); j != end(_layouts)) {
+		_layouts.erase(j);
 	}
 }
 
@@ -376,29 +558,37 @@ FullMsgId Provider::computeFullId(
 BaseLayout *Provider::getLayout(
 		UniversalMsgId universalId,
 		not_null<Overview::Layout::Delegate*> delegate) {
+	auto &data = _controller->session().data();
 	auto it = _layouts.find(universalId);
-	if (it == _layouts.end()) {
-		if (auto layout = createLayout(universalId, delegate, _type)) {
-			layout->initDimensions();
-			it = _layouts.emplace(
-				universalId,
-				std::move(layout)).first;
-		} else {
+	const auto item = (it == end(_layouts))
+		? data.message(computeFullId(universalId))
+		: it->second.item->getItem().get();
+	if (!item) {
+		return nullptr;
+	} else if (data.histories().pendingMessages().hidden(item)) {
+		++_hiddenCount;
+		return nullptr;
+	}
+	if (it == end(_layouts)) {
+		auto layout = CreateLayout(delegate, item, _type);
+		if (!layout) {
 			return nullptr;
 		}
+		layout->initDimensions();
+		it = _layouts.emplace(universalId, std::move(layout)).first;
 	}
 	it->second.stale = false;
 	return it->second.item.get();
 }
 
-std::unique_ptr<BaseLayout> Provider::createLayout(
-		UniversalMsgId universalId,
+std::unique_ptr<BaseLayout> CreateLayout(
 		not_null<Overview::Layout::Delegate*> delegate,
-		Type type) {
-	const auto item = _controller->session().data().message(
-		computeFullId(universalId));
-	if (!item) {
-		return nullptr;
+		not_null<HistoryItem*> item,
+		Type type,
+		bool globalSearch) {
+	if (type != Type::RoundFile
+		&& !item->computeUnavailableReason().isEmpty()) {
+		return std::make_unique<UnavailableItem>(delegate, item, type);
 	}
 	const auto getPhoto = [&]() -> PhotoData* {
 		if (const auto media = item->media()) {
@@ -439,6 +629,13 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 			return std::make_unique<Video>(delegate, item, file, options());
 		}
 		return nullptr;
+	case Type::PhotoVideo:
+		if (const auto photo = getPhoto()) {
+			return std::make_unique<Photo>(delegate, item, photo, options());
+		} else if (const auto file = getFile()) {
+			return std::make_unique<Video>(delegate, item, file, options());
+		}
+		return nullptr;
 	case Type::File:
 		if (const auto file = getFile()) {
 			return std::make_unique<Document>(
@@ -459,7 +656,12 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 		return nullptr;
 	case Type::RoundVoiceFile:
 		if (const auto file = getFile()) {
-			return std::make_unique<Voice>(delegate, item, file, songSt);
+			return std::make_unique<Voice>(
+				delegate,
+				item,
+				file,
+				songSt,
+				globalSearch);
 		}
 		return nullptr;
 	case Type::Link:
@@ -468,6 +670,13 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 		return nullptr;
 	}
 	Unexpected("Type in ListWidget::createLayout()");
+}
+
+bool LayoutAvailabilityChanged(not_null<const BaseLayout*> layout) {
+	const auto blank = dynamic_cast<const UnavailableItem*>(layout.get());
+	const auto unavailable
+		= !layout->getItem()->computeUnavailableReason().isEmpty();
+	return (blank != nullptr) != unavailable;
 }
 
 ListItemSelectionData Provider::computeSelectionData(
@@ -483,6 +692,10 @@ bool Provider::allowSaveFileAs(
 		not_null<const HistoryItem*> item,
 		not_null<DocumentData*> document) {
 	return item->allowsForward();
+}
+
+bool Provider::allowSaveSelected() const {
+	return (_type != Type::Link);
 }
 
 QString Provider::showInFolderPath(

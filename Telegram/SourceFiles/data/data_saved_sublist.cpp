@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_peer.h"
 #include "data/data_saved_messages.h"
 #include "data/data_session.h"
+#include "data/data_unread_value.h"
 #include "data/data_user.h"
 #include "history/view/history_view_item_preview.h"
 #include "history/history.h"
@@ -25,6 +26,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/history_unread_things.h"
 #include "main/main_session.h"
 #include "window/notifications_manager.h"
+
+#include <QtGui/QPainter>
 
 namespace Data {
 namespace {
@@ -72,11 +75,23 @@ bool SavedSublist::inMonoforum() const {
 void SavedSublist::apply(const SublistReadTillUpdate &update) {
 	if (update.out) {
 		setOutboxReadTill(update.readTillId);
+		return;
 	} else if (update.readTillId >= _inboxReadTillId) {
 		setInboxReadTill(
 			update.readTillId,
-			computeUnreadCountLocally(update.readTillId));
+			ComputeUnreadCountLocally(
+				update.readTillId,
+				MsgId(1),
+				_list,
+				_skippedBefore,
+				_skippedAfter,
+				_fullCount.current(),
+				_unreadCount.current(),
+				_inboxReadTillId));
 	}
+	Core::App().notifications().clearReadFromSublist(
+		this,
+		update.readTillId);
 }
 
 void SavedSublist::apply(const MessageUpdate &update) {
@@ -97,6 +112,12 @@ bool SavedSublist::removeOne(not_null<HistoryItem*> item) {
 	const auto i = ranges::lower_bound(_list, id, std::greater<>());
 	changeUnreadCountByMessage(id, -1);
 	if (i == end(_list) || *i != id) {
+		if (const auto known = _fullCount.current()) {
+			if (*known > 0) {
+				_fullCount = (*known - 1);
+				return true;
+			}
+		}
 		return false;
 	}
 	_list.erase(i);
@@ -145,13 +166,13 @@ rpl::producer<MessagesSlice> SavedSublist::source(
 		history->session().changes().historyUpdates(
 			history,
 			HistoryUpdate::Flag::ClientSideMessages
-		) | rpl::start_with_next(pushDelayed, lifetime);
+		) | rpl::on_next(pushDelayed, lifetime);
 
 		_listChanges.events(
-		) | rpl::start_with_next(pushDelayed, lifetime);
+		) | rpl::on_next(pushDelayed, lifetime);
 
 		_instantChanges.events(
-		) | rpl::start_with_next(pushInstant, lifetime);
+		) | rpl::on_next(pushInstant, lifetime);
 
 		pushInstant();
 		return lifetime;
@@ -174,10 +195,6 @@ not_null<PeerData*> SavedSublist::sublistPeer() const {
 	return _sublistHistory->peer;
 }
 
-bool SavedSublist::isHiddenAuthor() const {
-	return sublistPeer()->isSavedHiddenAuthor();
-}
-
 rpl::producer<> SavedSublist::destroyed() const {
 	using namespace rpl::mappers;
 	return rpl::merge(
@@ -187,19 +204,36 @@ rpl::producer<> SavedSublist::destroyed() const {
 		) | rpl::to_empty);
 }
 
-void SavedSublist::applyMaybeLast(not_null<HistoryItem*> item, bool added) {
-	growLastKnownServerMessageId(item->id);
-	if (!_lastServerMessage || (*_lastServerMessage)->id < item->id) {
+void SavedSublist::applyMaybeLast(not_null<HistoryItem*> item) {
+	if (!item->isRegular() || item->isService()) {
+		return;
+	}
+	if (!_lastServerMessage.value_or(nullptr)
+		|| (*_lastServerMessage)->id < item->id) {
 		setLastServerMessage(item);
 		resolveChatListMessageGroup();
+	} else {
+		growLastKnownServerMessageId(item->id);
 	}
 }
 
 void SavedSublist::applyItemAdded(not_null<HistoryItem*> item) {
+	if (item->isService()) {
+		return;
+	}
+	const auto wasInChatList = shouldBeInChatList();
 	if (item->isRegular()) {
 		setLastServerMessage(item);
 	} else {
 		setLastMessage(item);
+	}
+	if (!_parent->parentChat() && !isPinnedDialog(FilterId())) {
+		if (_restorePinnedWhenNonEmpty) {
+			owner().setChatPinned(this, FilterId(), true);
+			_restorePinnedWhenNonEmpty = false;
+		} else if (!wasInChatList && shouldBeInChatList()) {
+			_parent->refreshPinned();
+		}
 	}
 }
 
@@ -217,7 +251,34 @@ void SavedSublist::applyItemRemoved(MsgId id) {
 	if (const auto chatListItem = _chatListMessage.value_or(nullptr)) {
 		if (chatListItem->id == id) {
 			_chatListMessage = std::nullopt;
-			requestChatListMessage();
+			crl::on_main(this, [=] {
+				const auto locallyKnownEmpty = _list.empty()
+					&& (_fullCount.current() == 0);
+				if (_chatListMessage.value_or(nullptr)) {
+					return;
+				} else if ((_skippedAfter == 0) || locallyKnownEmpty) {
+					if (!_list.empty()) {
+						applyMaybeLast(owner().message(
+							owningHistory()->peer,
+							_list.front()));
+						return;
+					} else if ((_skippedBefore == 0) || locallyKnownEmpty) {
+						if (!_parent->parentChat()
+							&& isPinnedDialog(FilterId())) {
+							_restorePinnedWhenNonEmpty = true;
+							owner().setChatPinned(this, FilterId(), false);
+						}
+						setLastServerMessage(nullptr);
+						updateChatListExistence();
+						return;
+					}
+				}
+				if (_parent->parentChat()) {
+					requestChatListMessage();
+				} else {
+					loadAround(0);
+				}
+			});
 		}
 	}
 }
@@ -226,6 +287,10 @@ void SavedSublist::requestChatListMessage() {
 	if (!chatListMessageKnown()) {
 		parent()->requestSublist(sublistPeer());
 	}
+}
+
+void SavedSublist::setRestorePinnedWhenNonEmpty(bool restore) {
+	_restorePinnedWhenNonEmpty = restore;
 }
 
 void SavedSublist::readTillEnd() {
@@ -255,7 +320,7 @@ bool SavedSublist::buildFromData(not_null<Viewer*> viewer) {
 	}
 	const auto i = around
 		? ranges::lower_bound(_list, around, std::greater<>())
-		: end(_list);
+		: (inMonoforum() ? end(_list) : begin(_list));
 	const auto availableBefore = int(end(_list) - i);
 	const auto availableAfter = int(i - begin(_list));
 	const auto useBefore = std::min(availableBefore, viewer->limitBefore + 1);
@@ -350,17 +415,19 @@ bool SavedSublist::processMessagesIsEmpty(
 			"(HistoryWidget::messagesReceived)"));
 		return 0;
 	}, [&](const MTPDmessages_messages &data) {
+		owningHistory()->peer->processTopics(data.vtopics());
 		return int(data.vmessages().v.size());
 	}, [&](const MTPDmessages_messagesSlice &data) {
+		owningHistory()->peer->processTopics(data.vtopics());
 		return data.vcount().v;
 	}, [&](const MTPDmessages_channelMessages &data) {
 		if (const auto channel = owningHistory()->peer->asChannel()) {
 			channel->ptsReceived(data.vpts().v);
-			channel->processTopics(data.vtopics());
 		} else {
 			LOG(("API Error: received messages.channelMessages when "
 				"no channel was passed! (HistoryWidget::messagesReceived)"));
 		}
+		owningHistory()->peer->processTopics(data.vtopics());
 		return data.vcount().v;
 	});
 
@@ -380,7 +447,8 @@ bool SavedSublist::processMessagesIsEmpty(
 	auto skipped = 0;
 	for (const auto &message : list) {
 		if (const auto item = owner().addNewMessage(message, localFlags, type)) {
-			if (item->sublistPeerId() == sublistPeer()->id) {
+			if (item->sublistPeerId() == sublistPeer()->id
+				&& item->isRegular()) {
 				if (toFront && item->id > _list.front()) {
 					refreshed.push_back(item->id);
 				} else if (_list.empty() || item->id < _list.back()) {
@@ -398,30 +466,13 @@ bool SavedSublist::processMessagesIsEmpty(
 		_list = std::move(refreshed);
 	}
 
-	const auto nowSize = int(_list.size());
-	auto &decrementFrom = toFront ? _skippedAfter : _skippedBefore;
-	if (decrementFrom.has_value()) {
-		*decrementFrom = std::max(
-			*decrementFrom - (nowSize - wasSize),
-			0);
-	}
-
-	const auto checkedCount = std::max(fullCount - skipped, nowSize);
-	if (_skippedBefore && _skippedAfter) {
-		auto &correct = toFront ? _skippedBefore : _skippedAfter;
-		*correct = std::max(
-			checkedCount - *decrementFrom - nowSize,
-			0);
-		*decrementFrom = checkedCount - *correct - nowSize;
-		Assert(*decrementFrom >= 0);
-	} else if (_skippedBefore) {
-		*_skippedBefore = std::min(*_skippedBefore, checkedCount - nowSize);
-		_skippedAfter = checkedCount - *_skippedBefore - nowSize;
-	} else if (_skippedAfter) {
-		*_skippedAfter = std::min(*_skippedAfter, checkedCount - nowSize);
-		_skippedBefore = checkedCount - *_skippedAfter - nowSize;
-	}
-	_fullCount = checkedCount;
+	_fullCount = ReconcileSkippedCounts(
+		_skippedBefore,
+		_skippedAfter,
+		toFront,
+		wasSize,
+		int(_list.size()),
+		fullCount - skipped);
 
 	checkReadTillEnd();
 
@@ -544,57 +595,6 @@ void SavedSublist::checkReadTillEnd() {
 	}
 }
 
-std::optional<int> SavedSublist::computeUnreadCountLocally(
-		MsgId afterId) const {
-	Expects(afterId >= _inboxReadTillId);
-
-	const auto currentUnreadCountAfter = _unreadCount.current();
-	const auto startingMarkingAsRead = (currentUnreadCountAfter == 0)
-		&& (_inboxReadTillId == 1)
-		&& (afterId > 1);
-	const auto wasUnreadCountAfter = startingMarkingAsRead
-		? _fullCount.current().value_or(0)
-		: currentUnreadCountAfter;
-	const auto readTillId = std::max(afterId, MsgId(1));
-	const auto wasReadTillId = _inboxReadTillId;
-	const auto backLoaded = (_skippedBefore == 0);
-	const auto frontLoaded = (_skippedAfter == 0);
-	const auto fullLoaded = backLoaded && frontLoaded;
-	const auto allUnread = (readTillId == MsgId(1))
-		|| (fullLoaded && _list.empty());
-	if (allUnread && fullLoaded) {
-		// Should not happen too often unless the list is empty.
-		return int(_list.size());
-	} else if (frontLoaded && !_list.empty() && readTillId >= _list.front()) {
-		// Always "count by local data" if read till the end.
-		return 0;
-	} else if (wasReadTillId == readTillId) {
-		// Otherwise don't recount the same value over and over.
-		return wasUnreadCountAfter;
-	} else if (frontLoaded && !_list.empty() && readTillId >= _list.back()) {
-		// And count by local data if it is available and read-till changed.
-		return int(ranges::lower_bound(_list, readTillId, std::greater<>())
-			- begin(_list));
-	} else if (_list.empty()) {
-		return std::nullopt;
-	} else if (wasUnreadCountAfter.has_value()
-		&& (frontLoaded || readTillId <= _list.front())
-		&& (backLoaded || wasReadTillId >= _list.back())) {
-		// Count how many were read since previous value.
-		const auto from = ranges::lower_bound(
-			_list,
-			readTillId,
-			std::greater<>());
-		const auto till = ranges::lower_bound(
-			from,
-			end(_list),
-			wasReadTillId,
-			std::greater<>());
-		return std::max(*wasUnreadCountAfter - int(till - from), 0);
-	}
-	return std::nullopt;
-}
-
 void SavedSublist::requestUnreadCount() {
 	parent()->requestSublist(sublistPeer());
 }
@@ -625,7 +625,15 @@ void SavedSublist::readTill(
 	if (now < was) {
 		return;
 	}
-	const auto unreadCount = computeUnreadCountLocally(now);
+	const auto unreadCount = ComputeUnreadCountLocally(
+		now,
+		MsgId(1),
+		_list,
+		_skippedBefore,
+		_skippedAfter,
+		_fullCount.current(),
+		_unreadCount.current(),
+		_inboxReadTillId);
 	const auto fast = (tillIdItem && tillIdItem->out())
 		|| !unreadCount.has_value();
 	if (was < now || (fast && now == was)) {
@@ -652,8 +660,8 @@ void SavedSublist::sendReadTillRequest() {
 
 	_sentReadTill = computeInboxReadTillFull();
 	_readRequestId = api->request(MTPmessages_ReadSavedHistory(
-		parentChat->input,
-		sublistPeer()->input,
+		parentChat->input(),
+		sublistPeer()->input(),
 		MTP_int(_sentReadTill.bare)
 	)).done(crl::guard(this, [=] {
 		_readRequestId = 0;
@@ -682,7 +690,7 @@ void SavedSublist::subscribeToUnreadChanges() {
 	) | rpl::combine_previous(
 	) | rpl::filter([=] {
 		return inChatList();
-	}) | rpl::start_with_next([=](
+	}) | rpl::on_next([=](
 			std::optional<int> previous,
 			std::optional<int> now) {
 		if (previous.value_or(0) != now.value_or(0)) {
@@ -731,10 +739,28 @@ void SavedSublist::applyMonoforumDialog(
 	unreadReactions().setCount(data.vunread_reactions_count().v);
 	setUnreadMark(data.is_unread_mark());
 	applyMaybeLast(topItem);
+
+	if (data.is_nopaid_messages_exception()) {
+		_flags |= Flag::FeeRemoved;
+	} else {
+		_flags &= ~Flag::FeeRemoved;
+	}
+}
+
+bool SavedSublist::isFeeRemoved() const {
+	return (_flags & Flag::FeeRemoved);
+}
+
+void SavedSublist::toggleFeeRemoved(bool feeRemoved) {
+	if (feeRemoved) {
+		_flags |= Flag::FeeRemoved;
+	} else {
+		_flags &= ~Flag::FeeRemoved;
+	}
 }
 
 TimeId SavedSublist::adjustedChatListTimeId() const {
-	const auto result = chatListTimeId();
+	const auto result = std::max(chatListTimeId(), voiceDraftDate());
 	const auto monoforumPeerId = sublistPeer()->id;
 	const auto history = _parent->owningHistory();
 	if (const auto draft = history->cloudDraft(MsgId(), monoforumPeerId)) {
@@ -828,14 +854,18 @@ int SavedSublist::fixedOnTopIndex() const {
 }
 
 bool SavedSublist::shouldBeInChatList() const {
-	if (const auto monoforum = _parent->parentChat()) {
-		if (monoforum == sublistPeer()) {
-			return false;
-		}
+	const auto monoforum = _parent->parentChat();
+	if (monoforum && (monoforum == sublistPeer())) {
+		return false;
+	}
+	const auto last = lastMessage();
+	const auto hasDisplayableLast = last && !last->isService();
+	if (!monoforum) {
+		return hasDisplayableLast;
 	}
 	return isPinnedDialog(FilterId())
 		|| !lastMessageKnown()
-		|| (lastMessage() != nullptr);
+		|| hasDisplayableLast;
 }
 
 HistoryItem *SavedSublist::lastMessage() const {
@@ -882,6 +912,7 @@ Dialogs::BadgesState SavedSublist::chatListBadgesState() const {
 		result.unreadMuted
 			= result.mentionMuted
 			= result.reactionMuted
+			= result.pollMuted
 			= true;
 	}
 	return result;
@@ -916,7 +947,7 @@ int SavedSublist::chatListNameVersion() const {
 }
 
 void SavedSublist::paintUserpic(
-		Painter &p,
+		QPainter &p,
 		Ui::PeerUserpicView &view,
 		const Dialogs::Ui::PaintContext &context) const {
 	_sublistHistory->paintUserpic(p, view, context);
@@ -945,6 +976,9 @@ void SavedSublist::hasUnreadReactionChanged(bool has) {
 		was.reactionsMuted = muted() ? was.reactions : 0;
 	}
 	notifyUnreadStateChange(was);
+}
+
+void SavedSublist::hasUnreadPollVoteChanged(bool has) {
 }
 
 void SavedSublist::allowChatListMessageResolve() {
@@ -1023,9 +1057,10 @@ void SavedSublist::setChatListMessage(HistoryItem *item) {
 		}
 		_chatListMessage = item;
 		setChatListTimeId(item->date());
+		updateChatListExistence();
 	} else if (!_chatListMessage || *_chatListMessage) {
 		_chatListMessage = nullptr;
-		updateChatListEntry();
+		updateChatListExistence();
 	}
 	_parent->listMessageChanged(was, item);
 }
@@ -1059,8 +1094,10 @@ Histories &SavedSublist::histories() {
 
 void SavedSublist::loadAround(MsgId id) {
 	if (_loadingAround && *_loadingAround == id) {
+		_loadingAroundRetry = id;
 		return;
 	}
+	_loadingAroundRetry = std::nullopt;
 	histories().cancelRequest(base::take(_beforeId));
 	histories().cancelRequest(base::take(_afterId));
 
@@ -1069,8 +1106,8 @@ void SavedSublist::loadAround(MsgId id) {
 		const auto parentChat = _parent->parentChat();
 		return session().api().request(MTPmessages_GetSavedHistory(
 			MTP_flags(parentChat ? Flag::f_parent_peer : Flag(0)),
-			parentChat ? parentChat->input : MTPInputPeer(),
-			sublistPeer()->input,
+			parentChat ? parentChat->input() : MTPInputPeer(),
+			sublistPeer()->input(),
 			MTP_int(id), // offset_id
 			MTP_int(0), // offset_date
 			MTP_int(id ? (-kMessagesPerPage / 2) : 0), // add_offset
@@ -1092,6 +1129,15 @@ void SavedSublist::loadAround(MsgId id) {
 			_list.clear();
 			if (processMessagesIsEmpty(result)) {
 				_fullCount = _skippedBefore = _skippedAfter = 0;
+				if (!_parent->parentChat()
+					&& !_chatListMessage.value_or(nullptr)) {
+					if (isPinnedDialog(FilterId())) {
+						_restorePinnedWhenNonEmpty = true;
+						owner().setChatPinned(this, FilterId(), false);
+					}
+					setLastServerMessage(nullptr);
+					updateChatListExistence();
+				}
 			} else if (id) {
 				Assert(!_list.empty());
 				if (_list.front() <= id) {
@@ -1099,8 +1145,17 @@ void SavedSublist::loadAround(MsgId id) {
 				} else if (_list.back() >= id) {
 					_skippedBefore = 0;
 				}
+			} else if (!_parent->parentChat()
+				&& !_chatListMessage.value_or(nullptr)) {
+				Assert(!_list.empty());
+				applyMaybeLast(owner().message(
+					owningHistory()->peer,
+					_list.front()));
 			}
 			checkReadTillEnd();
+			if (const auto retry = base::take(_loadingAroundRetry)) {
+				loadAround(*retry);
+			}
 		}).fail([=](const MTP::Error &error) {
 			if (error.type() == u"SAVED_DIALOGS_UNSUPPORTED"_q) {
 				_parent->markUnsupported();
@@ -1108,6 +1163,9 @@ void SavedSublist::loadAround(MsgId id) {
 			_beforeId = 0;
 			_loadingAround = std::nullopt;
 			finish();
+			if (const auto retry = base::take(_loadingAroundRetry)) {
+				loadAround(*retry);
+			}
 		}).send();
 	};
 	_loadingAround = id;
@@ -1132,8 +1190,8 @@ void SavedSublist::loadBefore() {
 		const auto parentChat = _parent->parentChat();
 		return session().api().request(MTPmessages_GetSavedHistory(
 			MTP_flags(parentChat ? Flag::f_parent_peer : Flag(0)),
-			parentChat ? parentChat->input : MTPInputPeer(),
-			sublistPeer()->input,
+			parentChat ? parentChat->input() : MTPInputPeer(),
+			sublistPeer()->input(),
 			MTP_int(last), // offset_id
 			MTP_int(0), // offset_date
 			MTP_int(0), // add_offset
@@ -1179,8 +1237,8 @@ void SavedSublist::loadAfter() {
 		const auto parentChat = _parent->parentChat();
 		return session().api().request(MTPmessages_GetSavedHistory(
 			MTP_flags(parentChat ? Flag::f_parent_peer : Flag(0)),
-			parentChat ? parentChat->input : MTPInputPeer(),
-			sublistPeer()->input,
+			parentChat ? parentChat->input() : MTPInputPeer(),
+			sublistPeer()->input(),
 			MTP_int(first + 1), // offset_id
 			MTP_int(0), // offset_date
 			MTP_int(-kMessagesPerPage), // add_offset

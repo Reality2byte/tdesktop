@@ -65,6 +65,7 @@ struct LimitRowLabels {
 	rpl::producer<QString> leftCount;
 	rpl::producer<QString> rightLabel;
 	rpl::producer<QString> rightCount;
+	Fn<QBrush()> activeLineBg;
 };
 
 struct LimitRowState {
@@ -98,7 +99,6 @@ void AddAccountsRow(
 
 [[nodiscard]] QGradientStops LimitGradientStops();
 [[nodiscard]] QGradientStops ButtonGradientStops();
-[[nodiscard]] QGradientStops LockGradientStops();
 [[nodiscard]] QGradientStops FullHeightGradientStops();
 [[nodiscard]] QGradientStops GiftGradientStops();
 [[nodiscard]] QGradientStops CreditsIconGradientStops();

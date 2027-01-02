@@ -7,16 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "lang/lang_tag.h"
 
+#include "base/flat_set.h"
 #include "core/credits_amount.h"
 #include "lang/lang_keys.h"
 #include "ui/text/text.h"
-#include "base/qt/qt_common_adapters.h"
-#include "base/qt/qt_string_view.h"
 
 #include <QtCore/QLocale>
 
 namespace Lang {
 namespace {
+
+auto TextDirectionRightToLeft = false;
 
 //
 // http://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html
@@ -570,7 +571,6 @@ std::map<PluralsKey, ChoosePluralMethod> GeneratePluralRulesMap() {
 		{ "gu", ChoosePlural2am },
 		{ "hi", ChoosePlural2am },
 		{ "kn", ChoosePlural2am },
-		{ "mr", ChoosePlural2am },
 		{ "fa", ChoosePlural2am },
 		{ "zu", ChoosePlural2am },
 		{ "hy", ChoosePlural2hy },
@@ -617,6 +617,7 @@ std::map<PluralsKey, ChoosePluralMethod> GeneratePluralRulesMap() {
 		{ "mas", ChoosePlural2af },
 		{ "mgo", ChoosePlural2af },
 		{ "mn", ChoosePlural2af },
+		{ "mr", ChoosePlural2af },
 		{ "nah", ChoosePlural2af },
 		{ "ne", ChoosePlural2af },
 		{ "nnh", ChoosePlural2af },
@@ -653,6 +654,7 @@ std::map<PluralsKey, ChoosePluralMethod> GeneratePluralRulesMap() {
 		{ "ta", ChoosePlural2af },
 		{ "te", ChoosePlural2af },
 		{ "teo", ChoosePlural2af },
+		{ "tg", ChoosePlural2af },
 		{ "tig", ChoosePlural2af },
 		{ "ts", ChoosePlural2af },
 		{ "tn", ChoosePlural2af },
@@ -870,26 +872,25 @@ auto ChoosePlural = ChoosePluralDefault;
 
 } // namespace
 
+bool IsTagReplacementAt(const QString &text, int index, int till) {
+	return (index + kTagReplacementSize <= till)
+		&& (text[index].unicode() == kTextCommand)
+		&& (text[index + 1].unicode() == kTextCommandLangTag)
+		&& (text[index + 3].unicode() == kTextCommand);
+}
+
 int FindTagReplacementPosition(const QString &original, ushort tag) {
-	for (auto s = original.constData(), ch = s, e = ch + original.size(); ch != e;) {
-		if (ch->unicode() == kTextCommand) {
-			if (ch + kTagReplacementSize <= e
-				&& (ch + 1)->unicode() == kTextCommandLangTag
-				&& (ch + 3)->unicode() == kTextCommand) {
-				if ((ch + 2)->unicode() == 0x0020 + tag) {
-					return ch - s;
-				} else {
-					ch += kTagReplacementSize;
-				}
-			} else {
-				++ch;
-			}
+	const auto size = int(original.size());
+	for (auto i = 0; i < size;) {
+		if (!IsTagReplacementAt(original, i, size)) {
+			++i;
+		} else if (original[i + 2].unicode() == 0x0020 + tag) {
+			return i;
 		} else {
-			++ch;
+			i += kTagReplacementSize;
 		}
 	}
 	return -1;
-
 }
 
 QString FormatDouble(float64 value) {
@@ -913,11 +914,11 @@ int NonZeroPartToInt(QString value) {
 		}
 	}
 	return (zeros > 0)
-		? (zeros < value.size() ? base::StringViewMid(value, zeros).toInt() : 0)
+		? (zeros < value.size() ? QStringView(value).mid(zeros).toInt() : 0)
 		: (value.isEmpty() ? 0 : value.toInt());
 }
 
-ShortenedCount FormatCountToShort(int64 number) {
+ShortenedCount FormatCountToShort(int64 number, bool onlyK) {
 	auto result = ShortenedCount{ number };
 	const auto abs = std::abs(number);
 	const auto shorten = [&](int64 divider, char multiplier) {
@@ -925,7 +926,9 @@ ShortenedCount FormatCountToShort(int64 number) {
 		const auto rounded = abs / (divider / 10);
 		result.string = QString::number(sign * rounded / 10);
 		if (rounded % 10) {
-			result.string += '.' + QString::number(rounded % 10) + multiplier;
+			result.string += DecimalPoint()
+				+ QString::number(rounded % 10)
+				+ multiplier;
 		} else {
 			result.string += multiplier;
 		}
@@ -934,7 +937,9 @@ ShortenedCount FormatCountToShort(int64 number) {
 		result.number = rounded * divider;
 		result.shortened = true;
 	};
-	if (abs >= 1'000'000) {
+	if (!onlyK && abs >= 1'000'000'000) {
+		shorten(1'000'000'000, 'B');
+	} else if (!onlyK && abs >= 1'000'000) {
 		shorten(1'000'000, 'M');
 	} else if (abs >= 10'000) {
 		shorten(1'000, 'K');
@@ -949,7 +954,23 @@ QString FormatCountDecimal(int64 number) {
 }
 
 QString FormatExactCountDecimal(float64 number) {
-	return QLocale().toString(number, 'f', QLocale::FloatingPointShortest);
+	const auto locale = QLocale();
+	if (qFuzzyCompare(number, base::SafeRound(number))) {
+		return locale.toString(int64(base::SafeRound(number)));
+	}
+
+	// Somehow using QLocale::FloatingPointShortest sometimes produces
+	// "0.8500000000000001" on some systems / locales,
+	// so I want to stick to 6 digits max (default third argument value).
+	auto result = locale.toString(number, 'f');
+	const auto zero = locale.zeroDigit();
+	while (result.endsWith(zero)) {
+		result.chop(1);
+	}
+	if (result.endsWith(locale.decimalPoint())) {
+		return locale.toString(int64(base::SafeRound(number)));
+	}
+	return result;
 }
 
 ShortenedCount FormatCreditsAmountToShort(CreditsAmount amount) {
@@ -961,6 +982,10 @@ ShortenedCount FormatCreditsAmountToShort(CreditsAmount amount) {
 
 QString FormatCreditsAmountDecimal(CreditsAmount amount) {
 	return FormatExactCountDecimal(amount.value());
+}
+
+QString DecimalPoint() {
+	return QLocale().decimalPoint();
 }
 
 QString FormatCreditsAmountRounded(CreditsAmount amount) {
@@ -975,7 +1000,7 @@ PluralResult Plural(
 	// To correctly select a shift for PluralType::Short
 	// we must first round the number.
 	const auto shortened = (type == lt_count_short)
-		? FormatCountToShort(qRound(value))
+		? FormatCountToShort(int(base::SafeRound(value)))
 		: ShortenedCount();
 
 	// Simplified.
@@ -991,16 +1016,13 @@ PluralResult Plural(
 	const auto t = f;
 
 	const auto useNonDefaultPlural = (ChoosePlural != ChoosePluralDefault)
-		&& Lang::details::IsNonDefaultPlural(keyBase);
-	const auto shift = (useNonDefaultPlural ? ChoosePlural : ChoosePluralDefault)(
-		(integer ? i : -1),
-		i,
-		v,
-		w,
-		f,
-		t);
+		&& (keyBase == kPluralKeyBaseForCloudValue
+			|| Lang::details::IsNonDefaultPlural(keyBase));
+	const auto shift = (useNonDefaultPlural
+		? ChoosePlural
+		: ChoosePluralDefault)((integer ? i : -1), i, v, w, f, t);
 	if (integer) {
-		const auto round = qRound(value);
+		const auto round = int(base::SafeRound(value));
 		if (type == lt_count_short) {
 			return { shift, shortened.string };
 		} else if (type == lt_count_decimal) {
@@ -1008,7 +1030,86 @@ PluralResult Plural(
 		}
 		return { shift, QString::number(round) };
 	}
-	return { shift, FormatDouble(value) };
+	return { shift, FormatDouble(value).replace('.', DecimalPoint()) };
+}
+
+bool IsRightToLeftLanguage(const QString &languageId) {
+	static const auto kRightToLeft = base::flat_set<QString>{
+		u"ar"_q,
+		u"ckb"_q,
+		u"dv"_q,
+		u"fa"_q,
+		u"he"_q,
+		u"iw"_q,
+		u"ps"_q,
+		u"sd"_q,
+		u"ug"_q,
+		u"ur"_q,
+		u"yi"_q,
+	};
+	auto base = languageId.toLower();
+	for (const auto separator : { QChar('-'), QChar('_') }) {
+		if (const auto index = base.indexOf(separator); index >= 0) {
+			base = base.left(index);
+		}
+	}
+	return kRightToLeft.contains(base);
+}
+
+void UpdateTextDirection(bool rightToLeft) {
+	TextDirectionRightToLeft = rightToLeft;
+}
+
+bool IsBareUrl(QStringView text) {
+	if (!text.contains(u"://"_q)) {
+		return false;
+	}
+	for (const auto ch : text) {
+		if (ch.isSpace()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool IsolateReplacement(const QString &replacement) {
+	if (!TextDirectionRightToLeft
+		|| replacement.isEmpty()
+		|| IsBareUrl(replacement)) {
+		return false;
+	}
+	auto digits = false;
+	auto other = !replacement.front().isDigit()
+		|| !replacement.back().isDigit();
+	const auto size = int(replacement.size());
+	for (auto i = 0; i != size; ++i) {
+		auto ucs4 = uint(replacement[i].unicode());
+		if (QChar::isHighSurrogate(ucs4)
+			&& i + 1 < size
+			&& replacement[i + 1].isLowSurrogate()) {
+			ucs4 = QChar::surrogateToUcs4(ucs4, replacement[++i].unicode());
+		}
+		switch (QChar::direction(ucs4)) {
+		case QChar::DirL:
+		case QChar::DirR:
+		case QChar::DirAL:
+			return true;
+		default:
+			break;
+		}
+		if (QChar::isDigit(ucs4)) {
+			digits = true;
+		} else if (ucs4 != '.' && ucs4 != ',' && ucs4 != ':') {
+			other = true;
+		}
+	}
+	return digits && other;
+}
+
+QString IsolatedReplacement(const QString &replacement) {
+	return IsolateReplacement(replacement)
+		? (QChar(0x2068) + replacement + QChar(0x2069))
+		: replacement;
 }
 
 void UpdatePluralRules(const QString &languageId) {
@@ -1035,11 +1136,12 @@ QString ReplaceTag<QString>::Replace(QString &&original, const QString &replacem
 	auto result = QString();
 	result.reserve(original.size() + replacement.size() - kTagReplacementSize);
 	if (replacementPosition > 0) {
-		result.append(base::StringViewMid(original, 0, replacementPosition));
+		result.append(QStringView(original).mid(0, replacementPosition));
 	}
 	result.append(replacement);
 	if (replacementPosition + kTagReplacementSize < original.size()) {
-		result.append(base::StringViewMid(original, replacementPosition + kTagReplacementSize));
+		result.append(QStringView(original).mid(
+			replacementPosition + kTagReplacementSize));
 	}
 	return result;
 }

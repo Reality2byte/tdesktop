@@ -8,11 +8,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "media/stories/media_stories_view.h"
 
 #include "data/data_file_origin.h"
+#include "history/view/controls/compose_controls_common.h"
 #include "media/stories/media_stories_controller.h"
 #include "media/stories/media_stories_delegate.h"
 #include "media/stories/media_stories_header.h"
-#include "media/stories/media_stories_slider.h"
 #include "media/stories/media_stories_reply.h"
+#include "media/stories/media_stories_slider.h"
+
+#include <QtGui/QPainter>
 
 namespace Media::Stories {
 
@@ -26,6 +29,14 @@ void View::show(
 		not_null<Data::Story*> story,
 		Data::StoriesContext context) {
 	_controller->show(story, context);
+}
+
+void View::showPreview(
+		not_null<PeerData*> bot,
+		DocumentData *video,
+		int index,
+		int count) {
+	_controller->showPreview(bot, video, index, count);
 }
 
 void View::ready() {
@@ -155,7 +166,7 @@ QMargins View::repostCaptionPadding() const {
 }
 
 void View::drawRepostInfo(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int availableWidth) const {
@@ -172,6 +183,18 @@ void View::showFullCaption() {
 
 std::shared_ptr<ChatHelpers::Show> View::uiShow() const {
 	return _controller->uiShow();
+}
+
+
+void View::updateVideoStream(not_null<Calls::GroupCall*> videoStream) {
+	_controller->updateVideoStream(videoStream);
+}
+
+rpl::producer<bool> View::commentsShownValue() const {
+	return _controller->commentsStateValue(
+	) | rpl::map([=](CommentsState state) {
+		return (state == CommentsState::Shown);
+	}) | rpl::distinct_until_changed();
 }
 
 rpl::lifetime &View::lifetime() {

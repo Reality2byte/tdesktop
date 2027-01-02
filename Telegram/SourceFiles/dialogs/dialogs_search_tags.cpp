@@ -10,22 +10,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/qt/qt_key_modifiers.h"
 #include "boxes/premium_preview_box.h"
 #include "core/click_handler_types.h"
-#include "core/ui_integration.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "data/data_document.h"
 #include "data/data_message_reactions.h"
 #include "data/data_peer_values.h"
 #include "data/data_session.h"
 #include "history/view/reactions/history_view_reactions.h"
-#include "main/main_session.h"
 #include "lang/lang_keys.h"
-#include "ui/effects/animation_value.h"
+#include "main/main_session.h"
 #include "ui/text/text_utilities.h"
-#include "ui/painter.h"
 #include "ui/power_saving.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_dialogs.h"
+
+#include <QtGui/QPainter>
 
 namespace Dialogs {
 namespace {
@@ -52,24 +52,14 @@ namespace {
 	});
 }
 
-[[nodiscard]] Ui::Text::String FillAdditionalText(
-		not_null<Data::Session*> owner,
-		int width) {
-	auto emoji = Ui::Text::SingleCustomEmoji(
-		owner->customEmojiManager().registerInternalEmoji(
-			st::dialogsSearchTagArrow,
-			st::dialogsSearchTagArrowPadding));
+[[nodiscard]] Ui::Text::String FillAdditionalText(int width) {
+	auto emoji = Ui::Text::IconEmoji(&st::dialogsSearchTagArrow);
 	auto result = Ui::Text::String();
-	const auto context = Core::TextContext({
-		.session = &owner->session(),
-		.customEmojiLoopLimit = 1,
-	});
 	const auto attempt = [&](const auto &phrase) {
 		result.setMarkedText(
 			st::dialogsSearchTagPromo,
-			phrase(tr::now, lt_arrow, emoji, Ui::Text::WithEntities),
-			kMarkupTextOptions,
-			context);
+			phrase(tr::now, lt_arrow, emoji, tr::marked),
+			kMarkupTextOptions);
 		return result.maxWidth() < width;
 	};
 	if (attempt(tr::lng_add_tag_phrase_long)
@@ -102,7 +92,7 @@ SearchTags::SearchTags(
 	rpl::combine(
 		std::move(tags),
 		Data::AmPremiumValue(&owner->session())
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			const std::vector<Data::Reaction> &list,
 			bool premium) {
 		fill(list, premium);
@@ -117,7 +107,7 @@ SearchTags::SearchTags(
 	}
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_normalBg = _selectedBg = QImage();
 	}, _lifetime);
 }
@@ -230,7 +220,7 @@ void SearchTags::layout() {
 	if (_tags.size() == 1 && _tags.front().promo) {
 		_additionalLeft = x - skip.x() + st::dialogsSearchTagPromoSkip;
 		const auto additionalWidth = _width - _additionalLeft;
-		_additionalText = FillAdditionalText(_owner, additionalWidth);
+		_additionalText = FillAdditionalText(additionalWidth);
 	} else {
 		_additionalText = {};
 	}
@@ -322,7 +312,7 @@ rpl::producer<Data::ReactionId> SearchTags::menuRequests() const {
 }
 
 void SearchTags::paint(
-		Painter &p,
+		QPainter &p,
 		QPoint position,
 		crl::time now,
 		bool paused) const {
@@ -361,10 +351,13 @@ void SearchTags::paint(
 			p.drawImage(image.topLeft(), tag.image);
 		}
 	}
-	paintAdditionalText(p, position);
+	paintAdditionalText(p, position, paused);
 }
 
-void SearchTags::paintAdditionalText(Painter &p, QPoint position) const {
+void SearchTags::paintAdditionalText(
+		QPainter &p,
+		QPoint position,
+		bool paused) const {
 	if (_additionalText.isEmpty()) {
 		return;
 	}
@@ -373,7 +366,13 @@ void SearchTags::paintAdditionalText(Painter &p, QPoint position) const {
 	const auto height = st::dialogsSearchTagPromo.font->height;
 	const auto y = position.y() + tag.y() + (tag.height() - height) / 2;
 	p.setPen(st::windowSubTextFg);
-	_additionalText.drawLeft(p, x, y, _width - _additionalLeft, _width);
+	_additionalText.draw(
+		p,
+		{
+			.position = style::rtlpoint(x, y, _additionalLeft),
+			.availableWidth = _width - _additionalLeft,
+			.paused = paused,
+		});
 }
 
 void SearchTags::paintBackground(

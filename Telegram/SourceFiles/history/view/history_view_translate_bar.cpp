@@ -8,24 +8,32 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "history/view/history_view_translate_bar.h"
 
 #include "boxes/translate_box.h"
+#include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
 #include "core/core_settings.h"
+#include "core/ui_integration.h"
+#include "data/stickers/data_custom_emoji.h"
 #include "data/data_changes.h"
+#include "data/data_document.h"
 #include "history/history.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "ui/effects/ripple_animation.h"
+#include "settings/settings_credits_graphics.h" // CreditsEntryBoxStyleOverrides
+#include "ui/boxes/about_cocoon_box.h"
 #include "ui/boxes/choose_language_box.h" // EditSkipTranslationLanguages.
+#include "ui/effects/ripple_animation.h"
 #include "ui/layers/box_content.h"
-#include "ui/widgets/menu/menu_item_base.h"
-#include "ui/text/text_utilities.h"
+#include "ui/layers/generic_box.h"
 #include "ui/toast/toast.h"
+#include "ui/widgets/menu/menu_item_base.h"
+#include "ui/widgets/menu/menu_multiline_action.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/shadow.h"
 #include "ui/painter.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_menu_icons.h"
 
@@ -39,16 +47,13 @@ constexpr auto kToastDuration = 4 * crl::time(1000);
 class TwoTextAction final : public Ui::Menu::ItemBase {
 public:
 	TwoTextAction(
-		not_null<Ui::RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
 		const QString &text1,
 		const QString &text2,
 		Fn<void()> callback,
 		const style::icon *icon,
 		const style::icon *iconOver);
-
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
 
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
@@ -58,10 +63,9 @@ private:
 
 	int contentHeight() const override;
 
-	void paint(Painter &p);
+	void paint(QPainter &p);
 	void prepare(const QString &text1);
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	const style::icon *_icon;
 	const style::icon *_iconOver;
@@ -81,7 +85,7 @@ TextParseOptions MenuTextOptions = {
 };
 
 TwoTextAction::TwoTextAction(
-	not_null<Ui::RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
 	const QString &text1,
 	const QString &text2,
@@ -89,7 +93,6 @@ TwoTextAction::TwoTextAction(
 	const style::icon *icon,
 	const style::icon *iconOver)
 : ItemBase(parent, st)
-, _dummyAction(new QAction(parent))
 , _st(st)
 , _icon(icon)
 , _iconOver(iconOver)
@@ -98,12 +101,12 @@ TwoTextAction::TwoTextAction(
 	+ _st.itemStyle.font->height
 	+ st::ttlItemTimerFont->height
 	+ st::ttlItemPadding.bottom()) {
-	initResizeHook(parent->sizeValue());
-	setClickedCallback(std::move(callback));
+	fitToMenuWidth();
+	setActionTriggered(std::move(callback));
 
 	paintRequest(
-	) | rpl::start_with_next([=] {
-		Painter p(this);
+	) | rpl::on_next([=] {
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -111,7 +114,7 @@ TwoTextAction::TwoTextAction(
 	prepare(text1);
 }
 
-void TwoTextAction::paint(Painter &p) {
+void TwoTextAction::paint(QPainter &p) {
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
 		p.fillRect(0, 0, width(), _height, _st.itemBg);
@@ -142,7 +145,8 @@ void TwoTextAction::paint(Painter &p) {
 
 	p.setFont(st::ttlItemTimerFont);
 	p.setPen(selected ? _st.itemFgShortcutOver : _st.itemFgShortcut);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		_st.itemPadding.left(),
 		st::ttlItemPadding.top() + _st.itemStyle.font->height,
 		width(),
@@ -177,14 +181,6 @@ void TwoTextAction::prepare(const QString &text1) {
 	_textWidth2 = w - (goodWidth - textWidth2);
 	setMinWidth(w);
 	update();
-}
-
-bool TwoTextAction::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> TwoTextAction::action() const {
-	return _dummyAction;
 }
 
 QPoint TwoTextAction::prepareRippleStartPosition() const {
@@ -268,7 +264,7 @@ void TranslateBar::updateShadowGeometry(QRect wrapGeometry) {
 
 void TranslateBar::setup(not_null<History*> history) {
 	_wrap.geometryValue(
-	) | rpl::start_with_next([=](QRect rect) {
+	) | rpl::on_next([=](QRect rect) {
 		updateShadowGeometry(rect);
 	}, _wrap.lifetime());
 
@@ -283,12 +279,16 @@ void TranslateBar::setup(not_null<History*> history) {
 	button->setAttribute(Qt::WA_OpaquePaintEvent);
 
 	button->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		QPainter(button).fillRect(clip, st::historyComposeButtonBg);
 	}, button->lifetime());
 
 	button->setClickedCallback([=] {
-		translateTo(history->translatedTo() ? LanguageId() : _to.current());
+		const auto id = history->translatedTo()
+			? LanguageId()
+			: _to.current();
+		history->chooseTranslateTo(id, true);
+		translateTo(id);
 	});
 
 	const auto label = Ui::CreateChild<Ui::FlatLabel>(
@@ -298,7 +298,7 @@ void TranslateBar::setup(not_null<History*> history) {
 	label->setAttribute(Qt::WA_TransparentForMouseEvents);
 	icon->setAttribute(Qt::WA_TransparentForMouseEvents);
 	icon->resize(st::historyTranslateIcon.size());
-	icon->paintRequest() | rpl::start_with_next([=] {
+	icon->paintRequest() | rpl::on_next([=] {
 		auto p = QPainter(icon);
 		st::historyTranslateIcon.paint(p, 0, 0, icon->width());
 	}, icon->lifetime());
@@ -327,12 +327,14 @@ void TranslateBar::setup(not_null<History*> history) {
 			(_wrap.height() - icon->height()) / 2);
 	};
 
-	_wrap.sizeValue() | rpl::start_with_next([=](QSize size) {
+	_wrap.sizeValue() | rpl::on_next([=](QSize size) {
 		settings->moveToRight(0, 0, size.width());
 		updateLabelGeometry();
 	}, lifetime());
 
-	_overridenTo = history->translatedTo();
+	if (!history->newsTranslateTo()) {
+		_overridenTo = history->translatedTo();
+	}
 	_to = rpl::combine(
 		Core::App().settings().translateToValue(),
 		Core::App().settings().skipTranslationLanguagesValue(),
@@ -345,7 +347,10 @@ void TranslateBar::setup(not_null<History*> history) {
 			const std::vector<LanguageId> &skip,
 			const auto &,
 			LanguageId overridenTo) {
-		return overridenTo
+		const auto news = history->newsTranslateTo();
+		return news
+			? news
+			: overridenTo
 			? overridenTo
 			: Ui::ChooseTranslateTo(history, to, skip);
 	}) | rpl::distinct_until_changed();
@@ -354,7 +359,7 @@ void TranslateBar::setup(not_null<History*> history) {
 	) | rpl::filter([=](LanguageId should) {
 		const auto now = history->translatedTo();
 		return now && (now != should);
-	}) | rpl::start_with_next([=](LanguageId should) {
+	}) | rpl::on_next([=](LanguageId should) {
 		translateTo(should);
 	}, _wrap.lifetime());
 
@@ -382,12 +387,12 @@ void TranslateBar::setup(not_null<History*> history) {
 					rpl::single(Ui::LanguageName(
 						history->translateOfferedFrom())))
 				: tr::lng_translate_show_original())
-			: history->translateOfferedFrom()
+			: history->translationOffered()
 			? Ui::TranslateBarTo(to)
 			: rpl::single(QString());
 	}) | rpl::flatten_latest(
 	) | rpl::distinct_until_changed(
-	) | rpl::start_with_next([=](QString phrase) {
+	) | rpl::on_next([=](QString phrase) {
 		_shouldBeShown = !phrase.isEmpty();
 		if (_shouldBeShown) {
 			label->setText(phrase);
@@ -409,8 +414,8 @@ base::unique_qptr<Ui::PopupMenu> TranslateBar::createMenu(
 		st::popupMenuExpandedSeparator);
 	result->setDestroyedCallback([
 		this,
-		weak = Ui::MakeWeak(&_wrap),
-		weakButton = Ui::MakeWeak(button),
+		weak = base::make_weak(&_wrap),
+		weakButton = base::make_weak(button),
 		menu = result.get()
 	] {
 		if (weak && _menu == menu) {
@@ -430,15 +435,18 @@ void TranslateBar::showMenu(base::unique_qptr<Ui::PopupMenu> menu) {
 	_menu = std::move(menu);
 	_menu->setForcedOrigin(Ui::PanelAnimation::Origin::TopRight);
 
-	const auto guard = Ui::MakeWeak(&_wrap);
+	const auto guard = base::make_weak(&_wrap);
 	const auto now = _history->translatedTo();
-	const auto to = now ? now : Ui::ChooseTranslateTo(_history);
+	const auto to = now ? now : _to.current();
 	const auto weak = base::make_weak(_controller);
 	const auto chooseCallback = [=] {
 		if (const auto strong = weak.get()) {
 			strong->show(Ui::ChooseTranslateToBox(
 				to,
-				crl::guard(guard, [=](LanguageId id) { _overridenTo = id; })
+				crl::guard(guard, [=](LanguageId id) {
+					_history->chooseTranslateTo(id, !!_history->translatedTo());
+					_overridenTo = id;
+				})
 			));
 		}
 	};
@@ -476,6 +484,36 @@ void TranslateBar::showMenu(base::unique_qptr<Ui::PopupMenu> menu) {
 		tr::lng_translate_menu_hide(tr::now),
 		hideBar,
 		&st::menuIconCancel);
+	_menu->addSeparator();
+
+	const auto cocoon = ChatHelpers::GenerateLocalTgsSticker(
+		&_history->session(),
+		u"cocoon"_q,
+		true);
+	auto item = base::make_unique_q<Ui::Menu::MultilineAction>(
+		_menu->menu(),
+		st::defaultMenu,
+		st::historyTranslateCocoonLabel,
+		QPoint(
+			st::defaultMenu.itemPadding.left(),
+			st::defaultMenu.itemPadding.top()),
+		tr::lng_translate_cocoon_menu(
+			tr::now,
+			lt_emoji,
+			Data::SingleCustomEmoji(cocoon),
+			lt_link,
+			tr::link(tr::lng_translate_cocoon_link(tr::now, tr::bold)),
+			tr::rich),
+		Core::TextContext({
+			.session = &_history->session(),
+			.customEmojiLoopLimit = -1,
+		}));
+	item->clicks(
+	) | rpl::on_next([controller = _controller] {
+		controller->show(Box(Ui::AboutCocoonBox));
+	}, item->lifetime());
+	_menu->addAction(std::move(item));
+
 	_menu->popup(_wrap.mapToGlobal(
 		QPoint(_wrap.width(), 0) + st::historyTranslateMenuPosition));
 }
@@ -487,14 +525,14 @@ void TranslateBar::showSettingsToast(
 	const auto text = tr::lng_translate_dont_added(
 		tr::now,
 		lt_name,
-		Ui::Text::Bold(Ui::LanguageName(ignored)),
-		Ui::Text::WithEntities);
+		tr::bold(Ui::LanguageName(ignored)),
+		tr::marked);
 	showToast(text, tr::lng_translate_settings(tr::now), [=] {
 		if (const auto strong = weak.get()) {
 			const auto box = strong->show(
 				Ui::EditSkipTranslationLanguages());
 			if (box) {
-				box->boxClosing() | rpl::start_with_next([=] {
+				box->boxClosing() | rpl::on_next([=] {
 					const auto in = ranges::contains(
 						Core::App().settings().skipTranslationLanguages(),
 						ignored);
@@ -513,7 +551,7 @@ void TranslateBar::showHiddenToast(not_null<PeerData*> peer) {
 		: peer->isBroadcast()
 		? tr::lng_translate_hidden_channel
 		: tr::lng_translate_hidden_group;
-	const auto proj = Ui::Text::WithEntities;
+	const auto proj = tr::marked;
 	showToast(phrase(tr::now, proj), tr::lng_translate_undo(tr::now), [=] {
 		peer->saveTranslationDisabled(false);
 	});
@@ -561,12 +599,11 @@ void TranslateBar::showToast(
 		widget.get(),
 		rpl::single(buttonText),
 		st::historyPremiumViewSet);
-	button->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 	button->show();
 	rpl::combine(
 		widget->sizeValue(),
 		button->sizeValue()
-	) | rpl::start_with_next([=](QSize outer, QSize inner) {
+	) | rpl::on_next([=](QSize outer, QSize inner) {
 		button->moveToRight(
 			0,
 			(outer.height() - inner.height()) / 2,

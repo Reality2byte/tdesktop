@@ -20,67 +20,41 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "lottie/lottie_icon.h"
 #include "main/main_session.h"
-#include "ui/controls/userpic_button.h"
+#include "ui/controls/userpic_painter.h"
 #include "ui/layers/generic_box.h"
-#include "ui/new_badges.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/widgets/tooltip.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/rect.h"
 #include "ui/ui_utility.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_info.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_window.h"
 
 namespace Window {
-namespace {
-
-class VersionLabel final
-	: public Ui::FlatLabel
-	, public Ui::AbstractTooltipShower {
-public:
-	using Ui::FlatLabel::FlatLabel;
-
-	void clickHandlerActiveChanged(
-			const ClickHandlerPtr &action,
-			bool active) override {
-		update();
-		if (active && action && !action->dragText().isEmpty()) {
-			Ui::Tooltip::Show(1000, this);
-		} else {
-			Ui::Tooltip::Hide();
-		}
-	}
-
-	QString tooltipText() const override {
-		return u"Build date: %1."_q.arg(__DATE__);
-	}
-
-	QPoint tooltipPos() const override {
-		return QCursor::pos();
-	}
-
-	bool tooltipWindowActive() const override {
-		return Ui::AppInFocus() && Ui::InFocusChain(window());
-	}
-
-};
-
-} // namespace
 
 [[nodiscard]] not_null<Ui::FlatLabel*> AddVersionLabel(
 		not_null<Ui::RpWidget*> parent) {
-	return (Platform::IsMacStoreBuild() || Platform::IsWindowsStoreBuild())
-		? Ui::CreateChild<Ui::FlatLabel>(
-			parent.get(),
-			st::mainMenuVersionLabel)
-		: Ui::CreateChild<VersionLabel>(
-			parent.get(),
-			st::mainMenuVersionLabel);
+	const auto label = Ui::CreateChild<Ui::FlatLabel>(
+		parent.get(),
+		st::mainMenuVersionLabel);
+	if constexpr (!Platform::IsMacStoreBuild()
+		&& !Platform::IsWindowsStoreBuild()) {
+		Ui::InstallTooltip(label, [] {
+			if constexpr (Platform::IsLinux()) {
+				return u"Qt version: %1."_q.arg(QT_VERSION_STR);
+			} else {
+				return u"Build date: %1.\nQt version: %2."_q
+					.arg(__DATE__)
+					.arg(QT_VERSION_STR);
+			}
+		});
+	}
+	return label;
 }
 
 not_null<Ui::SettingsButton*> AddMyChannelsBox(
@@ -112,7 +86,7 @@ not_null<Ui::SettingsButton*> AddMyChannelsBox(
 	const auto addIcon = [=](not_null<Ui::GenericBox*> box) {
 		const auto widget = box->addRow(object_ptr<Ui::RpWidget>(box));
 		widget->paintRequest(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			auto p = QPainter(widget);
 			p.setFont(st::boxTextFont);
 			p.setPen(st::windowSubTextFg);
@@ -139,7 +113,7 @@ not_null<Ui::SettingsButton*> AddMyChannelsBox(
 				const auto icon = owned.get();
 				widget->lifetime().add([kept = std::move(owned)]{});
 				widget->paintRequest(
-				) | rpl::start_with_next([=] {
+				) | rpl::on_next([=] {
 					auto p = QPainter(widget);
 					icon->paint(p, (widget->width() - icon->width()) / 2, 0);
 				}, widget->lifetime());
@@ -197,8 +171,16 @@ not_null<Ui::SettingsButton*> AddMyChannelsBox(
 							lt_count,
 							count)
 					: QString());
-			row->paintRequest() | rpl::start_with_next([=] {
+			const auto photo = row->lifetime().make_state<Ui::UserpicPainter>(
+				row,
+				peer,
+				*st);
+			const auto area = QRect(
+				st::defaultPeerListItem.photoPosition,
+				st->size);
+			row->paintRequest() | rpl::on_next([=] {
 				auto p = QPainter(row);
+				photo->paint(p, area);
 				const auto &st = st::defaultPeerListItem;
 				const auto availableWidth = row->width()
 					- st::boxRowPadding.right()
@@ -218,10 +200,6 @@ not_null<Ui::SettingsButton*> AddMyChannelsBox(
 			row->setClickedCallback([=] {
 				controller->showPeerHistory(peer);
 			});
-			using Button = Ui::UserpicButton;
-			const auto userpic = Ui::CreateChild<Button>(row, peer, *st);
-			userpic->move(st::defaultPeerListItem.photoPosition);
-			userpic->setAttribute(Qt::WA_TransparentForMouseEvents);
 		};
 
 		const auto inaccessibleWrap = box->verticalLayout()->add(
@@ -255,6 +233,7 @@ not_null<Ui::SettingsButton*> AddMyChannelsBox(
 		} else {
 			data.enumerateBroadcasts([&](not_null<ChannelData*> channel) {
 				if (channel->amCreator()
+					&& !channel->isCommunity()
 					&& !ranges::contains(ids, channel->id)) {
 					ids.push_back(channel->id);
 					add(channel, box->verticalLayout());
@@ -317,18 +296,18 @@ void SetupMenuBots(
 		rpl::empty
 	) | rpl::then(
 		bots->attachBotsUpdates()
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		const auto width = container->widthNoMargins();
 		wrap->clear();
 		for (const auto &bot : bots->attachBots()) {
 			const auto user = bot.user;
-			if (!bot.inMainMenu || !bot.media) {
+			if (!bot.inMainMenu || !bot.media || user->isOldWalletBot()) {
 				continue;
 			} else if (const auto media = bot.media; !media->loaded()) {
 				if (!*iconLoadLifetime) {
-					auto &session = user->session();
+					const auto &session = user->session();
 					*iconLoadLifetime = session.downloaderTaskFinished(
-					) | rpl::start_with_next([=] {
+					) | rpl::on_next([=] {
 						if (media->loaded()) {
 							iconLoadLifetime->destroy();
 							bots->notifyBotIconLoaded();
@@ -348,16 +327,16 @@ void SetupMenuBots(
 				button,
 				bot.media);
 			button->heightValue(
-			) | rpl::start_with_next([=](int height) {
+			) | rpl::on_next([=](int height) {
 				icon->move(
 					st::mainMenuButton.iconLeft,
 					(height - icon->height()) / 2);
 			}, button->lifetime());
-			const auto weak = Ui::MakeWeak(container);
+			const auto weak = base::make_weak(container);
 			const auto show = controller->uiShow();
 			button->setAcceptBoth(true);
 			button->clicks(
-			) | rpl::start_with_next([=](Qt::MouseButton which) {
+			) | rpl::on_next([=](Qt::MouseButton which) {
 				if (which == Qt::LeftButton) {
 					bots->open({
 						.bot = user,
@@ -379,10 +358,6 @@ void SetupMenuBots(
 					(*menu)->popup(QCursor::pos());
 				}
 			}, button->lifetime());
-
-			if (bots->showMainMenuNewBadge(bot)) {
-				Ui::NewBadge::AddToRight(button);
-			}
 		}
 		wrap->resizeToWidth(width);
 	}, wrap->lifetime());

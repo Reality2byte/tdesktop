@@ -8,17 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_todo_list.h"
 
 #include "api/api_text_entities.h"
-#include "data/data_user.h"
 #include "data/data_session.h"
-#include "base/call_delayed.h"
 #include "history/history_item.h"
 #include "main/main_session.h"
-#include "api/api_text_entities.h"
-#include "ui/text/text_options.h"
 
 namespace {
-
-constexpr auto kShortPollTimeout = 30 * crl::time(1000);
 
 const TodoListItem *ItemById(const std::vector<TodoListItem> &list, int id) {
 	const auto i = ranges::find(list, id, &TodoListItem::id);
@@ -27,6 +21,18 @@ const TodoListItem *ItemById(const std::vector<TodoListItem> &list, int id) {
 
 TodoListItem *ItemById(std::vector<TodoListItem> &list, int id) {
 	return const_cast<TodoListItem*>(ItemById(std::as_const(list), id));
+}
+
+[[nodiscard]] bool SetTaskCompletion(
+		TodoListItem &task,
+		PeerData *by,
+		TimeId date) {
+	if (task.completedBy == by && task.completionDate == date) {
+		return false;
+	}
+	task.completedBy = by;
+	task.completionDate = date;
+	return true;
 }
 
 } // namespace
@@ -45,12 +51,9 @@ Main::Session &TodoListData::session() const {
 }
 
 bool TodoListData::applyChanges(const MTPDtodoList &todolist) {
-	const auto newTitle = TextWithEntities{
-		.text = qs(todolist.vtitle().data().vtext()),
-		.entities = Api::EntitiesFromMTP(
-			&session(),
-			todolist.vtitle().data().ventities().v),
-	};
+	const auto newTitle = Api::ParseTextWithEntities(
+		&session(),
+		todolist.vtitle());
 	const auto newFlags = (todolist.is_others_can_append()
 		? Flag::OthersCanAppend
 		: Flag())
@@ -101,13 +104,11 @@ bool TodoListData::applyCompletions(
 	};
 	for (auto &item : items) {
 		const auto completion = lookup(item.id);
-		const auto by = (completion && completion->vcompleted_by().v)
-			? owner().user(UserId(completion->vcompleted_by().v)).get()
+		const auto by = completion
+			? owner().peer(peerFromMTP(completion->vcompleted_by())).get()
 			: nullptr;
 		const auto date = completion ? completion->vdate().v : TimeId();
-		if (item.completedBy != by || item.completionDate != date) {
-			item.completedBy = by;
-			item.completionDate = date;
+		if (SetTaskCompletion(item, by, date)) {
 			changed = true;
 		}
 	}
@@ -120,23 +121,30 @@ bool TodoListData::applyCompletions(
 void TodoListData::apply(
 		not_null<HistoryItem*> item,
 		const MTPDmessageActionTodoCompletions &data) {
+	auto changed = false;
 	for (const auto &id : data.vcompleted().v) {
 		if (const auto task = itemById(id.v)) {
-			task->completedBy = item->from();
-			task->completionDate = item->date();
+			if (SetTaskCompletion(*task, item->from(), item->date())) {
+				changed = true;
+			}
 		}
 	}
 	for (const auto &id : data.vincompleted().v) {
 		if (const auto task = itemById(id.v)) {
-			task->completedBy = nullptr;
-			task->completionDate = TimeId();
+			if (SetTaskCompletion(*task, nullptr, TimeId())) {
+				changed = true;
+			}
 		}
+	}
+	if (changed) {
+		++version;
 	}
 	owner().notifyTodoListUpdateDelayed(this);
 }
 
 void TodoListData::apply(const MTPDmessageActionTodoAppendTasks &data) {
 	const auto limit = TodoListData::kMaxOptions;
+	const auto was = items.size();
 	for (const auto &task : data.vlist().v) {
 		if (items.size() < limit) {
 			const auto parsed = TodoListItemFromMTP(
@@ -146,6 +154,9 @@ void TodoListData::apply(const MTPDmessageActionTodoAppendTasks &data) {
 				items.push_back(std::move(parsed));
 			}
 		}
+	}
+	if (items.size() != was) {
+		++version;
 	}
 	owner().notifyTodoListUpdateDelayed(this);
 }
@@ -222,12 +233,7 @@ TodoListItem TodoListItemFromMTP(
 		const MTPTodoItem &item) {
 	const auto &data = item.data();
 	return {
-		.text = TextWithEntities{
-			.text = qs(data.vtitle().data().vtext()),
-			.entities = Api::EntitiesFromMTP(
-				session,
-				data.vtitle().data().ventities().v),
-		},
+		.text = Api::ParseTextWithEntities(session, data.vtitle()),
 		.id = data.vid().v,
 	};
 }

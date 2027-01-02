@@ -7,6 +7,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+class QKeyEvent;
+class QShortcutEvent;
+class QString;
+class QKeySequence;
+
 namespace Shortcuts {
 
 enum class Command {
@@ -14,6 +19,8 @@ enum class Command {
 	Lock,
 	Minimize,
 	Quit,
+	ReopenClosedWindow,
+	CloseOtherWindows,
 
 	MediaPlay,
 	MediaPause,
@@ -65,14 +72,29 @@ enum class Command {
 	JustSendMessage,
 	SendSilentMessage,
 	ScheduleMessage,
+	ComposeAiApplyInPlace,
+	ShowRichEditor,
+	ToggleWebPagePreview,
+	StashMessage,
+	ShowEmojiPanel,
+
+	RecordVoice,
+	RecordRound,
+
+	StartCall,
+	ToggleCallMicrophone,
+	ToggleCallCamera,
 
 	ReadChat,
 	ArchiveChat,
 
 	MediaViewerFullscreen,
 
+	ShowHighlightedMessageMenu,
 	ShowChatMenu,
 	ShowChatPreview,
+
+	ShowAdminLog,
 
 	SupportReloadTemplates,
 	SupportToggleMuted,
@@ -119,17 +141,30 @@ private:
 
 };
 
-rpl::producer<not_null<Request*>> Requests();
+[[nodiscard]] rpl::producer<not_null<Request*>> Requests();
 
 void Start();
 void Finish();
 
 void Listen(not_null<QWidget*> widget);
+void SetHighlightedMenuShortcut(not_null<QWidget*> widget, bool enabled);
 
 bool Launch(Command command);
 bool HandleEvent(not_null<QObject*> object, not_null<QShortcutEvent*> event);
 
-const QStringList &Errors();
+bool HandlePossibleChatSwitch(not_null<QKeyEvent*> event);
+
+[[nodiscard]] bool MatchesCommand(
+	not_null<QKeyEvent*> event,
+	Command command);
+
+struct ChatSwitchRequest {
+	Qt::Key action = Qt::Key_Tab; // Key_Tab, Key_Backtab or Key_Escape.
+	bool started = false;
+};
+[[nodiscard]] rpl::producer<ChatSwitchRequest> ChatSwitchRequests();
+
+[[nodiscard]] const QStringList &Errors();
 
 // Media shortcuts are not enabled by default, because other
 // applications also use them. They are enabled only when
@@ -154,7 +189,13 @@ void Change(
 	Command command,
 	std::optional<Command> restore = {});
 void ResetToDefaults();
+void RestoreDefaultFor(
+	QKeySequence was,
+	QKeySequence now,
+	Command command);
 
 [[nodiscard]] bool AllowWithoutModifiers(int key);
+
+[[nodiscard]] QString ToDisplayString(const QKeySequence &sequence);
 
 } // namespace Shortcuts

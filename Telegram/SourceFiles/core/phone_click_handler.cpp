@@ -17,7 +17,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "mainwidget.h"
 #include "mtproto/sender.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/widgets/menu/menu_item_base.h"
 #include "ui/widgets/popup_menu.h"
@@ -26,6 +25,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_calls.h"
 #include "styles/style_chat.h" // popupMenuExpandedSeparator.
 #include "styles/style_menu_icons.h"
+
+#include <QtGui/QPainter>
 
 namespace {
 
@@ -39,13 +40,10 @@ namespace {
 class ResolvePhoneAction final : public Ui::Menu::ItemBase {
 public:
 	ResolvePhoneAction(
-		not_null<Ui::RpWidget*> parent,
-		const style::Menu &st,
+		not_null<Ui::Menu::Menu*> parent,
+		const style::PopupMenu &st,
 		const QString &phone,
 		not_null<Window::SessionController*> controller);
-
-	bool isEnabled() const override;
-	not_null<QAction*> action() const override;
 
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
@@ -60,9 +58,8 @@ protected:
 
 private:
 	void prepare();
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st;
 	rpl::variable<PeerData*> _peer;
 	rpl::variable<bool> _loaded;
@@ -79,19 +76,18 @@ private:
 };
 
 ResolvePhoneAction::ResolvePhoneAction(
-	not_null<Ui::RpWidget*> parent,
-	const style::Menu &st,
+	not_null<Ui::Menu::Menu*> parent,
+	const style::PopupMenu &st,
 	const QString &phone,
 	not_null<Window::SessionController*> controller)
-: ItemBase(parent, st)
-, _dummyAction(new QAction(parent))
-, _st(st)
+: ItemBase(parent, st.menu)
+, _st(st.menu)
 , _api(&controller->session().mtp())
 , _height(rect::m::sum::v(st::groupCallJoinAsPadding)
 	+ st::groupCallJoinAsPhotoSize) {
 	setAcceptBoth(true);
-	initResizeHook(parent->sizeValue());
-	setClickedCallback([=] {
+	fitToMenuWidth();
+	setActionTriggered([=] {
 		if (const auto peer = _peer.current()) {
 			controller->showPeerInfo(peer);
 		}
@@ -125,8 +121,8 @@ ResolvePhoneAction::ResolvePhoneAction(
 	}
 
 	paintRequest(
-	) | rpl::start_with_next([=] {
-		Painter p(this);
+	) | rpl::on_next([=] {
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
@@ -146,7 +142,7 @@ QString ResolvePhoneAction::lastName() const {
 	return user ? user->lastName : QString();
 }
 
-void ResolvePhoneAction::paint(Painter &p) {
+void ResolvePhoneAction::paint(QPainter &p) {
 	const auto selected = isSelected() && _peer.current();
 	const auto height = contentHeight();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
@@ -184,10 +180,10 @@ void ResolvePhoneAction::paint(Painter &p) {
 			width());
 	} else {
 		p.setPen(selected ? _st.itemFgShortcutOver : _st.itemFgShortcut);
-		const auto w = width() - padding.left() - padding.right();
+		const auto w = width() - rect::m::sum::h(padding);
 		_below.draw(p, Ui::Text::PaintContext{
 			.position = QPoint(
-				(width() - w) / 2,
+				padding.left(),
 				(height - _below.countHeight(w)) / 2),
 			.outerWidth = w,
 			.availableWidth = w,
@@ -213,7 +209,7 @@ void ResolvePhoneAction::prepare() {
 				? rpl::single(QString())
 				: tr::lng_contacts_loading();
 		}) | rpl::flatten_latest()
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			QString text,
 			QString name,
 			QString no,
@@ -241,7 +237,7 @@ void ResolvePhoneAction::prepare() {
 			_st.widthMin,
 			_st.widthMax);
 		if (!no.isEmpty()) {
-			_below = Ui::Text::String(w);
+			_below = Ui::Text::String(w - rect::m::sum::h(padding));
 		}
 		_above.setMarkedText(_st.itemStyle, { above }, options);
 		_below.setMarkedText(_st.itemStyle, { below }, options);
@@ -252,14 +248,6 @@ void ResolvePhoneAction::prepare() {
 			- padding.right();
 		update();
 	}, lifetime());
-}
-
-bool ResolvePhoneAction::isEnabled() const {
-	return true;
-}
-
-not_null<QAction*> ResolvePhoneAction::action() const {
-	return _dummyAction;
 }
 
 QPoint ResolvePhoneAction::prepareRippleStartPosition() const {
@@ -332,15 +320,15 @@ void PhoneClickHandler::onClick(ClickContext context) const {
 	}, &st::menuIconCopy);
 
 	auto resolvePhoneAction = base::make_unique_q<ResolvePhoneAction>(
-		menu,
-		menu->st().menu,
+		menu->menu(),
+		menu->st(),
 		phone,
 		controller);
 
 	if (Trim(phone) != Trim(controller->session().user()->phone())) {
 		menu->addAction(
 			tr::lng_info_add_as_contact(tr::now),
-			[=, raw = Ui::MakeWeak(resolvePhoneAction.get())] {
+			[=, raw = base::make_weak(resolvePhoneAction.get())] {
 				controller->show(
 					Box<AddContactBox>(
 						&controller->session(),

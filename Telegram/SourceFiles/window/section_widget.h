@@ -7,21 +7,31 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
+#include "base/object_ptr.h"
 #include "chat_helpers/bot_command.h"
 #include "dialogs/dialogs_key.h"
 #include "media/player/media_player_float.h" // FloatSectionDelegate
-#include "base/object_ptr.h"
+#include "ui/rp_widget.h"
 #include "window/window_section_common.h"
 
+#include <optional>
+
+class History;
 class PeerData;
+class UserData;
 
 namespace ChatHelpers {
+struct FileChosen;
 class Show;
 } // namespace ChatHelpers
 
+namespace SendMenu {
+struct Details;
+} // namespace SendMenu
+
 namespace Data {
 struct ReactionId;
+struct ReportInput;
 class ForumTopic;
 class WallPaper;
 class Session;
@@ -63,6 +73,12 @@ public:
 		return _controller;
 	}
 
+	using CloseGuard = Fn<bool(Fn<void()>, SectionCloseReason)>;
+	void setCloseGuard(CloseGuard guard);
+	[[nodiscard]] bool preventsClose(
+		Fn<void()> callback,
+		SectionCloseReason reason) const;
+
 	// Tabbed selector management.
 	virtual bool pushTabbedSelectorToThirdSection(
 			not_null<Data::Thread*> thread,
@@ -72,9 +88,16 @@ public:
 	virtual bool returnTabbedSelector() {
 		return false;
 	}
+	[[nodiscard]] virtual SendMenu::Details sendMenuDetails() const;
+	virtual bool processChosenSticker(ChatHelpers::FileChosen &&chosen);
 
 private:
+	[[nodiscard]] virtual bool confirmDiscard(Fn<void()> callback) const {
+		return false;
+	}
+
 	const not_null<SessionController*> _controller;
+	CloseGuard _closeGuard;
 
 };
 
@@ -87,6 +110,7 @@ struct SectionSlideParams {
 	bool withTopBarShadow = false;
 	bool withTabs = false;
 	bool withFade = false;
+	bool fromBottom = false;
 
 	explicit operator bool() const {
 		return !oldContentCache.isNull();
@@ -138,6 +162,9 @@ public:
 	virtual bool showInternal(
 		not_null<SectionMemento*> memento,
 		const SectionShow &params) = 0;
+	virtual bool showBackInternal() {
+		return false;
+	}
 	virtual bool sameTypeAs(not_null<SectionMemento*> memento) {
 		return false;
 	}
@@ -155,9 +182,22 @@ public:
 		return false;
 	}
 
-	[[nodiscard]] virtual bool preventsClose(
-			Fn<void()> &&continueCallback) const {
+	virtual bool showChooseReportMessages(
+			not_null<PeerData*> peer,
+			Data::ReportInput &&reportInput,
+			Fn<void(std::vector<MsgId>)> &&done) {
 		return false;
+	}
+	virtual bool clearChooseReportMessages() {
+		return false;
+	}
+	virtual bool toggleChooseChatTheme(
+			not_null<PeerData*> peer,
+			std::optional<bool> show = std::nullopt) {
+		return false;
+	}
+	[[nodiscard]] virtual Ui::ChatTheme *customChatTheme() const {
+		return nullptr;
 	}
 
 	// Send bot command from peer info or media viewer.
@@ -166,16 +206,39 @@ public:
 		return SectionActionResult::Ignore;
 	}
 
+	virtual SectionActionResult hideSingleUseKeyboard(FullMsgId replyToId) {
+		return SectionActionResult::Fallback;
+	}
+
 	virtual bool confirmSendingFiles(const QStringList &files) {
 		return false;
 	}
 	virtual bool confirmSendingFiles(not_null<const QMimeData*> data) {
 		return false;
 	}
+	virtual bool insertTextAtCursor(const QString &text) {
+		return true;
+	}
+
+	virtual bool notify_switchInlineBotButtonReceived(
+			const QString &query,
+			UserData *samePeerBot,
+			MsgId samePeerReplyTo) {
+		return false;
+	}
 
 	// Create a memento of that section to store it in the history stack.
 	// This method may modify the section ("take" heavy items).
 	virtual std::shared_ptr<SectionMemento> createMemento();
+
+	// Create a memento that only identifies the section, without taking
+	// anything from it. Unlike createMemento() this doesn't modify the
+	// section, so it is safe to call on the one that stays alive, like
+	// when saving the opened windows state. Null if not supported.
+	[[nodiscard]] virtual auto createIdentityMemento()
+	-> std::shared_ptr<SectionMemento> {
+		return nullptr;
+	}
 
 	void setInnerFocus() {
 		doSetInnerFocus();
@@ -197,6 +260,10 @@ public:
 	virtual void validateSubsectionTabs() {
 	}
 
+	[[nodiscard]] virtual bool contentOverlapped(const QRect &globalRect) {
+		return false;
+	}
+
 	static void PaintBackground(
 		not_null<SessionController*> controller,
 		not_null<Ui::ChatTheme*> theme,
@@ -207,20 +274,27 @@ public:
 		not_null<QWidget*> widget,
 		int fillHeight,
 		int fromy,
-		QRect clip);
+		QRect clip,
+		bool paused = false);
 	static void PaintBackground(
 		QPainter &p,
 		not_null<Ui::ChatTheme*> theme,
 		QSize fill,
-		QRect clip);
+		QRect clip,
+		bool paused = false);
 
 protected:
 	void paintEvent(QPaintEvent *e) override;
 
-	// Temp variable used in resizeEvent() implementation, that is passed
-	// to setGeometryWithTopMoved() to adjust the scroll position with the resize.
-	int topDelta() const {
-		return _topDelta;
+	void showHistoryAfterThreadDestroyed(not_null<History*> history);
+
+	// A size-changing setGeometryWithTopMoved() can deliver the shift to
+	// the section twice: Ui::RpWidget fires its geometry stream before
+	// QEvent::Resize reaches resizeEvent(), so a section with a consumer
+	// of its own sizeValue() relayouts once for each. A relative applier
+	// must add the shift only once.
+	[[nodiscard]] int takeTopDelta() {
+		return base::take(_topDelta);
 	}
 
 	// Called after the hideChildren() call in showAnimated().
@@ -243,7 +317,6 @@ private:
 
 	std::unique_ptr<SlideAnimation> _showAnimation;
 
-	// Saving here topDelta in setGeometryWithTopMoved() to get it passed to resizeEvent().
 	int _topDelta = 0;
 
 };

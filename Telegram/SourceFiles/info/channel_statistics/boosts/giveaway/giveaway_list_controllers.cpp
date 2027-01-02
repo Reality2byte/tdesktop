@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/channel_statistics/boosts/giveaway/giveaway_list_controllers.h"
 
 #include "apiwrap.h"
+#include "boxes/peer_list_controllers.h"
 #include "data/data_channel.h"
 #include "data/data_folder.h"
 #include "data/data_peer.h"
@@ -19,8 +20,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "main/main_session.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/effects/ripple_animation.h"
-#include "ui/painter.h"
+
 #include "styles/style_giveaway.h"
+
+#include <QtGui/QPainter>
 
 namespace Giveaway {
 namespace {
@@ -32,7 +35,7 @@ public:
 	QSize rightActionSize() const override;
 	QMargins rightActionMargins() const override;
 	void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -65,7 +68,7 @@ QMargins ChannelRow::rightActionMargins() const {
 }
 
 void ChannelRow::rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -138,7 +141,11 @@ std::unique_ptr<PeerListRow> AwardMembersListController::createRow(
 	if (!user || user->isInaccessible() || user->isBot() || user->isSelf()) {
 		return nullptr;
 	}
-	return std::make_unique<PeerListRow>(participant);
+	auto type = Type{
+		.chatStyle = _chatStyle.get(),
+		.circleCache = &_pillCircleCache,
+	};
+	return std::make_unique<Row>(participant, type);
 }
 
 base::unique_qptr<Ui::PopupMenu> AwardMembersListController::rowContextMenu(
@@ -313,7 +320,7 @@ SelectedChannelsListController::SelectedChannelsListController(
 void SelectedChannelsListController::setTopStatus(rpl::producer<QString> s) {
 	_statusLifetime = std::move(
 		s
-	) | rpl::start_with_next([=](const QString &t) {
+	) | rpl::on_next([=](const QString &t) {
 		if (delegate()->peerListFullRowsCount() > 0) {
 			delegate()->peerListRowAt(0)->setCustomStatus(t);
 		}

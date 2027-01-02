@@ -7,52 +7,46 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_todo_list.h"
 
+#include "api/api_todo_lists.h"
+#include "apiwrap.h"
 #include "base/unixtime.h"
+#include "calls/calls_instance.h"
 #include "core/application.h"
 #include "core/click_handler_types.h"
 #include "core/ui_integration.h" // TextContext
-#include "lang/lang_keys.h"
+#include "data/data_media_types.h"
+#include "data/data_poll.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_message.h"
+#include "history/view/history_view_text_helper.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_components.h"
-#include "history/view/history_view_message.h"
-#include "history/view/history_view_cursor_state.h"
-#include "calls/calls_instance.h"
-#include "ui/chat/message_bubble.h"
-#include "ui/chat/chat_style.h"
-#include "ui/text/text_options.h"
-#include "ui/text/text_utilities.h"
-#include "ui/text/format_values.h"
-#include "ui/effects/animations.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/effects/fireworks_animation.h"
-#include "ui/toast/toast.h"
-#include "ui/painter.h"
-#include "data/data_media_types.h"
-#include "data/data_poll.h"
-#include "data/data_user.h"
-#include "data/data_session.h"
-#include "base/unixtime.h"
-#include "base/timer.h"
+#include "lang/lang_keys.h"
 #include "main/main_session.h"
-#include "apiwrap.h"
-#include "api/api_todo_lists.h"
+#include "ui/chat/chat_style.h"
+#include "ui/chat/message_bubble.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/fireworks_animation.h"
+#include "ui/effects/ripple_animation.h"
+#include "ui/text/text_options.h"
+#include "ui/painter.h"
+#include "ui/power_saving.h"
+#include "ui/rect.h"
 #include "window/window_peer_menu.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_polls.h"
 #include "styles/style_widgets.h"
-#include "styles/style_window.h"
 
 namespace HistoryView {
 namespace {
 
-constexpr auto kShowRecentVotersCount = 3;
-constexpr auto kRotateSegments = 8;
-constexpr auto kRotateAmplitude = 3.;
-constexpr auto kScaleSegments = 2;
-constexpr auto kScaleAmplitude = 0.03;
-constexpr auto kLargestRadialDuration = 30 * crl::time(1000);
-constexpr auto kCriticalCloseDuration = 5 * crl::time(1000);
+[[nodiscard]] int CompletionStatusSkip() {
+	return st::msgPadding.bottom() + st::historyChecklistBottomTop;
+}
 
 } // namespace
 
@@ -60,6 +54,7 @@ struct TodoList::Task {
 	Task();
 
 	void fillData(
+		not_null<Element*> view,
 		not_null<TodoListData*> todolist,
 		const TodoListItem &original,
 		Ui::Text::MarkedContext context);
@@ -82,6 +77,7 @@ TodoList::Task::Task()
 }
 
 void TodoList::Task::fillData(
+		not_null<Element*> view,
 		not_null<TodoListData*> todolist,
 		const TodoListItem &original,
 		Ui::Text::MarkedContext context) {
@@ -96,6 +92,7 @@ void TodoList::Task::fillData(
 		original.text,
 		Ui::WebpageTextTitleOptions(),
 		context);
+	InitElementTextPart(view, text);
 }
 
 void TodoList::Task::setCompletedBy(PeerData *by) {
@@ -138,7 +135,7 @@ void TodoList::setupPreviousState(const std::vector<TodoTaskInfo> &info) {
 QSize TodoList::countOptimalSize() {
  	updateTexts();
 
-	const auto paddings = st::msgPadding.left() + st::msgPadding.right();
+	const auto paddings = rect::m::sum::h(_parent->bubblePadding());
 
 	auto maxWidth = st::msgFileMinWidth;
 	accumulate_max(maxWidth, paddings + _title.maxWidth());
@@ -159,25 +156,19 @@ QSize TodoList::countOptimalSize() {
 			+ st::historyChecklistTaskPadding.bottom();
 	}), 0);
 
-	const auto bottomButtonHeight = st::historyPollBottomButtonSkip;
-	auto minHeight = st::historyPollQuestionTop
+	const auto minHeight = countTopSkip()
 		+ _title.minHeight()
 		+ st::historyPollSubtitleSkip
 		+ st::msgDateFont->height
 		+ st::historyPollAnswersSkip
 		+ tasksHeight
-		+ st::historyPollTotalVotesSkip
-		+ bottomButtonHeight
-		+ st::msgDateFont->height
-		+ st::msgPadding.bottom();
-	if (!isBubbleTop()) {
-		minHeight -= st::msgFileTopMinus;
-	}
+		+ footerHeight();
 	return { maxWidth, minHeight };
 }
 
 bool TodoList::canComplete() const {
-	return (_parent->data()->out()
+	return (_parent->context() != Context::MediaEditor)
+		&& (_parent->data()->out()
 		|| _parent->history()->peer->isSelf()
 		|| _todolist->othersCanComplete())
 		&& _parent->data()->isRegular()
@@ -187,10 +178,7 @@ bool TodoList::canComplete() const {
 int TodoList::countTaskTop(
 		const Task &task,
 		int innerWidth) const {
-	auto tshift = st::historyPollQuestionTop;
-	if (!isBubbleTop()) {
-		tshift -= st::msgFileTopMinus;
-	}
+	auto tshift = countTopSkip();
 	tshift += _title.countHeight(innerWidth) + st::historyPollSubtitleSkip;
 	tshift += st::msgDateFont->height + st::historyPollAnswersSkip;
 	const auto i = ranges::find(
@@ -223,8 +211,7 @@ int TodoList::countTaskHeight(
 QSize TodoList::countCurrentSize(int newWidth) {
 	accumulate_min(newWidth, maxWidth());
 	const auto innerWidth = newWidth
-		- st::msgPadding.left()
-		- st::msgPadding.right();
+		- rect::m::sum::h(_parent->bubblePadding());
 
 	const auto tasksHeight = ranges::accumulate(ranges::views::all(
 		_tasks
@@ -232,20 +219,13 @@ QSize TodoList::countCurrentSize(int newWidth) {
 		return countTaskHeight(task, innerWidth);
 	}), 0);
 
-	const auto bottomButtonHeight = st::historyPollBottomButtonSkip;
-	auto newHeight = st::historyPollQuestionTop
+	const auto newHeight = countTopSkip()
 		+ _title.countHeight(innerWidth)
 		+ st::historyPollSubtitleSkip
 		+ st::msgDateFont->height
 		+ st::historyPollAnswersSkip
 		+ tasksHeight
-		+ st::historyPollTotalVotesSkip
-		+ bottomButtonHeight
-		+ st::msgDateFont->height
-		+ st::msgPadding.bottom();
-	if (!isBubbleTop()) {
-		newHeight -= st::msgFileTopMinus;
-	}
+		+ footerHeight();
 	return { newWidth, newHeight };
 }
 
@@ -268,14 +248,17 @@ void TodoList::updateTexts() {
 				.repaint = [=] { repaint(); },
 				.customEmojiLoopLimit = 2,
 			}));
+		InitElementTextPart(_parent, _title);
 	}
 	if (_flags != _todolist->flags() || _subtitle.isEmpty()) {
 		_flags = _todolist->flags();
 		_subtitle.setText(
 			st::msgDateTextStyle,
-			(_todolist->othersCanComplete()
-				? tr::lng_todo_title_group(tr::now)
-				: tr::lng_todo_title(tr::now)));
+			(!_todolist->othersCanComplete()
+				? tr::lng_todo_title(tr::now)
+				: _parent->data()->history()->peer->isUser()
+				? tr::lng_todo_title_user(tr::now)
+				: tr::lng_todo_title_group(tr::now)));
 	}
 	updateTasks(skipAnimations);
 }
@@ -297,7 +280,7 @@ void TodoList::updateTasks(bool skipAnimations) {
 		auto &&tasks = ranges::views::zip(_tasks, _todolist->items);
 		for (auto &&[task, original] : tasks) {
 			const auto wasDate = task.completionDate;
-			task.fillData(_todolist, original, context);
+			task.fillData(_parent, _todolist, original, context);
 			if (!skipAnimations && (!wasDate != !task.completionDate)) {
 				startToggleAnimation(task);
 				animated = true;
@@ -309,12 +292,13 @@ void TodoList::updateTasks(bool skipAnimations) {
 		}
 		return;
 	}
+	const auto has = hasHeavyPart();
 	_tasks = ranges::views::all(
 		_todolist->items
 	) | ranges::views::transform([&](const TodoListItem &item) {
 		auto result = Task();
 		result.id = item.id;
-		result.fillData(_todolist, item, context);
+		result.fillData(_parent, _todolist, item, context);
 		return result;
 	}) | ranges::to_vector;
 
@@ -323,14 +307,20 @@ void TodoList::updateTasks(bool skipAnimations) {
 	}
 
 	updateCompletionStatus();
+
+	if (has && !hasHeavyPart()) {
+		_parent->checkHeavyPart();
+	}
 }
 
 ClickHandlerPtr TodoList::createTaskClickHandler(
 		const Task &task) {
 	const auto id = task.id;
-	return std::make_shared<LambdaClickHandler>(crl::guard(this, [=] {
+	auto result = std::make_shared<LambdaClickHandler>(crl::guard(this, [=] {
 		toggleCompletion(id);
 	}));
+	result->setProperty(kTodoListItemIdProperty, id);
+	return result;
 }
 
 void TodoList::startToggleAnimation(Task &task) {
@@ -347,7 +337,7 @@ void TodoList::toggleCompletion(int id) {
 		return;
 	} else if (_parent->data()->Has<HistoryMessageForwarded>()) {
 		_parent->delegate()->elementShowTooltip(
-			tr::lng_todo_mark_forwarded(tr::now, Ui::Text::RichLangValue),
+			tr::lng_todo_mark_forwarded(tr::now, tr::rich),
 			[] {});
 		return;
 	} else if (!canComplete()) {
@@ -355,8 +345,8 @@ void TodoList::toggleCompletion(int id) {
 			tr::lng_todo_mark_restricted(
 				tr::now,
 				lt_user,
-				Ui::Text::Bold(_parent->data()->from()->shortName()),
-				Ui::Text::RichLangValue), [] {});
+				tr::bold(_parent->data()->from()->shortName()),
+				tr::rich), [] {});
 		return;
 	} else if (!_parent->history()->session().premium()) {
 		Window::PeerMenuTodoWantsPremium(Window::TodoWantsPremium::Mark);
@@ -369,11 +359,27 @@ void TodoList::toggleCompletion(int id) {
 	if (i == end(_tasks)) {
 		return;
 	}
+
 	const auto selected = (i->completionDate != 0);
 	i->completionDate = selected ? TimeId() : base::unixtime::now();
 	if (!selected) {
 		i->setCompletedBy(_parent->history()->session().user());
 	}
+
+	const auto parentMedia = _parent->data()->media();
+	const auto baseList = parentMedia ? parentMedia->todolist() : nullptr;
+	if (baseList) {
+		const auto j = ranges::find(baseList->items, id, &TodoListItem::id);
+		if (j != end(baseList->items)) {
+			j->completionDate = i->completionDate;
+			j->completedBy = selected ? nullptr : i->completedBy;
+			++baseList->version;
+			history()->owner().notifyTodoListUpdateDelayed(baseList);
+			updateCompletionStatus();
+		}
+		history()->owner().updateDependentMessages(_parent->data());
+	}
+
 	startToggleAnimation(*i);
 	repaint();
 
@@ -386,7 +392,8 @@ void TodoList::toggleCompletion(int id) {
 }
 
 void TodoList::maybeStartFireworks() {
-	if (!ranges::contains(_tasks, TimeId(), &Task::completionDate)) {
+	if (!ranges::contains(_tasks, TimeId(), &Task::completionDate)
+		&& !_fireworksAnimation) {
 		_fireworksAnimation = std::make_unique<Ui::FireworksAnimation>(
 			[=] { repaint(); });
 	}
@@ -417,24 +424,41 @@ void TodoList::updateCompletionStatus() {
 	_completionStatusLabel.setText(st::msgDateTextStyle, string);
 }
 
-void TodoList::draw(Painter &p, const PaintContext &context) const {
-	if (width() < st::msgPadding.left() + st::msgPadding.right() + 1) return;
+void TodoList::draw(QPainter &p, const PaintContext &context) const {
+	if (tooNarrowToPaint()) return;
 	auto paintw = width();
 
 	const auto stm = context.messageStyle();
-	const auto padding = st::msgPadding;
-	auto tshift = st::historyPollQuestionTop;
-	if (!isBubbleTop()) {
-		tshift -= st::msgFileTopMinus;
-	}
+	const auto &padding = _parent->bubblePadding();
+	auto tshift = countTopSkip();
 	paintw -= padding.left() + padding.right();
 
 	p.setPen(stm->historyTextFg);
-	_title.drawLeft(p, padding.left(), tshift, paintw, width(), style::al_left, 0, -1, context.selection);
+	_title.draw(p, {
+		.position = { padding.left(), tshift },
+		.availableWidth = paintw,
+		.palette = &stm->textPalette,
+		.spoiler = Ui::Text::DefaultSpoilerCache(),
+		.now = context.now,
+		.pausedEmoji = context.paused || On(PowerSaving::kEmojiChat),
+		.pausedSpoiler = context.paused || On(PowerSaving::kChatSpoiler),
+		.selection = context.selection,
+	});
 	tshift += _title.countHeight(paintw) + st::historyPollSubtitleSkip;
 
 	p.setPen(stm->msgDateFg);
-	_subtitle.drawLeftElided(p, padding.left(), tshift, paintw, width());
+	_subtitle.draw(
+		p,
+		{
+			.position = style::rtlpoint(
+				padding.left(),
+				tshift,
+				width() - paintw),
+			.availableWidth = paintw,
+			.palette = context.textPalette,
+			.paused = context.paused,
+			.elisionLines = 1,
+		});
 	tshift += st::msgDateFont->height + st::historyPollAnswersSkip;
 
 	auto heavy = false;
@@ -452,6 +476,7 @@ void TodoList::draw(Painter &p, const PaintContext &context) const {
 			paintw,
 			width(),
 			context);
+		appendTaskHighlight(task.id, tshift, height, context);
 		if (was) {
 			heavy = true;
 		} else if (!task.userpic.null()) {
@@ -466,18 +491,24 @@ void TodoList::draw(Painter &p, const PaintContext &context) const {
 }
 
 void TodoList::paintBottom(
-		Painter &p,
+		QPainter &p,
 		int left,
 		int top,
 		int paintw,
 		const PaintContext &context) const {
-	const auto stringtop = top
-		+ st::msgPadding.bottom()
-		+ st::historyPollBottomButtonTop;
+	const auto stringtop = top + CompletionStatusSkip();
 	const auto stm = context.messageStyle();
 
 	p.setPen(stm->msgDateFg);
-	_completionStatusLabel.draw(p, left, stringtop, paintw, style::al_top);
+	_completionStatusLabel.draw(
+		p,
+		{
+			.position = { left, stringtop },
+			.availableWidth = paintw,
+			.align = style::al_top,
+			.palette = context.textPalette,
+			.paused = context.paused,
+		});
 }
 
 void TodoList::radialAnimationCallback() const {
@@ -487,7 +518,7 @@ void TodoList::radialAnimationCallback() const {
 }
 
 int TodoList::paintTask(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
@@ -505,7 +536,7 @@ int TodoList::paintTask(
 		p.setOpacity(st::historyPollRippleOpacity);
 		task.ripple->paint(
 			p,
-			left - st::msgPadding.left(),
+			left - _parent->bubblePadding().left(),
 			top,
 			outerWidth,
 			&stm->msgWaveformInactive->c);
@@ -525,7 +556,15 @@ int TodoList::paintTask(
 		? st::historyChecklistCheckedTop
 		: st::historyChecklistTaskPadding.top();
 	p.setPen(stm->historyTextFg);
-	task.text.drawLeft(p, aleft, top, awidth, outerWidth);
+	task.text.draw(p, {
+		.position = { aleft, top },
+		.availableWidth = awidth,
+		.palette = &stm->textPalette,
+		.spoiler = Ui::Text::DefaultSpoilerCache(),
+		.now = context.now,
+		.pausedEmoji = context.paused || On(PowerSaving::kEmojiChat),
+		.pausedSpoiler = context.paused || On(PowerSaving::kChatSpoiler),
+	});
 	if (task.completionDate) {
 		const auto nameTop = top
 			+ height
@@ -533,13 +572,50 @@ int TodoList::paintTask(
 			+ st::historyChecklistCheckedTop
 			- st::normalFont->height;
 		p.setPen(stm->msgDateFg);
-		task.name.drawLeft(p, aleft, nameTop, awidth, outerWidth);
+		task.name.draw(
+			p,
+			{
+				.position = style::rtlpoint(
+					aleft,
+					nameTop,
+					outerWidth - awidth),
+				.availableWidth = awidth,
+				.palette = context.textPalette,
+				.paused = context.paused,
+			});
 	}
 	return height;
 }
 
+void TodoList::appendTaskHighlight(
+		int id,
+		int top,
+		int height,
+		const PaintContext &context) const {
+	if (context.highlight.todoItemId != id
+		|| context.highlight.collapsion <= 0.) {
+		return;
+	}
+	const auto to = context.highlightInterpolateTo;
+	const auto toProgress = (1. - context.highlight.collapsion);
+	if (toProgress >= 1.) {
+		context.highlightPathCache->addRect(to);
+	} else if (toProgress <= 0.) {
+		context.highlightPathCache->addRect(0, top, width(), height);
+	} else {
+		const auto lerp = [=](int from, int to) {
+			return from + (to - from) * toProgress;
+		};
+		context.highlightPathCache->addRect(
+			lerp(0, to.x()),
+			lerp(top, to.y()),
+			lerp(width(), to.width()),
+			lerp(height, to.height()));
+	}
+}
+
 void TodoList::paintRadio(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
@@ -548,7 +624,7 @@ void TodoList::paintRadio(
 
 	const auto stm = context.messageStyle();
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	const auto &radio = st::historyPollRadio;
 	const auto over = ClickHandler::showAsActive(task.handler);
 	const auto &regular = stm->msgDateFg;
@@ -614,7 +690,7 @@ void TodoList::paintRadio(
 		const auto paintContent = [&](QPainter &p) {
 			p.setPen(bgpen);
 			p.setBrush(Qt::NoBrush);
-			PainterHighQualityEnabler hq(p);
+			auto hq = PainterHighQualityEnabler(p);
 			p.drawEllipse(outline);
 		};
 		if (usesBubblePattern(context)) {
@@ -637,7 +713,7 @@ void TodoList::paintRadio(
 }
 
 void TodoList::paintStatus(
-		Painter &p,
+		QPainter &p,
 		const Task &task,
 		int left,
 		int top,
@@ -662,7 +738,7 @@ void TodoList::paintStatus(
 		p.setPen(Qt::NoPen);
 		p.setBrush(stm->msgFileBg);
 
-		PainterHighQualityEnabler hq(p);
+		auto hq = PainterHighQualityEnabler(p);
 		p.drawEllipse(style::centerrect(
 			rect,
 			QRect(0, 0, st::mediaUnreadSize, st::mediaUnreadSize)));
@@ -685,12 +761,9 @@ TextForMimeData TodoList::selectedText(TextSelection selection) const {
 
 TextState TodoList::textState(QPoint point, StateRequest request) const {
 	auto result = TextState(_parent);
-	const auto padding = st::msgPadding;
+	const auto &padding = _parent->bubblePadding();
 	auto paintw = width();
-	auto tshift = st::historyPollQuestionTop;
-	if (!isBubbleTop()) {
-		tshift -= st::msgFileTopMinus;
-	}
+	auto tshift = countTopSkip();
 	paintw -= padding.left() + padding.right();
 
 	const auto questionH = _title.countHeight(paintw);
@@ -741,7 +814,7 @@ TextState TodoList::textState(QPoint point, StateRequest request) const {
 }
 
 void TodoList::paintBubbleFireworks(
-		Painter &p,
+		QPainter &p,
 		const QRect &bubble,
 		crl::time ms) const {
 	if (!_fireworksAnimation || _fireworksAnimation->paint(p, bubble)) {
@@ -779,6 +852,17 @@ bool TodoList::hasHeavyPart() const {
 	return false;
 }
 
+void TodoList::hideSpoilers() {
+	if (_title.hasSpoilers()) {
+		_title.setSpoilerRevealed(false, anim::type::instant);
+	}
+	for (auto &task : _tasks) {
+		if (task.text.hasSpoilers()) {
+			task.text.setSpoilerRevealed(false, anim::type::instant);
+		}
+	}
+}
+
 std::vector<Media::TodoTaskInfo> TodoList::takeTasksInfo() {
 	if (_tasks.empty()) {
 		return {};
@@ -796,8 +880,7 @@ void TodoList::toggleRipple(Task &task, bool pressed) {
 	if (pressed) {
 		const auto outerWidth = width();
 		const auto innerWidth = outerWidth
-			- st::msgPadding.left()
-			- st::msgPadding.right();
+			- rect::m::sum::h(_parent->bubblePadding());
 		if (!task.ripple) {
 			auto mask = Ui::RippleAnimation::RectMask(QSize(
 				outerWidth,
@@ -814,16 +897,21 @@ void TodoList::toggleRipple(Task &task, bool pressed) {
 	}
 }
 
-int TodoList::bottomButtonHeight() const {
-	const auto skip = st::historyPollChoiceRight.height()
-		- st::historyPollFillingBottom
-		- st::historyPollFillingHeight
-		- (st::historyPollChoiceRight.height() - st::historyPollFillingHeight) / 2;
-	return st::historyPollTotalVotesSkip
-		- skip
-		+ st::historyPollBottomButtonSkip
+int TodoList::countTopSkip() const {
+	return _parent->bubbleless()
+		? 0
+		: isBubbleTop()
+		? st::historyPollQuestionTop
+		: (st::historyPollQuestionTop - st::msgFileTopMinus);
+}
+
+int TodoList::footerHeight() const {
+	const auto skip = _parent->bubbleless()
+		? CompletionStatusSkip()
+		: (st::historyPollTotalVotesSkip + st::historyPollBottomButtonSkip);
+	return skip
 		+ st::msgDateFont->height
-		+ st::msgPadding.bottom();
+		+ _parent->bubblePadding().bottom();
 }
 
 TodoList::~TodoList() {

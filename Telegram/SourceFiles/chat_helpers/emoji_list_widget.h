@@ -7,12 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/timer.h"
 #include "chat_helpers/compose/compose_features.h"
 #include "chat_helpers/tabbed_selector.h"
+#include "ui/effects/animations.h"
 #include "ui/widgets/tooltip.h"
 #include "ui/round_rect.h"
-#include "base/timer.h"
 
+#include <map>
+
+class QPainter;
 class StickerPremiumMark;
 
 namespace style {
@@ -58,9 +62,12 @@ struct RepaintRequest;
 
 namespace Window {
 class SessionController;
+class MediaPreviewWidget;
 } // namespace Window
 
 namespace ChatHelpers {
+
+struct GridRow;
 
 inline constexpr auto kEmojiSectionCount = 8;
 
@@ -80,7 +87,9 @@ enum class EmojiListMode {
 	UserpicBuilder,
 	BackgroundEmoji,
 	PeerTitle,
+	UnicodeOnly,
 	MessageEffects,
+	CustomOnly,
 };
 
 [[nodiscard]] std::vector<EmojiStatusId> DocumentListToRecent(
@@ -98,6 +107,9 @@ struct EmojiListDescriptor {
 	base::flat_set<DocumentId> freeEffects;
 	const style::EmojiPan *st = nullptr;
 	ComposeFeatures features;
+	QWidget *mediaPreviewParent = nullptr;
+	QMargins mediaPreviewMargins;
+	bool mediaPreviewPanelStyle = true;
 };
 
 class EmojiListWidget final
@@ -118,10 +130,16 @@ public:
 
 	void refreshRecent() override;
 	void clearSelection() override;
+	Ui::TabbedSearch *searchField() override {
+		return _search.get();
+	}
 	object_ptr<TabbedSelector::InnerFooter> createFooter() override;
 
 	void afterShown() override;
 	void beforeHiding() override;
+	[[nodiscard]] bool canConsumeHorizontalScroll(
+		QPoint position,
+		int delta) override;
 
 	void showSet(uint64 setId);
 	[[nodiscard]] uint64 currentSet(int yOffset) const;
@@ -135,6 +153,11 @@ public:
 
 	void refreshEmoji();
 
+	bool focusSearch();
+	[[nodiscard]] QRect moveKeyboardSelection(int key) override;
+	void activateKeyboardSelection() override;
+	void clearKeyboardSelection();
+
 	[[nodiscard]] rpl::producer<EmojiChosen> chosen() const;
 	[[nodiscard]] rpl::producer<FileChosen> customChosen() const;
 	[[nodiscard]] rpl::producer<> jumpedToPremium() const;
@@ -142,9 +165,16 @@ public:
 
 	void provideRecent(const std::vector<EmojiStatusId> &customRecentList);
 
+	void setMarkedCustomIds(base::flat_set<DocumentId> ids);
+	void setMarkedCustomPainter(
+		Fn<void(QPainter&, QRect, DocumentId)> painter);
+
+	void setSearchRightReserved(int value);
+	void refreshSearchColors();
+
 	void prepareExpanding();
 	void paintExpanding(
-		Painter &p,
+		QPainter &p,
 		QRect clip,
 		int finalBottom,
 		float64 geometryProgress,
@@ -165,6 +195,7 @@ protected:
 	void mousePressEvent(QMouseEvent *e) override;
 	void mouseReleaseEvent(QMouseEvent *e) override;
 	void mouseMoveEvent(QMouseEvent *e) override;
+	void wheelEvent(QWheelEvent *e) override;
 	void paintEvent(QPaintEvent *e) override;
 	void leaveEventHook(QEvent *e) override;
 	void leaveToChildEvent(QEvent *e, QWidget *child) override;
@@ -200,6 +231,7 @@ private:
 		DocumentData *thumbnailDocument = nullptr;
 		QString title;
 		std::vector<CustomOne> list;
+		mutable std::unique_ptr<Ui::Text::CustomEmoji> shortcutIcon;
 		mutable std::unique_ptr<Ui::RippleAnimation> ripple;
 		bool painted = false;
 		bool expanded = false;
@@ -247,11 +279,31 @@ private:
 			return !(*this == other);
 		}
 	};
+	struct OverSearchShortcut {
+		int index = 0;
+
+		inline bool operator==(OverSearchShortcut other) const {
+			return (index == other.index);
+		}
+		inline bool operator!=(OverSearchShortcut other) const {
+			return !(*this == other);
+		}
+	};
+	struct OverSearchBack {
+		inline bool operator==(OverSearchBack other) const {
+			return true;
+		}
+		inline bool operator!=(OverSearchBack other) const {
+			return !(*this == other);
+		}
+	};
 	using OverState = std::variant<
 		v::null_t,
 		OverEmoji,
 		OverSet,
-		OverButton>;
+		OverButton,
+		OverSearchShortcut,
+		OverSearchBack>;
 	struct ExpandingContext {
 		float64 progress = 0.;
 		int finalHeight = 0;
@@ -294,9 +346,54 @@ private:
 	void setupSearch();
 	[[nodiscard]] std::vector<EmojiPtr> collectPlainSearchResults();
 	void appendPremiumSearchResults();
+	void sendSearchRequest();
+	void sendSearchSetsRequest(const QString &query);
+	void requestSearchCloud(
+		const QString &query,
+		int offset,
+		bool fallbackToEmpty);
+	void cancelSearchRequest();
+	void toggleSearchLoading(bool loading);
+	void searchCloudResultsDone(
+		const QString &query,
+		int requestedOffset,
+		const MTPmessages_FoundStickers &result);
+	void loadMoreSearchCloud();
+	void checkPaginateSearchCloud(int visibleTop, int visibleBottom);
+	void searchSetsResultsDone(
+		const QString &query,
+		const MTPmessages_FoundStickerSets &result);
+	void showSearchResults();
+	void fillCloudSearchResults();
+	void refreshSearchShortcuts();
+	void fillLocalSearchShortcuts(const QString &query);
+	bool addSearchShortcut(not_null<Data::StickersSet*> set);
+	[[nodiscard]] std::vector<CustomOne> collectSearchSet(
+		not_null<Data::StickersSet*> set);
+	void fillSelectedSearchShortcut();
+	[[nodiscard]] bool searchShortcutsShown() const;
+	[[nodiscard]] bool searchShortcutSelected() const;
+	void startSearchSwapAnimation(Fn<void()> change, bool packToPack = false);
+	[[nodiscard]] int searchShortcutsHeight() const;
+	[[nodiscard]] int searchShortcutsTop() const;
+	[[nodiscard]] QRect searchBackRect() const;
+	[[nodiscard]] QRect searchShortcutRect(int index) const;
+	void refreshSearchShortcutsScroll(int newWidth);
+	void scrollSearchShortcutsTo(int value);
+	void paintSearchShortcuts(QPainter &p, QRect clip);
+	void paintSearchShortcutIcon(
+		QPainter &p,
+		const CustomSet &set,
+		QRect rect);
+	void toggleSearchShortcut(int index);
+	void backToSearchResults();
+	[[nodiscard]] CustomSet &searchSetBySection(int section);
+	[[nodiscard]] const CustomSet &searchSetBySection(int section) const;
 	void ensureLoaded(int section);
 	void updateSelected();
 	void setSelected(OverState newSelected);
+	void activateEmoji(OverEmoji over);
+	[[nodiscard]] std::vector<GridRow> keyboardRows() const;
 	void setPressed(OverState newPressed);
 
 	void fillRecentMenu(
@@ -307,7 +404,10 @@ private:
 		not_null<Ui::PopupMenu*> menu,
 		int section,
 		int index);
+	[[nodiscard]] base::unique_qptr<Ui::PopupMenu> fillSetContextMenu(
+		const CustomSet &set);
 
+	[[nodiscard]] bool customMarked(int section, int index) const;
 	[[nodiscard]] EmojiPtr lookupOverEmoji(const OverEmoji *over) const;
 	[[nodiscard]] ResolvedCustom lookupCustomEmoji(
 		const OverEmoji *over) const;
@@ -323,7 +423,7 @@ private:
 		Api::SendOptions options = Api::SendOptions());
 	void selectEmoji(EmojiChosen data);
 	void selectCustom(FileChosen data);
-	void paint(Painter &p, ExpandingContext context, QRect clip);
+	void paint(QPainter &p, ExpandingContext context, QRect clip);
 	void drawCollapsedBadge(QPainter &p, QPoint position, int count);
 	void drawRecent(
 		QPainter &p,
@@ -340,6 +440,12 @@ private:
 		const ExpandingContext &context,
 		QPoint position,
 		int set,
+		int index);
+	void drawSearchSetCustom(
+		QPainter &p,
+		const ExpandingContext &context,
+		QPoint position,
+		int section,
 		int index);
 	void validateEmojiPaintContext(const ExpandingContext &context);
 	[[nodiscard]] bool hasColorButton(int index) const;
@@ -368,8 +474,9 @@ private:
 		const SectionInfo &info,
 		bool selected,
 		QRect clip) const;
-	void paintEmptySearchResults(Painter &p);
+	void paintEmptySearchResults(QPainter &p);
 
+	void displaySet(not_null<DocumentData*> document);
 	void displaySet(uint64 setId);
 	void removeSet(uint64 setId);
 	void removeMegagroupSet(bool locally);
@@ -378,6 +485,8 @@ private:
 	[[nodiscard]] std::unique_ptr<Ui::RippleAnimation> createButtonRipple(
 		int section);
 	[[nodiscard]] QPoint buttonRippleTopLeft(int section) const;
+	[[nodiscard]] std::unique_ptr<Ui::RippleAnimation>
+	createSearchShortcutRipple(int index);
 	[[nodiscard]] PowerSaving::Flag powerSavingFlag() const;
 
 	void repaintCustom(uint64 setId);
@@ -387,7 +496,8 @@ private:
 	[[nodiscard]] not_null<Ui::Text::CustomEmoji*> resolveCustomEmoji(
 		EmojiStatusId id,
 		not_null<DocumentData*> document,
-		uint64 setId);
+		uint64 setId,
+		bool search = false);
 	[[nodiscard]] Ui::Text::CustomEmoji *resolveCustomRecent(
 		Core::RecentEmojiId customId);
 	[[nodiscard]] not_null<Ui::Text::CustomEmoji*> resolveCustomRecent(
@@ -395,17 +505,24 @@ private:
 	[[nodiscard]] not_null<Ui::Text::CustomEmoji*> resolveCustomRecent(
 		EmojiStatusId id);
 	[[nodiscard]] Fn<void()> repaintCallback(
+		EmojiStatusId id,
 		DocumentId documentId,
 		uint64 setId);
 
 	void showPreview();
+	bool showPreviewFor(not_null<DocumentData*> document);
+	void ensureMediaPreview();
 
 	void applyNextSearchQuery();
 
 	const std::shared_ptr<Show> _show;
 	const ComposeFeatures _features;
 	const bool _onlyUnicodeEmoji;
+	const bool _focusUnicodeSearch;
 	Mode _mode = Mode::Full;
+	QWidget *_mediaPreviewParent = nullptr;
+	QMargins _mediaPreviewMargins;
+	bool _mediaPreviewPanelStyle = true;
 	std::unique_ptr<Ui::TabbedSearch> _search;
 	MTP::Sender _api;
 	const int _staticCount = 0;
@@ -431,7 +548,7 @@ private:
 	QVector<EmojiPtr> _emoji[kEmojiSectionCount];
 	std::vector<CustomSet> _custom;
 	base::flat_set<DocumentId> _restrictedCustomList;
-	base::flat_map<EmojiStatusId, CustomEmojiInstance> _customEmoji;
+	std::map<EmojiStatusId, CustomEmojiInstance> _customEmoji;
 	base::flat_map<
 		DocumentId,
 		std::unique_ptr<Ui::Text::CustomEmoji>> _customRecent;
@@ -439,6 +556,10 @@ private:
 	int _customSingleSize = 0;
 	bool _allowWithoutPremium = false;
 	Ui::RoundRect _overBg;
+	Ui::RoundRect _markedBg;
+	Ui::RoundRect _keyboardBg;
+	base::flat_set<DocumentId> _markedCustomIds;
+	Fn<void(QPainter&, QRect, DocumentId)> _markedCustomPainter;
 	QImage _searchExpandCache;
 
 	std::unique_ptr<StickerPremiumMark> _premiumMark;
@@ -450,11 +571,35 @@ private:
 	rpl::event_stream<std::vector<QString>> _searchQueries;
 	std::vector<QString> _nextSearchQuery;
 	std::vector<QString> _searchQuery;
+	QString _searchQueryText;
 	base::flat_set<EmojiPtr> _searchEmoji;
 	base::flat_set<EmojiPtr> _searchEmojiPrevious;
 	base::flat_set<DocumentId> _searchCustomIds;
 	std::vector<RecentOne> _searchResults;
 	bool _searchMode = false;
+	std::map<QString, std::vector<DocumentId>> _searchCloudCache;
+	std::map<QString, int> _searchCloudNextOffset;
+	std::map<QString, std::vector<uint64>> _searchSetsCache;
+	std::vector<CustomSet> _searchSets;
+	std::vector<CustomSet> _searchShortcutSets;
+	QString _searchRequestQuery;
+	QString _searchNextRequestQuery;
+	QString _searchEmoticon;
+	uint64 _searchSelectedSetId = 0;
+	int _searchShortcutsScroll = 0;
+	int _searchShortcutsScrollMax = 0;
+	int _searchShortcutsDragStart = 0;
+	QPoint _searchShortcutsMouseDown;
+	bool _searchShortcutsDragging = false;
+	Ui::Animations::Simple _searchSwapAnimation;
+	QPixmap _searchSwapBefore;
+	QPixmap _searchSwapAfter;
+	int _searchSwapTop = 0;
+	bool _searchSwapReverse = false;
+	bool _searchSwapPartial = false;
+	mtpRequestId _searchCloudRequestId = 0;
+	mtpRequestId _searchSetsRequestId = 0;
+	bool _searchLoading = false;
 
 	int _rowsTop = 0;
 	int _rowsLeft = 0;
@@ -474,10 +619,14 @@ private:
 	OverState _pickerSelected;
 	QPoint _lastMousePos;
 
+	base::Timer _searchRequestTimer;
 	object_ptr<EmojiColorPicker> _picker;
 	base::Timer _showPickerTimer;
 	base::Timer _previewTimer;
 	bool _previewShown = false;
+
+
+	base::unique_qptr<Window::MediaPreviewWidget> _mediaPreview;
 
 	rpl::event_stream<EmojiChosen> _chosen;
 	rpl::event_stream<FileChosen> _customChosen;

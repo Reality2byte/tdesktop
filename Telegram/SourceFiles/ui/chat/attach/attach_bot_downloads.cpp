@@ -8,14 +8,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/chat/attach/attach_bot_downloads.h"
 
 #include "lang/lang_keys.h"
-#include "ui/widgets/menu/menu_item_base.h"
-#include "ui/widgets/labels.h"
-#include "ui/widgets/popup_menu.h"
 #include "ui/effects/ripple_animation.h"
 #include "ui/text/format_values.h"
 #include "ui/text/text_utilities.h"
-#include "ui/painter.h"
+#include "ui/widgets/menu/menu_item_base.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/popup_menu.h"
+
 #include "styles/style_chat.h"
+
+#include <QtGui/QPainter>
 
 namespace Ui::BotWebView {
 namespace {
@@ -23,12 +25,11 @@ namespace {
 class Action final : public Menu::ItemBase {
 public:
 	Action(
-		not_null<RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const DownloadsEntry &entry,
 		Fn<void(DownloadsAction)> callback);
 
 	bool isEnabled() const override;
-	not_null<QAction*> action() const override { return _dummyAction; }
 	void handleKeyPress(not_null<QKeyEvent*> e) override;
 
 	void refresh(const DownloadsEntry &entry);
@@ -43,9 +44,8 @@ private:
 	int contentHeight() const override { return _height; }
 
 	void prepare();
-	void paint(Painter &p);
+	void paint(QPainter &p);
 
-	const not_null<QAction*> _dummyAction;
 	const style::Menu &_st = st::defaultMenu;
 
 	DownloadsEntry _entry;
@@ -54,14 +54,14 @@ private:
 	IconButton _cancel;
 	int _textWidth = 0;
 	const int _height;
+
 };
 
 Action::Action(
-	not_null<RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const DownloadsEntry &entry,
 	Fn<void(DownloadsAction)> callback)
 : ItemBase(parent, st::defaultMenu)
-, _dummyAction(new QAction(parent))
 , _progress(this, st::botDownloadProgress)
 , _cancel(this, st::botDownloadCancel)
 , _height(st::ttlItemPadding.top()
@@ -69,8 +69,8 @@ Action::Action(
 	+ st::ttlItemTimerFont->height
 	+ st::ttlItemPadding.bottom()) {
 	setAcceptBoth(true);
-	initResizeHook(parent->sizeValue());
-	setClickedCallback([=] {
+	fitToMenuWidth();
+	setActionTriggered([=] {
 		if (isEnabled()) {
 			callback(DownloadsAction::Open);
 		}
@@ -80,12 +80,12 @@ Action::Action(
 	});
 
 	paintRequest(
-	) | rpl::start_with_next([=] {
-		Painter p(this);
+	) | rpl::on_next([=] {
+		auto p = QPainter(this);
 		paint(p);
 	}, lifetime());
 
-	widthValue() | rpl::start_with_next([=](int width) {
+	widthValue() | rpl::on_next([=](int width) {
 		_progress.moveToLeft(
 			_st.itemPadding.left(),
 			st::ttlItemPadding.top() + _st.itemStyle.font->height,
@@ -106,7 +106,7 @@ Action::Action(
 	refresh(entry);
 }
 
-void Action::paint(Painter &p) {
+void Action::paint(QPainter &p) {
 	const auto selected = isSelected();
 	if (selected && _st.itemBgOver->c.alpha() < 255) {
 		p.fillRect(0, 0, width(), _height, _st.itemBg);
@@ -146,7 +146,7 @@ void Action::prepare() {
 		lt_total,
 		"0000",
 		lt_mb,
-		"MB"));
+		tr::lng_size_megabytes(tr::now)));
 	const auto maxStartingWidth = countWidth(
 		tr::lng_bot_download_starting(tr::now));
 	const auto maxFailedWidth = countWidth(tr::lng_bot_download_failed(
@@ -197,12 +197,12 @@ void Action::refresh(const DownloadsEntry &entry) {
 			? TextWithEntities{
 				FormatProgressText(entry.ready, entry.total),
 			}
-			: tr::lng_bot_download_starting(tr::now, Text::WithEntities))
+			: tr::lng_bot_download_starting(tr::now, tr::marked))
 		: tr::lng_bot_download_failed(
 			tr::now,
 			lt_retry,
 			Text::Link(tr::lng_bot_download_retry(tr::now)),
-			Text::WithEntities);
+			tr::marked);
 	_progress.setMarkedText(progressText);
 
 	const auto enabled = isEnabled();
@@ -230,7 +230,7 @@ FnMut<void(not_null<PopupMenu*>)> FillAttachBotDownloadsSubmenu(
 		const auto state = menu->lifetime().make_state<State>();
 		std::move(
 			moved
-		) | rpl::start_with_next([=](
+		) | rpl::on_next([=](
 			const std::vector<DownloadsEntry> &entries) {
 			auto found = base::flat_set<uint32>();
 			for (const auto &entry : entries | ranges::views::reverse) {
@@ -243,7 +243,7 @@ FnMut<void(not_null<PopupMenu*>)> FillAttachBotDownloadsSubmenu(
 					i->action->refresh(entry);
 				} else {
 					auto action = base::make_unique_q<Action>(
-						menu,
+						menu->menu(),
 						entry,
 						[=](DownloadsAction type) { callback(id, type); });
 					state->rows.push_back({

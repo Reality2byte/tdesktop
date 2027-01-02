@@ -7,14 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/channel_statistics/earn/earn_format.h"
 
-namespace Info::ChannelEarn {
+#include "lang/lang_tag.h"
 
-using EarnInt = Data::EarnInt;
+#include <QtCore/QLocale>
+
+namespace Info::ChannelEarn {
+namespace {
 
 constexpr auto kMinorPartLength = 9;
 constexpr auto kMaxChoppedZero = kMinorPartLength - 2;
 constexpr auto kZero = QChar('0');
-constexpr auto kDot = QChar('.');
+
+using EarnInt = Data::EarnInt;
+
+} // namespace
 
 QString MajorPart(EarnInt value) {
 	const auto string = QString::number(value);
@@ -28,13 +34,15 @@ QString MajorPart(CreditsAmount value) {
 
 QString MinorPart(EarnInt value) {
 	if (!value) {
-		return QString(kDot) + kZero + kZero;
+		return Lang::DecimalPoint() + kZero + kZero;
 	}
 	const auto string = QString::number(value);
 	const auto diff = int(string.size()) - kMinorPartLength;
 	const auto result = (diff < 0)
-		? kDot + u"%1"_q.arg(0, std::abs(diff), 10, kZero) + string
-		: kDot + string.mid(diff);
+		? (Lang::DecimalPoint()
+			+ u"%1"_q.arg(0, std::abs(diff), 10, kZero)
+			+ string)
+		: (Lang::DecimalPoint() + string.mid(diff));
 	const auto begin = (result.constData());
 	const auto end = (begin + result.size());
 	auto ch = end - 1;
@@ -51,7 +59,10 @@ QString MinorPart(EarnInt value) {
 }
 
 QString MinorPart(CreditsAmount value) {
-	return QString::number(value.value(), 'f', 2).right(3);
+	const auto fractional = int(value.abs().nano() / (kOneStarInNano / 100));
+	return Lang::DecimalPoint()
+		+ QChar('0' + fractional / 10)
+		+ QChar('0' + fractional % 10);
 }
 
 QString ToUsd(
@@ -69,7 +80,7 @@ QString ToUsd(
 
 	return QString(kApproximately)
 		+ QChar('$')
-		+ QString::number(
+		+ QLocale().toString(
 			value.value() * rate,
 			'f',
 			afterFloat ? afterFloat : 2);

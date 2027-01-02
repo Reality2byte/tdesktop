@@ -7,14 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_search_controller.h"
 
-#include "main/main_session.h"
-#include "data/data_session.h"
-#include "data/data_messages.h"
+#include "apiwrap.h"
 #include "data/data_channel.h"
 #include "data/data_histories.h"
+#include "data/data_messages.h"
+#include "data/data_session.h"
 #include "history/history.h"
 #include "history/history_item.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
 
 namespace Api {
 namespace {
@@ -23,6 +23,43 @@ constexpr auto kSharedMediaLimit = 100;
 constexpr auto kFirstSharedMediaLimit = 0;
 constexpr auto kHistoryLimit = 50;
 constexpr auto kDefaultSearchTimeoutMs = crl::time(200);
+
+struct HistoryWindow {
+	int offsetId = 0;
+	int addOffset = 0;
+	int limit = 0;
+};
+
+[[nodiscard]] HistoryWindow PrepareHistoryWindow(
+		MsgId messageId,
+		Data::LoadDirection direction) {
+	const auto limit = kHistoryLimit;
+	const auto offsetId = [&] {
+		switch (direction) {
+		case Data::LoadDirection::Before:
+		case Data::LoadDirection::Around: return messageId;
+		case Data::LoadDirection::After: return messageId + 1;
+		}
+		Unexpected("Direction in PrepareSearchRequest");
+	}();
+	const auto addOffset = [&] {
+		switch (direction) {
+		case Data::LoadDirection::Before: return 0;
+		case Data::LoadDirection::Around: return -limit / 2;
+		case Data::LoadDirection::After: return -limit;
+		}
+		Unexpected("Direction in PrepareSearchRequest");
+	}();
+	const auto mtpOffsetId = int(std::clamp(
+		offsetId.bare,
+		int64(0),
+		int64(0x3FFFFFFF)));
+	return {
+		.offsetId = mtpOffsetId,
+		.addOffset = addOffset,
+		.limit = limit,
+	};
+}
 
 } // namespace
 
@@ -53,6 +90,8 @@ MTPMessagesFilter PrepareSearchFilter(Storage::SharedMediaType type) {
 		return MTP_inputMessagesFilterChatPhotos();
 	case Type::Pinned:
 		return MTP_inputMessagesFilterPinned();
+	case Type::Poll:
+		return MTP_inputMessagesFilterPoll();
 	}
 	return MTP_inputMessagesFilterEmpty();
 }
@@ -77,13 +116,14 @@ std::optional<GlobalMediaRequest> PrepareGlobalMediaRequest(
 	return MTPmessages_SearchGlobal(
 		MTP_flags(MTPmessages_SearchGlobal::Flag::f_folder_id), // No archive
 		MTP_int(folderId),
+		MTPInputChannel(),
 		MTP_string(query),
 		filter,
 		MTP_int(minDate),
 		MTP_int(maxDate),
 		MTP_int(offsetRate),
 		(offsetPosition.fullId.peer
-			? session->data().peer(PeerId(offsetPosition.fullId.peer))->input
+			? session->data().peer(PeerId(offsetPosition.fullId.peer))->input()
 			: MTP_inputPeerEmpty()),
 		MTP_int(offsetPosition.fullId.msg),
 		MTP_int(limit));
@@ -91,7 +131,8 @@ std::optional<GlobalMediaRequest> PrepareGlobalMediaRequest(
 
 GlobalMediaResult ParseGlobalMediaResult(
 		not_null<Main::Session*> session,
-		const MTPmessages_Messages &data) {
+		const MTPmessages_Messages &data,
+		bool onlyForwardable) {
 	auto result = GlobalMediaResult();
 
 	auto messages = (const QVector<MTPMessage>*)nullptr;
@@ -123,7 +164,12 @@ GlobalMediaResult ParseGlobalMediaResult(
 			MessageFlags(),
 			addType);
 		if (item) {
-			result.messageIds.push_back(item->position());
+			result.offsetPosition = item->position();
+			if (onlyForwardable && !item->allowsForward()) {
+				++result.filteredCount;
+			} else {
+				result.messageIds.push_back(item->position());
+			}
 		}
 	}
 	return result;
@@ -138,7 +184,11 @@ std::optional<SearchRequest> PrepareSearchRequest(
 		MsgId messageId,
 		Data::LoadDirection direction) {
 	const auto filter = PrepareSearchFilter(type);
-	if (query.isEmpty() && filter.type() == mtpc_inputMessagesFilterEmpty) {
+	if (peer->isSecretChat()
+		|| (query.isEmpty()
+			&& filter.type() == mtpc_inputMessagesFilterEmpty)) {
+		return std::nullopt;
+	} else if (topicRootId && type == Storage::SharedMediaType::ChatPhoto) {
 		return std::nullopt;
 	}
 
@@ -171,11 +221,11 @@ std::optional<SearchRequest> PrepareSearchRequest(
 	return MTPmessages_Search(
 		MTP_flags((topicRootId ? Flag::f_top_msg_id : Flag(0))
 			| (monoforumPeerId ? Flag::f_saved_peer_id : Flag(0))),
-		peer->input,
+		peer->input(),
 		MTP_string(query),
 		MTP_inputPeerEmpty(),
 		(monoforumPeerId
-			? peer->owner().peer(monoforumPeerId)->input
+			? peer->owner().peer(monoforumPeerId)->input()
 			: MTPInputPeer()),
 		MTPVector<MTPReaction>(), // saved_reaction
 		MTP_int(topicRootId),
@@ -205,6 +255,7 @@ SearchResult ParseSearchResult(
 			auto &d = data.c_messages_messages();
 			peer->owner().processUsers(d.vusers());
 			peer->owner().processChats(d.vchats());
+			peer->processTopics(d.vtopics());
 			result.fullCount = d.vmessages().v.size();
 			return &d.vmessages().v;
 		} break;
@@ -213,21 +264,22 @@ SearchResult ParseSearchResult(
 			auto &d = data.c_messages_messagesSlice();
 			peer->owner().processUsers(d.vusers());
 			peer->owner().processChats(d.vchats());
+			peer->processTopics(d.vtopics());
 			result.fullCount = d.vcount().v;
 			return &d.vmessages().v;
 		} break;
 
 		case mtpc_messages_channelMessages: {
 			const auto &d = data.c_messages_channelMessages();
+			peer->owner().processUsers(d.vusers());
+			peer->owner().processChats(d.vchats());
 			if (const auto channel = peer->asChannel()) {
 				channel->ptsReceived(d.vpts().v);
-				channel->processTopics(d.vtopics());
 			} else {
 				LOG(("API Error: received messages.channelMessages when "
 					"no channel was passed! (ParseSearchResult)"));
 			}
-			peer->owner().processUsers(d.vusers());
-			peer->owner().processChats(d.vchats());
+			peer->processTopics(d.vtopics());
 			result.fullCount = d.vcount().v;
 			return &d.vmessages().v;
 		} break;
@@ -282,38 +334,18 @@ HistoryRequest PrepareHistoryRequest(
 		not_null<PeerData*> peer,
 		MsgId messageId,
 		Data::LoadDirection direction) {
+	const auto window = PrepareHistoryWindow(messageId, direction);
 	const auto minId = 0;
 	const auto maxId = 0;
-	const auto limit = kHistoryLimit;
-	const auto offsetId = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before:
-		case Data::LoadDirection::Around: return messageId;
-		case Data::LoadDirection::After: return messageId + 1;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
-	const auto addOffset = [&] {
-		switch (direction) {
-		case Data::LoadDirection::Before: return 0;
-		case Data::LoadDirection::Around: return -limit / 2;
-		case Data::LoadDirection::After: return -limit;
-		}
-		Unexpected("Direction in PrepareSearchRequest");
-	}();
 	const auto hash = uint64(0);
 	const auto offsetDate = int32(0);
 
-	const auto mtpOffsetId = int(std::clamp(
-		offsetId.bare,
-		int64(0),
-		int64(0x3FFFFFFF)));
 	return MTPmessages_GetHistory(
-		peer->input,
-		MTP_int(mtpOffsetId),
+		peer->input(),
+		MTP_int(window.offsetId),
 		MTP_int(offsetDate),
-		MTP_int(addOffset),
-		MTP_int(limit),
+		MTP_int(window.addOffset),
+		MTP_int(window.limit),
 		MTP_int(maxId),
 		MTP_int(minId),
 		MTP_long(hash));
@@ -330,6 +362,31 @@ HistoryResult ParseHistoryResult(
 		messageId,
 		direction,
 		data);
+}
+
+std::optional<MsgRange> HistoryRequestCoverage(
+		MsgId messageId,
+		Data::LoadDirection direction,
+		const std::vector<MsgId> &answered) {
+	const auto window = PrepareHistoryWindow(messageId, direction);
+	const auto pivot = MsgId(window.offsetId);
+	const auto newerHalf = -window.addOffset;
+	const auto olderHalf = window.limit + window.addOffset;
+	if (pivot <= 0 || newerHalf <= 0 || olderHalf <= 0) {
+		return std::nullopt;
+	}
+	auto newer = std::vector<MsgId>();
+	auto older = std::vector<MsgId>();
+	for (const auto id : answered) {
+		((id >= pivot) ? newer : older).push_back(id);
+	}
+	const auto till = (int(newer.size()) < newerHalf)
+		? ServerMaxMsgId
+		: ranges::max(newer);
+	const auto from = (int(older.size()) < olderHalf)
+		? MsgId(0)
+		: ranges::min(older);
+	return MsgRange{ from, till };
 }
 
 SearchController::CacheEntry::CacheEntry(
@@ -432,7 +489,7 @@ rpl::producer<SparseIdsSlice> SearchController::simpleIdsSlice(
 			limitBefore,
 			limitAfter);
 		builder->insufficientAround(
-		) | rpl::start_with_next([=](
+		) | rpl::on_next([=](
 				const SparseIdsSliceBuilder::AroundData &data) {
 			requestMore(data, query, listData);
 		}, lifetime);
@@ -444,7 +501,7 @@ rpl::producer<SparseIdsSlice> SearchController::simpleIdsSlice(
 		listData->list.sliceUpdated(
 		) | rpl::filter([=](const SliceUpdate &update) {
 			return builder->applyUpdate(update);
-		}) | rpl::start_with_next(pushNextSnapshot, lifetime);
+		}) | rpl::on_next(pushNextSnapshot, lifetime);
 
 		_session->data().itemRemoved(
 		) | rpl::filter([=](not_null<const HistoryItem*> item) {
@@ -454,14 +511,14 @@ rpl::producer<SparseIdsSlice> SearchController::simpleIdsSlice(
 					|| item->sublistPeerId() == monoforumPeerId);
 		}) | rpl::filter([=](not_null<const HistoryItem*> item) {
 			return builder->removeOne(item->id);
-		}) | rpl::start_with_next(pushNextSnapshot, lifetime);
+		}) | rpl::on_next(pushNextSnapshot, lifetime);
 
 		_session->data().historyCleared(
 		) | rpl::filter([=](not_null<const History*> history) {
 			return (history->peer->id == peerId);
 		}) | rpl::filter([=] {
 			return builder->removeAll();
-		}) | rpl::start_with_next(pushNextSnapshot, lifetime);
+		}) | rpl::on_next(pushNextSnapshot, lifetime);
 
 		using Result = Storage::SparseIdsListResult;
 		listData->list.query(Storage::SparseIdsListQuery(
@@ -470,7 +527,7 @@ rpl::producer<SparseIdsSlice> SearchController::simpleIdsSlice(
 			limitAfter
 		)) | rpl::filter([=](const Result &result) {
 			return builder->applyInitial(result);
-		}) | rpl::start_with_next_done(
+		}) | rpl::on_next_done(
 			pushNextSnapshot,
 			[=] { builder->checkInsufficient(); },
 			lifetime);

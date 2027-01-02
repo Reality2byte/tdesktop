@@ -7,10 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/view/media_view_pip_raster.h"
 
+#include "ui/cached_round_corners.h"
 #include "ui/image/image_prepare.h"
 #include "ui/widgets/shadow.h"
 #include "ui/painter.h"
-#include "styles/style_calls.h" // st::callShadow.
 
 namespace Media::View {
 namespace {
@@ -69,7 +69,7 @@ Pip::RendererSW::RendererSW(not_null<Pip*> owner)
 }
 
 void Pip::RendererSW::paintFallback(
-		Painter &&p,
+		QPainter &p,
 		const QRegion &clip,
 		Ui::GL::Backend backend) {
 	_p = &p;
@@ -139,7 +139,8 @@ Pip::FrameRequest Pip::RendererSW::frameRequest(
 	auto result = FrameRequest();
 	result.outer = geometry.inner.size() * style::DevicePixelRatio();
 	result.resize = result.outer;
-	result.rounding = CornersMaskRef(CornersMask(ImageRoundRadius::Large));
+	result.rounding = CornersMaskRef(
+		Ui::CachedCornersMasks(st::roundRadiusLarge));
 	if (geometry.attached & (RectPart::Top | RectPart::Left)) {
 		result.rounding.p[kTopLeft] = nullptr;
 	}
@@ -183,7 +184,11 @@ void Pip::RendererSW::paintTransformedImage(
 	const auto rect = geometry.inner;
 	const auto rotation = geometry.rotation;
 	if (geometry.useTransparency) {
-		Ui::Shadow::paint(*_p, rect, geometry.outer.width(), st::callShadow);
+		Ui::Shadow::paint(
+			*_p,
+			rect,
+			geometry.outer.width(),
+			PipShadow());
 	}
 
 	if (UsePainterRotation(rotation)) {
@@ -191,7 +196,7 @@ void Pip::RendererSW::paintTransformedImage(
 			_p->save();
 			_p->rotate(rotation);
 		}
-		PainterHighQualityEnabler hq(*_p);
+		auto hq = PainterHighQualityEnabler(*_p);
 		_p->drawImage(RotatedRect(rect, rotation), image);
 		if (rotation) {
 			_p->restore();

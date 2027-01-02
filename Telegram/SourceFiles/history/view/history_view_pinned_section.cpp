@@ -7,62 +7,85 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/history_view_pinned_section.h"
 
+#include "api/api_messages_search.h"
+#include "apiwrap.h"
+#include "core/application.h"
+#include "core/shortcuts.h"
+#include "data/data_changes.h"
+#include "data/data_channel.h"
+#include "data/data_chat.h"
+#include "data/data_chat_participant_status.h"
+#include "data/data_forum.h"
+#include "data/data_forum_topic.h"
+#include "data/data_peer_values.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
+#include "data/data_shared_media.h"
+#include "data/data_sparse_ids.h"
+#include "data/data_user.h"
+#include "history/view/controls/history_view_compose_search.h"
+#include "history/view/history_view_chat_section.h"
+#include "history/view/history_view_list_widget.h"
 #include "history/view/history_view_top_bar_widget.h"
 #include "history/view/history_view_translate_bar.h"
-#include "history/view/history_view_list_widget.h"
 #include "history/history.h"
-#include "history/history_item_components.h"
 #include "history/history_item.h"
+#include "history/history_item_components.h"
 #include "history/history_view_swipe_back_session.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/buttons.h"
-#include "ui/layers/generic_box.h"
-#include "ui/item_text_options.h"
-#include "ui/chat/chat_style.h"
-#include "ui/toast/toast.h"
-#include "ui/text/format_values.h"
-#include "ui/text/text_utilities.h"
-#include "ui/ui_utility.h"
-#include "base/timer_rpl.h"
-#include "apiwrap.h"
-#include "window/window_adaptive.h"
-#include "window/window_session_controller.h"
-#include "window/window_peer_menu.h"
-#include "base/event_filter.h"
-#include "base/call_delayed.h"
-#include "base/qt/qt_key_modifiers.h"
-#include "core/file_utilities.h"
-#include "main/main_session.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
-#include "data/data_chat.h"
-#include "data/data_channel.h"
-#include "data/data_changes.h"
-#include "data/data_sparse_ids.h"
-#include "data/data_shared_media.h"
-#include "data/data_peer_values.h"
-#include "storage/storage_account.h"
-#include "platform/platform_specific.h"
 #include "lang/lang_keys.h"
+#include "main/main_session.h"
+#include "storage/storage_account.h"
+#include "ui/chat/chat_style.h"
+#include "ui/text/text_utilities.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/elastic_scroll.h"
+#include "ui/widgets/shadow.h"
+#include "ui/item_text_options.h"
+#include "ui/ui_utility.h"
+#include "window/window_adaptive.h"
+#include "window/window_controller.h"
+#include "window/window_peer_menu.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_window.h"
-#include "styles/style_info.h"
-#include "styles/style_boxes.h"
 
+#include <QtGui/QPainter>
 #include <QtCore/QMimeData>
 
 namespace HistoryView {
+
+struct PinnedThreadLifetime {
+	Data::Thread *thread = nullptr;
+	not_null<History*> history;
+	base::weak_qptr<PinnedWidget> widget;
+	base::weak_ptr<Window::Controller> rootedWindow;
+	rpl::lifetime lifetime;
+};
+
 namespace {
+
+[[nodiscard]] bool ThreadIsDying(not_null<Data::Thread*> thread) {
+	if (const auto topic = thread->asTopic()) {
+		const auto forum = topic->forum();
+		return (forum->peer()->forum() != forum)
+			|| forum->topicDeleted(topic->rootId());
+	} else if (const auto sublist = thread->asSublist()) {
+		const auto chat = sublist->parentChat();
+		return chat && (chat->monoforum() != sublist->parent());
+	}
+	return false;
+}
 
 } // namespace
 
 PinnedMemento::PinnedMemento(
 	not_null<Data::Thread*> thread,
-	UniversalMsgId highlightId)
+	UniversalMsgId highlightId,
+	std::shared_ptr<PinnedThreadLifetime> threadLifetime)
 : _thread(thread)
+, _threadLifetime(std::move(threadLifetime))
 , _highlightId(highlightId) {
 	_list.setAroundPosition({
 		.fullId = FullMsgId(_thread->peer()->id, highlightId),
@@ -78,28 +101,50 @@ object_ptr<Window::SectionWidget> PinnedMemento::createWidget(
 	if (column == Window::Column::Third) {
 		return nullptr;
 	}
+	const auto replacement = expired()
+		? _threadLifetime->history.get()
+		: ThreadIsDying(_thread)
+		? _thread->owningHistory().get()
+		: nullptr;
+	if (replacement) {
+		auto memento = ChatMemento(ChatViewId{ .history = replacement });
+		return memento.createWidget(parent, controller, column, geometry);
+	}
 	auto result = object_ptr<PinnedWidget>(
 		parent,
 		controller,
-		_thread);
+		_thread,
+		_threadLifetime);
 	result->setInternalState(geometry, this);
 	return result;
 }
 
+bool PinnedMemento::expired() const {
+	return _threadLifetime && !_threadLifetime->thread;
+}
+
+not_null<Data::Thread*> PinnedMemento::getThread() const {
+	if (expired()) {
+		return _threadLifetime->history;
+	}
+	return _thread;
+}
+
 Data::ForumTopic *PinnedMemento::topicForRemoveRequests() const {
-	return _thread->asTopic();
+	return expired() ? nullptr : _thread->asTopic();
 }
 
 Data::SavedSublist *PinnedMemento::sublistForRemoveRequests() const {
-	return _thread->asSublist();
+	return expired() ? nullptr : _thread->asSublist();
 }
 
 PinnedWidget::PinnedWidget(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller,
-	not_null<Data::Thread*> thread)
+	not_null<Data::Thread*> thread,
+	std::shared_ptr<PinnedThreadLifetime> threadLifetime)
 : Window::SectionWidget(parent, controller, thread->peer())
-, WindowListDelegate(controller)
+, WindowListDelegate(controller, PlainMode::Supported)
 , _thread(thread->migrateToOrMe())
 , _history(thread->owningHistory())
 , _migratedPeer(thread->asHistory()
@@ -108,10 +153,9 @@ PinnedWidget::PinnedWidget(
 , _topBar(this, controller)
 , _topBarShadow(this)
 , _translateBar(std::make_unique<TranslateBar>(this, controller, _history))
-, _scroll(std::make_unique<Ui::ScrollArea>(
+, _scroll(std::make_unique<Ui::ElasticScroll>(
 	this,
-	controller->chatStyle()->value(lifetime(), st::historyScroll),
-	false))
+	controller->chatStyle()->value(lifetime(), st::historyScroll)))
 , _clearButton(std::make_unique<Ui::FlatButton>(
 	this,
 	QString(),
@@ -121,16 +165,17 @@ PinnedWidget::PinnedWidget(
 		controller->chatStyle(),
 		static_cast<HistoryView::CornerButtonsDelegate*>(this)) {
 	controller->chatStyle()->paletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_scroll->updateBars();
 	}, _scroll->lifetime());
 
-	Window::ChatThemeValueFromPeer(
-		controller,
-		thread->peer()
-	) | rpl::start_with_next([=](std::shared_ptr<Ui::ChatTheme> &&theme) {
+	rpl::combine(
+		Window::ChatThemeValueFromPeer(controller, thread->peer()),
+		listBubblelessIncomingValue()
+	) | rpl::on_next([=](std::shared_ptr<Ui::ChatTheme> theme, bool) {
 		_theme = std::move(theme);
-		controller->setChatStyleTheme(_theme);
+		refreshChatStyle(_theme);
+		update();
 	}, lifetime());
 
 	_topBar->setActiveChat(
@@ -146,47 +191,119 @@ PinnedWidget::PinnedWidget(
 	_topBar->setCustomTitle(tr::lng_contacts_loading(tr::now));
 
 	_topBar->deleteSelectionRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		confirmDeleteSelected();
 	}, _topBar->lifetime());
 	_topBar->forwardSelectionRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		confirmForwardSelected();
 	}, _topBar->lifetime());
 	_topBar->clearSelectionRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		clearSelected();
+	}, _topBar->lifetime());
+	_topBar->searchRequest(
+	) | rpl::on_next([=] {
+		searchInPinned();
 	}, _topBar->lifetime());
 
 	_translateBar->raise();
 	_topBarShadow->raise();
 	controller->adaptive().value(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		updateAdaptiveLayout();
 	}, lifetime());
 
+	_scroll->setHandleTouch(false);
 	_inner = _scroll->setOwnedWidget(object_ptr<ListWidget>(
 		this,
 		&controller->session(),
 		static_cast<ListDelegate*>(this)));
+	_inner->lower();
 	_scroll->move(0, _topBar->height());
 	_scroll->show();
+	_scroll->setOverscrollBg(QColor(0, 0, 0, 0));
+	_scroll->setOverscrollEdges([=] {
+		return _inner->loadedAtTopKnown() && _inner->loadedAtTop();
+	}, [=] {
+		return _inner->loadedAtBottomKnown() && _inner->loadedAtBottom();
+	});
 	_scroll->scrolls(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		onScroll();
+	}, lifetime());
+
+	_inner->scrollKeyEvents(
+	) | rpl::on_next([=](not_null<QKeyEvent*> e) {
+		Tgw::ListScroll::Input(_inner.data());
+		_scroll->keyPressEvent(e);
 	}, lifetime());
 
 	setupClearButton();
 	setupTranslateBar();
+	setupShortcuts();
 	Window::SetupSwipeBackSection(this, _scroll.get(), _inner);
+
+	if (threadLifetime) {
+		adoptThreadLifetime(std::move(threadLifetime));
+	} else if (const auto topic = _thread->asTopic()) {
+		setupThreadLifetime(topic->destroyed());
+	} else if (const auto sublist = _thread->asSublist()) {
+		setupThreadLifetime(sublist->destroyed());
+	}
 }
 
 PinnedWidget::~PinnedWidget() = default;
 
+void PinnedWidget::setupThreadLifetime(rpl::producer<> destroyed) {
+	adoptThreadLifetime(std::make_shared<PinnedThreadLifetime>(
+		PinnedThreadLifetime{ .thread = _thread, .history = _history }));
+	const auto raw = _threadLifetime.get();
+
+	// WHY: mementos keep this subscription, so a stack entry expires
+	// before later sections go back to it, and a Pinned restored by an
+	// earlier subscriber adopts it, as a new one would miss the event.
+	std::move(
+		destroyed
+	) | rpl::on_next([=] {
+		if (!base::take(raw->thread)) {
+			return;
+		}
+		const auto widget = raw->widget.get();
+		const auto window = raw->rootedWindow.get();
+		if (widget) {
+			widget->threadDestroyed();
+		} else if (window) {
+			Core::App().closeWindow(window);
+		}
+	}, raw->lifetime);
+}
+
+void PinnedWidget::adoptThreadLifetime(
+		std::shared_ptr<PinnedThreadLifetime> threadLifetime) {
+	const auto id = controller()->windowId();
+	const auto rooted = (id.chat() == _thread) || (id.sublist() == _thread);
+	_threadLifetime = std::move(threadLifetime);
+	_threadLifetime->widget = base::make_weak(this);
+	_threadLifetime->rootedWindow = rooted
+		? base::make_weak(&controller()->window())
+		: base::weak_ptr<Window::Controller>();
+}
+
+void PinnedWidget::threadDestroyed() {
+	const auto window = &controller()->window();
+	const auto id = controller()->windowId();
+	if (id.chat() == _thread || id.sublist() == _thread) {
+		Core::App().closeWindow(window);
+		return;
+	}
+	showHistoryAfterThreadDestroyed(_history);
+}
+
 void PinnedWidget::setupClearButton() {
 	Data::CanPinMessagesValue(
 		_history->peer
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshClearButtonText();
 	}, _clearButton->lifetime());
 
@@ -209,7 +326,7 @@ void PinnedWidget::setupClearButton() {
 
 void PinnedWidget::setupTranslateBar() {
 	controller()->adaptive().oneColumnValue(
-	) | rpl::start_with_next([=, raw = _translateBar.get()](bool one) {
+	) | rpl::on_next([=, raw = _translateBar.get()](bool one) {
 		raw->setShadowGeometryPostprocess([=](QRect geometry) {
 			if (!one) {
 				geometry.setLeft(geometry.left() + st::lineWidth);
@@ -220,7 +337,7 @@ void PinnedWidget::setupTranslateBar() {
 
 	_translateBarHeight = 0;
 	_translateBar->heightValue(
-	) | rpl::start_with_next([=](int height) {
+	) | rpl::on_next([=](int height) {
 		if (const auto delta = height - _translateBarHeight) {
 			_translateBarHeight = height;
 			setGeometryWithTopMoved(geometry(), delta);
@@ -228,6 +345,95 @@ void PinnedWidget::setupTranslateBar() {
 	}, _translateBar->lifetime());
 
 	_translateBar->finishAnimating();
+}
+
+void PinnedWidget::setupShortcuts() {
+	Shortcuts::Requests(
+	) | rpl::filter([=] {
+		return Ui::AppInFocus()
+			&& Ui::InFocusChain(this)
+			&& !controller()->isLayerShown()
+			&& (Core::App().activeWindow() == &controller()->window())
+			&& !_history->peer->isSelf();
+	}) | rpl::on_next([=](not_null<Shortcuts::Request*> request) {
+		using Command = Shortcuts::Command;
+		request->check(Command::Search, 1) && request->handle([=] {
+			searchInPinned();
+			return true;
+		});
+	}, lifetime());
+}
+
+void PinnedWidget::searchInPinned() {
+	if (_history->peer->isSelf()) {
+		return;
+	}
+	if (_composeSearch) {
+		_composeSearch->setInnerFocus();
+		return;
+	}
+	_composeSearch = std::make_unique<ComposeSearch>(
+		this,
+		controller(),
+		_history,
+		nullptr);
+	_composeSearch->setSearchFilter(Api::SearchFilter::Pinned);
+	_composeSearch->setCalendarChat(Dialogs::Key(_thread));
+	_composeSearch->setCalendarJumpHandler(crl::guard(this, [=](
+			FullMsgId id,
+			Fn<void()> close) {
+		const auto universalId = (id.peer == _history->peer->id)
+			? id.msg
+			: (id.msg - ServerMaxMsgId);
+		SharedMediaMergedViewer(
+			&_thread->session(),
+			SharedMediaMergedKey(
+				SparseIdsMergedSlice::Key(
+					_history->peer->id,
+					_thread->topicRootId(),
+					_thread->monoforumPeerId(),
+					_migratedPeer ? _migratedPeer->id : 0,
+					universalId),
+				Storage::SharedMediaType::Pinned),
+			1,
+			1
+		) | rpl::filter([=](const SparseIdsMergedSlice &slice) {
+			return (slice.size() > 0)
+				|| (slice.fullCount().value_or(-1) == 0);
+		}) | rpl::take(1) | rpl::on_next([=](
+				const SparseIdsMergedSlice &slice) {
+			if (const auto nearest = slice.nearest(universalId)) {
+				showAtPosition(Data::MessagePosition{
+					.fullId = *nearest,
+					.date = TimeId(0),
+				});
+			}
+			close();
+		}, lifetime());
+	}));
+	if (const auto topic = _thread->asTopic()) {
+		_composeSearch->setTopMsgId(topic->rootId());
+	}
+
+	_topBarShadow->hide();
+	_clearButton->hide();
+	updateControlsGeometry();
+	doSetInnerFocus();
+
+	_composeSearch->activations(
+	) | rpl::on_next([=](ComposeSearch::Activation activation) {
+		showAtPosition(activation.item->position());
+	}, _composeSearch->lifetime());
+
+	_composeSearch->destroyRequests(
+	) | rpl::take(1) | rpl::on_next([=] {
+		_composeSearch = nullptr;
+
+		_topBarShadow->show();
+		_clearButton->show();
+		updateControlsGeometry();
+		doSetInnerFocus();
+	}, _composeSearch->lifetime());
 }
 
 void PinnedWidget::cornerButtonsShowAtPosition(
@@ -262,7 +468,8 @@ bool PinnedWidget::cornerButtonsUnreadMayBeShown() {
 }
 
 bool PinnedWidget::cornerButtonsHas(CornerButtonType type) {
-	return (type == CornerButtonType::Down);
+	return (type == CornerButtonType::Down)
+		|| (type == CornerButtonType::PollVotes);
 }
 
 void PinnedWidget::showAtPosition(
@@ -294,7 +501,7 @@ Dialogs::RowDescriptor PinnedWidget::activeChat() const {
 QPixmap PinnedWidget::grabForShowAnimation(const Window::SectionSlideParams &params) {
 	_topBar->updateControlsVisibility();
 	if (params.withTopBarShadow) _topBarShadow->hide();
-	auto result = Ui::GrabWidget(this);
+	auto result = grabWithChatStyle(this, _theme);
 	if (params.withTopBarShadow) _topBarShadow->show();
 	_translateBar->hide();
 	return result;
@@ -305,14 +512,20 @@ void PinnedWidget::checkActivation() {
 }
 
 void PinnedWidget::doSetInnerFocus() {
-	_inner->setFocus();
+	if (_composeSearch) {
+		_composeSearch->setInnerFocus();
+	} else {
+		_inner->setFocus();
+	}
 }
 
 bool PinnedWidget::showInternal(
 		not_null<Window::SectionMemento*> memento,
 		const Window::SectionShow &params) {
 	if (auto logMemento = dynamic_cast<PinnedMemento*>(memento.get())) {
-		if (logMemento->getThread() == thread()
+		if (logMemento->expired()) {
+			return false;
+		} else if (logMemento->getThread() == thread()
 			|| logMemento->getThread()->migrateToOrMe() == thread()) {
 			restoreState(logMemento);
 			return true;
@@ -330,9 +543,20 @@ void PinnedWidget::setInternalState(
 }
 
 std::shared_ptr<Window::SectionMemento> PinnedWidget::createMemento() {
-	auto result = std::make_shared<PinnedMemento>(thread());
+	auto result = std::make_shared<PinnedMemento>(
+		thread(),
+		MsgId(),
+		_threadLifetime);
 	saveState(result.get());
 	return result;
+}
+
+auto PinnedWidget::createIdentityMemento()
+-> std::shared_ptr<Window::SectionMemento> {
+	return std::make_shared<PinnedMemento>(
+		thread(),
+		MsgId(),
+		_threadLifetime);
 }
 
 bool PinnedWidget::showMessage(
@@ -386,11 +610,11 @@ void PinnedWidget::setMessagesCount(int count) {
 void PinnedWidget::refreshClearButtonText() {
 	const auto can = _history->peer->canPinMessages();
 	_clearButton->setText(can
-		? tr::lng_pinned_unpin_all(
+		? Ui::Text::Upper(tr::lng_pinned_unpin_all(
 			tr::now,
 			lt_count,
-			std::max(_messagesCount, 1)).toUpper()
-		: tr::lng_pinned_hide_all(tr::now).toUpper());
+			std::max(_messagesCount, 1)))
+		: tr::lng_pinned_hide_all(tr::now, tr::upper));
 }
 
 void PinnedWidget::updateControlsGeometry() {
@@ -398,7 +622,7 @@ void PinnedWidget::updateControlsGeometry() {
 
 	const auto newScrollTop = _scroll->isHidden()
 		? std::nullopt
-		: base::make_optional(_scroll->scrollTop() + topDelta());
+		: base::make_optional(_scroll->scrollTop() + takeTopDelta());
 	_topBar->resizeToWidth(contentWidth);
 	_topBarShadow->resize(contentWidth, st::lineWidth);
 
@@ -440,7 +664,7 @@ void PinnedWidget::paintEvent(QPaintEvent *e) {
 	const auto aboveHeight = _topBar->height();
 	const auto bg = e->rect().intersected(
 		QRect(0, aboveHeight, width(), height() - aboveHeight));
-	SectionWidget::PaintBackground(controller(), _theme.get(), this, bg);
+	paintChatBackground(this, _theme.get(), bg);
 }
 
 void PinnedWidget::onScroll() {
@@ -466,6 +690,7 @@ void PinnedWidget::showAnimatedHook(
 }
 
 void PinnedWidget::showFinishedHook() {
+	applyChatStyle(_theme);
 	_topBar->setAnimatingMode(false);
 	_inner->showFinished();
 	_translateBar->show();
@@ -562,7 +787,7 @@ bool PinnedWidget::listAllowsMultiSelect() {
 
 bool PinnedWidget::listIsItemGoodForSelection(
 		not_null<HistoryItem*> item) {
-	return item->isRegular() && !item->isService();
+	return item->canBeSelected();
 }
 
 bool PinnedWidget::listIsLessInOrder(
@@ -593,7 +818,8 @@ void PinnedWidget::listMarkContentsRead(
 }
 
 MessagesBarData PinnedWidget::listMessagesBar(
-		const std::vector<not_null<Element*>> &elements) {
+		const std::vector<not_null<Element*>> &elements,
+		bool markLastAsRead) {
 	return {};
 }
 
@@ -668,18 +894,27 @@ void PinnedWidget::listShowPremiumToast(not_null<DocumentData*> document) {
 void PinnedWidget::listOpenPhoto(
 		not_null<PhotoData*> photo,
 		FullMsgId context) {
-	controller()->openPhoto(photo, { context });
+	const auto draw = Data::CanSendAnyOf(
+		_thread,
+		Data::FilesSendRestrictions());
+	controller()->openPhoto(photo, { .id = context, .showDrawButton = draw });
 }
 
 void PinnedWidget::listOpenDocument(
 		not_null<DocumentData*> document,
 		FullMsgId context,
 		bool showInMediaView) {
-	controller()->openDocument(document, showInMediaView, { context });
+	const auto draw = Data::CanSendAnyOf(
+		_thread,
+		Data::FilesSendRestrictions());
+	controller()->openDocument(
+		document,
+		showInMediaView,
+		{ .id = context, .showDrawButton = draw });
 }
 
 void PinnedWidget::listPaintEmpty(
-	Painter &p,
+	QPainter &p,
 	const Ui::ChatPaintContext &context) {
 }
 
@@ -698,6 +933,18 @@ History *PinnedWidget::listTranslateHistory() {
 
 void PinnedWidget::listAddTranslatedItems(
 	not_null<TranslateTracker*> tracker) {
+}
+
+PreviewDestination PinnedWidget::listSendDestination() {
+	return { _thread };
+}
+
+Ui::ElasticScroll *PinnedWidget::listScrollArea() const {
+	return _scroll.get();
+}
+
+bool PinnedWidget::listThanosEffectEnabled() const {
+	return false;
 }
 
 void PinnedWidget::confirmDeleteSelected() {

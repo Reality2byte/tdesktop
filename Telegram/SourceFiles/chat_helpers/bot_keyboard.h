@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/widgets/tooltip.h"
 #include "chat_helpers/bot_command.h"
+#include "ui/widgets/tooltip.h"
 
 class ReplyKeyboard;
 
@@ -21,7 +21,7 @@ class SessionController;
 } // namespace Window
 
 class BotKeyboard
-	: public TWidget
+	: public Ui::RpWidget
 	, public Ui::AbstractTooltipShower
 	, public ClickHandlerHost {
 public:
@@ -41,13 +41,11 @@ public:
 		return _placeholder;
 	}
 
-	void step_selected(crl::time ms, bool timer);
 	void resizeToWidth(int newWidth, int maxOuterHeight) {
 		_maxOuterHeight = maxOuterHeight;
-		return TWidget::resizeToWidth(newWidth);
+		return RpWidget::resizeToWidth(newWidth);
 	}
 
-	[[nodiscard]] bool maximizeSize() const;
 	[[nodiscard]] bool singleUse() const;
 	[[nodiscard]] bool persistent() const;
 

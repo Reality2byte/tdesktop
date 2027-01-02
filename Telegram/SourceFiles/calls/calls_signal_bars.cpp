@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "calls/calls_call.h"
 #include "ui/painter.h"
+
 #include "styles/style_calls.h"
 
 namespace Calls {
@@ -24,7 +25,7 @@ SignalBars::SignalBars(
 		_st.width + (_st.width + _st.skip) * (Call::kSignalBarCount - 1),
 		_st.max);
 	call->signalBarCountValue(
-	) | rpl::start_with_next([=](int count) {
+	) | rpl::on_next([=](int count) {
 		changed(count);
 	}, lifetime());
 }
@@ -32,7 +33,7 @@ SignalBars::SignalBars(
 void SignalBars::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 
-	PainterHighQualityEnabler hq(p);
+	auto hq = PainterHighQualityEnabler(p);
 	p.setPen(Qt::NoPen);
 	p.setBrush(_st.color);
 	for (auto i = 0; i < Call::kSignalBarCount; ++i) {

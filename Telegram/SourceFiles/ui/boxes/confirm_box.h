@@ -31,6 +31,7 @@ struct ConfirmBoxArgs {
 	const style::FlatLabel *labelStyle = nullptr;
 	Fn<bool(const ClickHandlerPtr&, Qt::MouseButton)> labelFilter;
 	std::optional<QMargins> labelPadding;
+	Text::MarkedContext labelContext;
 
 	v::text::data title = v::null;
 
@@ -38,6 +39,7 @@ struct ConfirmBoxArgs {
 	// If strict cancel is set the cancel.callback() is only called
 	// if the cancel button was pressed.
 	bool strictCancel = false;
+	bool verticalButtons = false;
 };
 
 void ConfirmBox(not_null<GenericBox*> box, ConfirmBoxArgs &&args);

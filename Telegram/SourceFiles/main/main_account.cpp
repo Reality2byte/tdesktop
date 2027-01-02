@@ -7,26 +7,28 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "main/main_account.h"
 
+#include "api/api_updates.h"
 #include "base/platform/base_platform_info.h"
 #include "core/application.h"
-#include "storage/storage_account.h"
-#include "storage/storage_domain.h" // Storage::StartResult.
-#include "storage/serialize_common.h"
-#include "storage/serialize_peer.h"
-#include "storage/localstorage.h"
-#include "data/data_session.h"
-#include "data/data_user.h"
 #include "data/data_changes.h"
-#include "window/window_controller.h"
+#include "data/data_session.h"
+#include "main/main_app_config.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "main/main_session_settings.h"
+#include "mainwidget.h"
 #include "media/audio/media_audio.h"
 #include "mtproto/mtproto_config.h"
-#include "mainwidget.h"
-#include "api/api_updates.h"
+#include "secret_chats/secret_chats_instance.h"
+#include "storage/localstorage.h"
+#include "storage/serialize_common.h"
+#include "storage/serialize_peer.h"
+#include "storage/storage_account.h"
+#include "storage/storage_domain.h" // Storage::StartResult.
+#include "test/test_session_end.h"
+#include "tgw/tgw_storage.h"
 #include "ui/ui_utility.h"
-#include "main/main_app_config.h"
-#include "main/main_session.h"
-#include "main/main_domain.h"
-#include "main/main_session_settings.h"
+#include "window/window_controller.h"
 
 namespace Main {
 namespace {
@@ -52,10 +54,6 @@ Account::Account(not_null<Domain*> domain, const QString &dataName, int index)
 }
 
 Account::~Account() {
-	if (const auto session = maybeSession()) {
-		session->saveSettingsNowIfNeeded();
-		_local->writeSearchSuggestionsIfNeeded();
-	}
 	destroySession(DestroyReason::Quitting);
 }
 
@@ -63,7 +61,7 @@ Storage::Domain &Account::domainLocal() const {
 	return _domain->local();
 }
 
-[[nodiscard]] Storage::StartResult Account::legacyStart(
+Storage::StartResult Account::legacyStart(
 		const QByteArray &passcode) {
 	Expects(!_appConfig);
 
@@ -84,6 +82,9 @@ void Account::start(std::unique_ptr<MTP::Config> config) {
 	_appConfig->start();
 	watchProxyChanges();
 	watchSessionChanges();
+	Test::PublishSessionEnder([](Account &account) {
+		account.destroySession(DestroyReason::Quitting);
+	});
 }
 
 void Account::prepareToStartAdded(
@@ -95,9 +96,10 @@ void Account::watchProxyChanges() {
 	using ProxyChange = Core::Application::ProxyChange;
 
 	Core::App().proxyChanges(
-	) | rpl::start_with_next([=](const ProxyChange &change) {
+	) | rpl::on_next([=](const ProxyChange &change) {
 		const auto key = [&](const MTP::ProxyData &proxy) {
-			return (proxy.type == MTP::ProxyData::Type::Mtproto)
+			return (proxy.type == MTP::ProxyData::Type::Mtproto
+				|| proxy.type == MTP::ProxyData::Type::Web)
 				? std::make_pair(proxy.host, proxy.port)
 				: std::make_pair(QString(), uint32(0));
 		};
@@ -115,7 +117,7 @@ void Account::watchProxyChanges() {
 
 void Account::watchSessionChanges() {
 	sessionChanges(
-	) | rpl::start_with_next([=](Session *session) {
+	) | rpl::on_next([=](Session *session) {
 		if (!session && _mtp) {
 			_mtp->setUserPhone(QString());
 		}
@@ -170,12 +172,13 @@ void Account::createSession(
 			MTPstring(), // lang_code
 			MTPEmojiStatus(),
 			MTPVector<MTPUsername>(),
-			MTPint(), // stories_max_id
+			MTPRecentStory(),
 			MTPPeerColor(), // color
 			MTPPeerColor(), // profile_color
 			MTPint(), // bot_active_users
 			MTPlong(), // bot_verification_icon
-			MTPlong()), // send_paid_messages_stars
+			MTPlong(), // send_paid_messages_stars
+			MTPlong()), // linked_community_id
 		serialized,
 		streamVersion,
 		std::move(settings));
@@ -200,6 +203,12 @@ void Account::createSession(
 }
 
 void Account::destroySession(DestroyReason reason) {
+	if (reason == DestroyReason::Quitting) {
+		if (const auto session = maybeSession()) {
+			session->saveSettingsNowIfNeeded();
+			_local->writeSearchSuggestionsIfNeeded();
+		}
+	}
 	_storedSessionSettings.reset();
 	_sessionUserId = 0;
 	_sessionUserSerialized = {};
@@ -207,12 +216,22 @@ void Account::destroySession(DestroyReason reason) {
 		return;
 	}
 
+	// Assigning _sessionValue fires sessionChanges() synchronously, and a
+	// listener may enter a nested event dispatch that drains crl::on_main.
+	// Nothing may delete this Account while we're still on the stack.
+	_destroyingSession = true;
+	_session->secretChats().shutdown();
 	_sessionValue = nullptr;
 
 	if (reason == DestroyReason::LoggedOut) {
 		_session->finishLogout();
 	}
 	_session = nullptr;
+	_destroyingSession = false;
+}
+
+bool Account::destroyingSession() const {
+	return _destroyingSession;
 }
 
 bool Account::sessionExists() const {
@@ -427,7 +446,7 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 	_mtp->writeKeysRequests(
 	) | rpl::filter([=] {
 		return !*writingKeys;
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		*writingKeys = true;
 		Ui::PostponeCall(_mtp.get(), [=] {
 			local().writeMtpData();
@@ -441,7 +460,7 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 		_mtp->dcOptions().changed() | rpl::to_empty
 	) | rpl::filter([=] {
 		return !*writingConfig;
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		*writingConfig = true;
 		Ui::PostponeCall(_mtp.get(), [=] {
 			local().writeMtpConfig();
@@ -462,6 +481,7 @@ void Account::startMtp(std::unique_ptr<MTP::Config> config) {
 	_mtp->setStateChangedHandler([=](MTP::ShiftedDcId dc, int32 state) {
 		if (dc == _mtp->mainDcId()) {
 			Core::App().settings().proxy().connectionTypeChangesNotify();
+			Core::App().checkProxyRotation(this, state);
 		}
 	});
 	_mtp->setSessionResetHandler([=](MTP::ShiftedDcId shiftedDcId) {
@@ -534,17 +554,39 @@ bool Account::loggingOut() const {
 
 void Account::forcedLogOut() {
 	if (sessionExists()) {
-		resetAuthorizationKeys();
+		_resetKeysOnLogout = true;
 		loggedOut();
 	}
 }
 
 void Account::loggedOut() {
-	_loggingOut = false;
+	if (_retiringSecretChats) {
+		return;
+	}
 	Media::Player::mixer()->stopAndClear();
+	if (sessionExists()
+		&& local().retireSecretChats(
+			crl::guard(this, [=] { finishLoggedOut(); }))) {
+		_retiringSecretChats = _loggingOut = true;
+		_session->secretChats().shutdown();
+		return;
+	}
+	finishLoggedOut();
+}
+
+void Account::finishLoggedOut() {
+	_retiringSecretChats = _loggingOut = true;
+	_domain->beginLogoutFlush();
 	destroySession(DestroyReason::LoggedOut);
-	local().reset();
+	Tgw::EraseStorage(this);
 	cSetOtherOnline(0);
+	if (std::exchange(_resetKeysOnLogout, false)) {
+		resetAuthorizationKeys();
+	}
+	local().reset(crl::guard(this, [=] {
+		_retiringSecretChats = _loggingOut = false;
+		_domain->finishLogoutFlush();
+	}));
 }
 
 void Account::destroyMtpKeys(MTP::AuthKeysList &&keys) {
@@ -569,15 +611,18 @@ void Account::destroyMtpKeys(MTP::AuthKeysList &&keys) {
 		MTP::Instance::Mode::KeysDestroyer,
 		std::move(destroyFields));
 	_mtpForKeysDestroy->writeKeysRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		local().writeMtpData();
 	}, _mtpForKeysDestroy->lifetime());
 	_mtpForKeysDestroy->allKeysDestroyed(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		LOG(("MTP Info: all keys scheduled for destroy are destroyed."));
 		crl::on_main(this, [=] {
-			_mtpForKeysDestroy = nullptr;
-			local().writeMtpData();
+			if (_mtpForKeysDestroy
+				&& _mtpForKeysDestroy->getKeysForWrite().empty()) {
+				_mtpForKeysDestroy = nullptr;
+				local().writeMtpData();
+			}
 		});
 	}, _mtpForKeysDestroy->lifetime());
 }

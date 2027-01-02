@@ -9,36 +9,36 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "api/api_premium.h"
 #include "api/api_statistics.h"
-#include "boxes/gift_premium_box.h"
 #include "boxes/peers/edit_peer_invite_link.h"
+#include "boxes/gift_premium_box.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
-#include "info/channel_statistics/boosts/create_giveaway_box.h"
 #include "info/channel_statistics/boosts/giveaway/boost_badge.h"
 #include "info/channel_statistics/boosts/giveaway/giveaway_type_row.h"
+#include "info/channel_statistics/boosts/create_giveaway_box.h"
 #include "info/channel_statistics/boosts/info_boosts_widget.h"
-#include "info/info_controller.h"
 #include "info/profile/info_profile_icon.h"
 #include "info/statistics/info_statistics_inner_widget.h" // FillLoading.
 #include "info/statistics/info_statistics_list_controllers.h"
+#include "info/info_controller.h"
 #include "lang/lang_keys.h"
 #include "settings/settings_credits_graphics.h"
 #include "statistics/widgets/chart_header_widget.h"
 #include "ui/boxes/boost_box.h"
 #include "ui/controls/invite_link_label.h"
-#include "ui/effects/ripple_animation.h"
-#include "ui/empty_userpic.h"
 #include "ui/layers/generic_box.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/vertical_list.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/shadow.h"
 #include "ui/widgets/slider_natural_width.h"
 #include "ui/wrap/slide_wrap.h"
+#include "ui/rect.h"
 #include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
+
+#include "styles/style_chat_helpers.h"
 #include "styles/style_color_indices.h"
 #include "styles/style_dialogs.h" // dialogsSearchTabs
 #include "styles/style_giveaway.h"
@@ -106,7 +106,7 @@ void FillOverview(
 		sub->setTextColorOverride(st::windowSubTextFg->c);
 
 		primary->geometryValue(
-		) | rpl::start_with_next([=](const QRect &g) {
+		) | rpl::on_next([=](const QRect &g) {
 			const auto &padding = st::statisticsOverviewSecondValuePadding;
 			second->moveToLeft(
 				rect::right(g) + padding.left(),
@@ -150,7 +150,7 @@ void FillOverview(
 	container->showChildren();
 	container->resize(container->width(), topLeftLabel->height() * 5);
 	container->sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		const auto halfWidth = s.width() / 2;
 		{
 			const auto &p = st::boostsOverviewValuePadding;
@@ -174,10 +174,14 @@ void FillShareLink(
 		std::shared_ptr<Ui::Show> show,
 		const QString &link,
 		not_null<PeerData*> peer) {
-	const auto weak = Ui::MakeWeak(content);
+	const auto weak = base::make_weak(content);
 	const auto copyLink = crl::guard(weak, [=] {
 		QGuiApplication::clipboard()->setText(link);
-		show->showToast(tr::lng_channel_public_link_copied(tr::now));
+		show->showToast({
+			.text = { tr::lng_channel_public_link_copied(tr::now) },
+			.iconLottie = u"toast/voip_invite"_q,
+			.iconLottieSize = st::toastLottieIconSize,
+		});
 	});
 	const auto shareLink = crl::guard(weak, [=] {
 		show->showBox(ShareInviteLinkBox(peer, link));
@@ -192,7 +196,7 @@ void FillShareLink(
 		st::boostsLinkFieldPadding);
 
 	label->clicks(
-	) | rpl::start_with_next(copyLink, label->lifetime());
+	) | rpl::on_next(copyLink, label->lifetime());
 	{
 		const auto wrap = content->add(
 			object_ptr<Ui::FixedHeightWidget>(
@@ -203,17 +207,15 @@ void FillShareLink(
 			wrap,
 			tr::lng_group_invite_context_copy(),
 			st::inviteLinkCopy);
-		copy->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 		copy->setClickedCallback(copyLink);
 		const auto share = CreateChild<Ui::RoundButton>(
 			wrap,
 			tr::lng_group_invite_context_share(),
 			st::inviteLinkShare);
-		share->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 		share->setClickedCallback(shareLink);
 
 		wrap->widthValue(
-		) | rpl::start_with_next([=](int width) {
+		) | rpl::on_next([=](int width) {
 			const auto buttonWidth = (width - st::inviteLinkButtonsSkip) / 2;
 			copy->setFullWidth(buttonWidth);
 			share->setFullWidth(buttonWidth);
@@ -286,9 +288,9 @@ void InnerWidget::load() {
 		_showFinished.events());
 
 	_showFinished.events(
-	) | rpl::take(1) | rpl::start_with_next([=] {
+	) | rpl::take(1) | rpl::on_next([=] {
 		api->request(
-		) | rpl::start_with_error_done([](const QString &error) {
+		) | rpl::on_error_done([](const QString &error) {
 		}, [=] {
 			_state = api->boostStatus();
 			_loaded.fire(true);
@@ -411,7 +413,7 @@ void InnerWidget::fill() {
 						.from = _peer->id,
 						.to = user->id,
 						.date = TimeId(boost.date.toSecsSinceEpoch()),
-						.months = boost.expiresAfterMonths,
+						.days = boost.expiresAfterMonths * 30,
 					};
 					_show->showBox(Box(GiftCodePendingBox, _controller, d));
 				} else {
@@ -464,7 +466,7 @@ void InnerWidget::fill() {
 			const auto shadow = Ui::CreateChild<Ui::PlainShadow>(inner);
 			shadow->show();
 			slider->geometryValue(
-			) | rpl::start_with_next([=](const QRect &r) {
+			) | rpl::on_next([=](const QRect &r) {
 				shadow->setGeometry(
 					inner->x(),
 					rect::bottom(r) - shadow->height(),
@@ -496,7 +498,7 @@ void InnerWidget::fill() {
 
 		rpl::single(hasOneTab ? (hasGifts ? 1 : 0) : 0) | rpl::then(
 			slider->entity()->sectionActivated()
-		) | rpl::start_with_next([=](int index) {
+		) | rpl::on_next([=](int index) {
 			boostsWrap->toggle(!index, anim::type::instant);
 			giftsWrap->toggle(index, anim::type::instant);
 		}, inner->lifetime());

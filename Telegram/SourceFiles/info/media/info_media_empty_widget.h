@@ -7,8 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
 #include "info/media/info_media_widget.h"
+#include "ui/rp_widget.h"
 
 namespace Ui {
 class FlatLabel;
@@ -24,6 +24,8 @@ public:
 	void setFullHeight(rpl::producer<int> fullHeightValue);
 	void setType(Type type);
 	void setSearchQuery(const QString &query);
+	void setLoading(bool loading);
+	[[nodiscard]] bool loading() const;
 
 protected:
 	void paintEvent(QPaintEvent *e) override;
@@ -35,6 +37,7 @@ private:
 	Type _type = Type::kCount;
 	const style::icon *_icon = nullptr;
 	int _height = 0;
+	bool _loading = false;
 
 };
 

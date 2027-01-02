@@ -33,6 +33,7 @@ public:
 		return _languages;
 	}
 	[[nodiscard]] rpl::producer<> languageListChanged() const;
+	[[nodiscard]] rpl::producer<> languageListFailed() const;
 	[[nodiscard]] rpl::producer<> firstLanguageSuggestion() const;
 	void requestLangPackDifference(const QString &langId);
 	void applyLangPackDifference(const MTPLangPackDifference &difference);
@@ -47,6 +48,11 @@ public:
 	QString suggestedLanguage() const {
 		return _suggestedLanguage;
 	}
+
+	void getValueForLang(
+		const QString &key,
+		const QString &langId,
+		Fn<void(const QString &)> callback);
 
 private:
 	mtpRequestId &packRequestId(Pack pack);
@@ -69,6 +75,7 @@ private:
 	void changeIdAndReInitConnection(const Language &data);
 
 	void sendSwitchingToLanguageRequest();
+	void resendPendingValueRequests();
 	void resendRequests();
 
 	std::optional<MTP::Sender> _api;
@@ -90,7 +97,14 @@ private:
 
 	mtpRequestId _getKeysForSwitchRequestId = 0;
 
+	struct ValueRequest {
+		mtpRequestId requestId = 0;
+		Fn<void(const QString &)> callback;
+	};
+	base::flat_map<QString, ValueRequest> _getValueForLangRequests;
+
 	rpl::event_stream<> _languageListChanged;
+	rpl::event_stream<> _languageListFailed;
 	rpl::event_stream<> _firstLanguageSuggestion;
 
 	rpl::lifetime _lifetime;

@@ -7,10 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "base/weak_ptr.h"
 #include "base/object_ptr.h"
+#include "base/weak_ptr.h"
 
 class PeerData;
+
+namespace Data {
+class GroupCall;
+} // namespace Data
 
 namespace Ui {
 class Show;
@@ -42,8 +46,10 @@ public:
 		PeerData *changingJoinAsFrom = nullptr);
 
 private:
+	void requestCall(not_null<Data::GroupCall*> call);
 	void requestList();
 	void processList(std::vector<not_null<PeerData*>> &&list);
+	void showScheduleBox(JoinInfo info);
 	void finish(JoinInfo info);
 
 	struct ChannelsListRequest {
@@ -51,7 +57,7 @@ private:
 		std::shared_ptr<Ui::Show> show;
 		Fn<void(JoinInfo)> done;
 		base::has_weak_ptr guard;
-		QPointer<Ui::BoxContent> box;
+		base::weak_qptr<Ui::BoxContent> box;
 		rpl::lifetime lifetime;
 		Context context = Context();
 		mtpRequestId id = 0;

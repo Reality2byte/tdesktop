@@ -7,57 +7,74 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "main/main_session.h"
 
-#include "apiwrap.h"
 #include "api/api_peer_colors.h"
 #include "api/api_updates.h"
 #include "api/api_user_privacy.h"
-#include "main/main_account.h"
-#include "main/main_domain.h"
-#include "main/main_session_settings.h"
-#include "main/main_app_config.h"
-#include "main/session/send_as_peers.h"
-#include "mtproto/mtproto_config.h"
-#include "chat_helpers/stickers_emoji_pack.h"
+#include "apiwrap.h"
+#include "base/unixtime.h"
+#include "calls/calls_instance.h"
+#include "chat_helpers/spellchecker_common.h"
 #include "chat_helpers/stickers_dice_pack.h"
+#include "chat_helpers/stickers_emoji_pack.h"
 #include "chat_helpers/stickers_gift_box_pack.h"
-#include "history/view/reactions/history_view_reactions_strip.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "inline_bots/bot_attach_web_view.h"
-#include "storage/file_download.h"
-#include "storage/download_manager_mtproto.h"
-#include "storage/file_upload.h"
-#include "storage/storage_account.h"
-#include "storage/storage_facade.h"
+#include "core/application.h"
 #include "data/components/credits.h"
+#include "data/components/ephemeral_messages.h"
 #include "data/components/factchecks.h"
+#include "data/components/gift_auctions.h"
 #include "data/components/location_pickers.h"
+#include "data/components/passkeys.h"
 #include "data/components/promo_suggestions.h"
+#include "data/components/recent_inline_bots.h"
+#include "data/components/recent_money_recipients.h"
 #include "data/components/recent_peers.h"
 #include "data/components/recent_shared_media_gifts.h"
 #include "data/components/scheduled_messages.h"
 #include "data/components/sponsored_messages.h"
 #include "data/components/top_peers.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_user.h"
-#include "data/data_download_manager.h"
+#include "data/components/welcome_messages.h"
 #include "data/stickers/data_stickers.h"
-#include "window/window_session_controller.h"
+#include "data/data_changes.h"
+#include "data/data_download_manager.h"
+#include "data/data_session.h"
+#include "data/data_stories.h"
+#include "data/data_story_drafts.h"
+#include "data/data_story_edit_sources.h"
+#include "data/data_user.h"
+#include "history/view/reactions/history_view_reactions_strip.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "inline_bots/bot_attach_web_view.h"
+#include "lang/lang_keys.h"
+#include "main/session/send_as_peers.h"
+#include "main/main_account.h"
+#include "main/main_app_config.h"
+#include "main/main_domain.h"
+#include "main/main_session_settings.h"
+#include "mtproto/mtproto_config.h"
+#include "secret_chats/secret_chats_instance.h"
+#include "settings/settings_faq_suggestions.h"
+#include "settings/settings_recent_searches.h"
+#include "storage/download_manager_mtproto.h"
+#include "storage/file_download.h"
+#include "storage/file_upload.h"
+#include "storage/storage_account.h"
+#include "storage/storage_account_voice_drafts.h"
+#include "storage/storage_facade.h"
+#include "support/support_helper.h"
+#include "tgw/tgw_storage.h"
+#include "ui/layers/generic_box.h"
+#include "ui/style/style_core.h"
+#include "ui/text/text_utilities.h"
+#include "wallet/wallet_panel.h"
+#include "wallet/wallet_session.h"
+#include "window/notifications_manager.h"
 #include "window/window_controller.h"
 #include "window/window_lock_widgets.h"
-#include "base/unixtime.h"
-#include "calls/calls_instance.h"
-#include "support/support_helper.h"
-#include "lang/lang_keys.h"
-#include "core/application.h"
-#include "ui/text/text_utilities.h"
-#include "ui/layers/generic_box.h"
-#include "styles/style_layers.h"
+#include "window/window_session_controller.h"
+#include "window/window_stickers_toast.h"
 
-#ifndef TDESKTOP_DISABLE_SPELLCHECK
-#include "chat_helpers/spellchecker_common.h"
-#endif // TDESKTOP_DISABLE_SPELLCHECK
+#include "styles/style_layers.h"
 
 namespace Main {
 namespace {
@@ -111,21 +128,74 @@ Session::Session(
 , _sendAsPeers(std::make_unique<SendAsPeers>(this))
 , _attachWebView(std::make_unique<InlineBots::AttachWebView>(this))
 , _recentPeers(std::make_unique<Data::RecentPeers>(this))
+, _recentMoneyRecipients(std::make_unique<Data::RecentMoneyRecipients>(this))
 , _recentSharedGifts(std::make_unique<Data::RecentSharedMediaGifts>(this))
+, _giftAuctions(std::make_unique<Data::GiftAuctions>(this))
 , _scheduledMessages(std::make_unique<Data::ScheduledMessages>(this))
+, _welcomeMessages(std::make_unique<Data::WelcomeMessages>(this))
+, _ephemeralMessages(std::make_unique<Data::EphemeralMessages>(this))
+, _secretChats(std::make_unique<SecretChats::Instance>(this))
 , _sponsoredMessages(std::make_unique<Data::SponsoredMessages>(this))
 , _topPeers(std::make_unique<Data::TopPeers>(this, Data::TopPeerType::Chat))
 , _topBotApps(
 	std::make_unique<Data::TopPeers>(this, Data::TopPeerType::BotApp))
+, _topGuestChatBots(std::make_unique<Data::TopPeers>(
+	this,
+	Data::TopPeerType::BotGuestChat))
+, _recentInlineBots(std::make_unique<Data::RecentInlineBots>(this))
 , _factchecks(std::make_unique<Data::Factchecks>(this))
 , _locationPickers(std::make_unique<Data::LocationPickers>())
 , _credits(std::make_unique<Data::Credits>(this))
-, _promoSuggestions(std::make_unique<Data::PromoSuggestions>(this))
+, _wallet(std::make_unique<Wallet::Session>(this))
+, _promoSuggestions(std::make_unique<Data::PromoSuggestions>(this, [=] {
+	using State = Data::SetupEmailState;
+	if (_promoSuggestions->setupEmailState() == State::Setup
+		|| _promoSuggestions->setupEmailState() == State::SetupNoSkip) {
+		if (_settings->setupEmailState() == State::Setup
+			|| _settings->setupEmailState() == State::SetupNoSkip) {
+			crl::on_main([=] {
+			// base::call_delayed(5000, [=] {
+				Core::App().lockBySetupEmail();
+			});
+			const auto weak = base::make_weak(this);
+			const auto unlockLifetime = std::make_shared<rpl::lifetime>();
+			_promoSuggestions->setupEmailStateValue(
+			) | rpl::filter([](Data::SetupEmailState s) {
+				return s == Data::SetupEmailState::None;
+			}) | rpl::take(1) | rpl::on_next_done([=] {
+				unlockLifetime->destroy();
+				if (!weak) {
+					return;
+				}
+				Core::App().unlockSetupEmail();
+				_settings->setSetupEmailState(State::None);
+				saveSettingsDelayed(200);
+			}, [=] {
+				unlockLifetime->destroy();
+			}, *unlockLifetime);
+		} else {
+			_settings->setSetupEmailState(
+				_promoSuggestions->setupEmailState());
+			saveSettingsDelayed(200);
+		}
+	} else {
+		if (_settings->setupEmailState() == State::Setup
+			|| _settings->setupEmailState() == State::SetupNoSkip) {
+			_settings->setSetupEmailState(State::None);
+			saveSettingsDelayed(200);
+		}
+	}
+}))
+, _passkeys(std::make_unique<Data::Passkeys>(this))
+, _faqSuggestions(std::make_unique<Settings::FaqSuggestions>(this))
+, _recentSettingsSearches(std::make_unique<Settings::RecentSearches>(this))
 , _cachedReactionIconFactory(std::make_unique<ReactionIconFactory>())
 , _supportHelper(Support::Helper::Create(this))
 , _fastButtonsBots(std::make_unique<Support::FastButtonsBots>(this))
 , _saveSettingsTimer([=] { saveSettings(); }) {
 	Expects(_settings != nullptr);
+
+	_secretChats->restore();
 
 	_api->requestTermsUpdate();
 	_api->requestFullPeer(_user);
@@ -137,12 +207,17 @@ Session::Session(
 	changes().peerFlagsValue(
 		_user,
 		Data::PeerUpdate::Flag::Photo
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto view = Ui::PeerUserpicView{ .cloud = _selfUserpicView };
 		[[maybe_unused]] const auto image = _user->userpicCloudImage(view);
 		_selfUserpicView = view.cloud;
 	}, lifetime());
 
+	// Storage::Account uses Main::Account::session() in those methods.
+	// So they can't be called during Main::Session construction.
+	//
+	// They are deferred via crl::on_main which fires after the
+	// constructor returns and _session is set.
 	crl::on_main(this, [=] {
 		using Flag = Data::PeerUpdate::Flag;
 		changes().peerUpdates(
@@ -152,7 +227,7 @@ Session::Session(
 			| Flag::Photo
 			| Flag::About
 			| Flag::PhoneNumber
-		) | rpl::start_with_next([=](const Data::PeerUpdate &update) {
+		) | rpl::on_next([=](const Data::PeerUpdate &update) {
 			local().writeSelf();
 
 			if (update.flags & Flag::PhoneNumber) {
@@ -161,6 +236,21 @@ Session::Session(
 				if (!phone.isEmpty()) {
 					_api->instance().requestConfig();
 				}
+			}
+		}, _lifetime);
+
+		local().voiceDrafts().changes(
+		) | rpl::on_next([=](Storage::VoiceDraftId id) {
+			const auto history = data().historyLoaded(id.peer);
+			const auto thread = history
+				? history->threadFor(
+					id.key.topicRootId(),
+					id.key.monoforumPeerId())
+				: nullptr;
+			if (thread) {
+				thread->cloudDraftTextCache().clear();
+				thread->updateChatListSortPosition();
+				thread->updateChatListEntry();
 			}
 		}, _lifetime);
 
@@ -173,36 +263,59 @@ Session::Session(
 			saveSettingsDelayed();
 		}
 
-		// Storage::Account uses Main::Account::session() in those methods.
-		// So they can't be called during Main::Session construction.
-		local().readInstalledStickers();
-		local().readInstalledMasks();
-		local().readInstalledCustomEmoji();
-		local().readFeaturedStickers();
-		local().readFeaturedCustomEmoji();
-		local().readRecentStickers();
-		local().readRecentMasks();
-		local().readFavedStickers();
-		local().readSavedGifs();
-		data().stickers().notifyUpdated(Data::StickersType::Stickers);
-		data().stickers().notifyUpdated(Data::StickersType::Masks);
-		data().stickers().notifyUpdated(Data::StickersType::Emoji);
-		data().stickers().notifySavedGifsUpdated();
+		const auto load = [=] {
+			crl::on_main_queue(
+				this,
+				{
+					[=] { local().readInstalledStickers(); },
+					[=] { local().readInstalledMasks(); },
+					[=] { local().readInstalledCustomEmoji(); },
+					[=] {
+						local().readRecentStickers();
+						local().readRecentMasks();
+						local().readFavedStickers();
+						local().readSavedGifs();
+					},
+					[=] {
+						using Type = Data::StickersType;
+						data().stickers().notifyUpdated(Type::Stickers);
+						data().stickers().notifyUpdated(Type::Masks);
+						data().stickers().notifyUpdated(Type::Emoji);
+						data().stickers().notifySavedGifsUpdated();
+					},
+					[=] { local().readFeaturedSets(); },
+				}).dispatch();
+		};
+		local().preloadStickerSets([=] {
+			style::ShortAnimationPlaying(
+			) | rpl::filter(!rpl::mappers::_1) | rpl::take(1) | rpl::on_next(
+				load,
+				_lifetime);
+		});
 	});
 
-#ifndef TDESKTOP_DISABLE_SPELLCHECK
 	Spellchecker::Start(this);
-#endif // TDESKTOP_DISABLE_SPELLCHECK
 
 	_api->requestNotifySettings(MTP_inputNotifyUsers());
 	_api->requestNotifySettings(MTP_inputNotifyChats());
 	_api->requestNotifySettings(MTP_inputNotifyBroadcasts());
 
 	Core::App().downloadManager().trackSession(this);
+	Tgw::StartStorage(this);
+	Window::SetupStickersToasts(this);
 
 	appConfig().value(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		appConfigRefreshed();
+	}, _lifetime);
+
+	updates().simRestrictionChanges(
+	) | rpl::filter(
+		rpl::mappers::_1
+	) | rpl::on_next([=] {
+		attachWebView().closeAll();
+		Wallet::CloseWallet(this);
+		Core::App().notifications().clearFromSession(this);
 	}, _lifetime);
 }
 
@@ -220,12 +333,23 @@ void Session::appConfigRefreshed() {
 		u"premium_purchase_blocked"_q,
 		true);
 #endif // OS_MAC_STORE
+
+	_messagePrimaryEditedDate = config.get<bool>(
+		u"message_primary_edited_date"_q,
+		false);
 }
 
 void Session::setTmpPassword(const QByteArray &password, TimeId validUntil) {
 	if (_tmpPassword.isEmpty() || validUntil > _tmpPasswordValidUntil) {
 		_tmpPassword = password;
 		_tmpPasswordValidUntil = validUntil;
+	}
+}
+
+void Session::dropTmpPassword(const QByteArray &password) {
+	if (_tmpPassword == password) {
+		_tmpPassword = QByteArray();
+		_tmpPasswordValidUntil = 0;
 	}
 }
 
@@ -238,12 +362,17 @@ QByteArray Session::validTmpPassword() const {
 
 // Can be called only right before ~Session.
 void Session::finishLogout() {
+	Wallet::CloseWallet(this);
 	unlockTerms();
+	data().stories().drafts().clear();
+	data().stories().editSources().clear();
 	data().clear();
 	data().clearLocalStorage();
 }
 
 Session::~Session() {
+	_secretChats->shutdown();
+	Wallet::CloseWallet(this);
 	unlockTerms();
 	data().clear();
 	ClickHandler::clearActive();
@@ -464,6 +593,7 @@ void Session::addWindow(not_null<Window::SessionController*> controller) {
 	) | rpl::map([=](Dialogs::Key chat) {
 		return chat.peer();
 	}) | rpl::distinct_until_changed());
+	_windowAdded.fire({});
 }
 
 bool Session::uploadsInProgress() const {
@@ -515,12 +645,17 @@ void Session::uploadsStopWithConfirmation(Fn<void()> done) {
 }
 
 void Session::uploadsStop() {
+	_secretChats->stopUploads();
 	_uploader->cancelAll();
 }
 
 auto Session::windows() const
 -> const base::flat_set<not_null<Window::SessionController*>> & {
 	return _windows;
+}
+
+rpl::producer<> Session::windowAdded() const {
+	return _windowAdded.events();
 }
 
 Window::SessionController *Session::tryResolveWindow(

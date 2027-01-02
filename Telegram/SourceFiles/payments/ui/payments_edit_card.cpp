@@ -7,18 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/ui/payments_edit_card.h"
 
-#include "payments/ui/payments_panel_delegate.h"
-#include "payments/ui/payments_field.h"
-#include "stripe/stripe_card_validator.h"
-#include "ui/widgets/scroll_area.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/wrap/fade_wrap.h"
 #include "lang/lang_keys.h"
-#include "styles/style_payments.h"
+#include "payments/ui/payments_field.h"
+#include "payments/ui/payments_panel_delegate.h"
+#include "stripe/stripe_card_validator.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/labels.h"
+#include "ui/widgets/scroll_area.h"
+#include "ui/wrap/fade_wrap.h"
+#include "ui/wrap/vertical_layout.h"
+
 #include "styles/style_passport.h"
+#include "styles/style_payments.h"
 
 #include <QtCore/QRegularExpression>
 
@@ -221,6 +222,8 @@ EditCard::EditCard(
 		this,
 		tr::lng_cancel(),
 		st::paymentsPanelButton) {
+	_submit->setTextTransform(RoundButtonTextTransform::ToUpper);
+	_cancel->setTextTransform(RoundButtonTextTransform::ToUpper);
 	setupControls();
 }
 
@@ -245,6 +248,10 @@ void EditCard::showError(CardField field) {
 		_scroll->ensureWidgetVisible(control->widget());
 		control->showError();
 	}
+}
+
+rpl::producer<bool> EditCard::sensitiveTextPresent() const {
+	return _hasSensitiveText.value();
 }
 
 void EditCard::setupControls() {
@@ -273,7 +280,7 @@ not_null<RpWidget*> EditCard::setupContent() {
 		object_ptr<VerticalLayout>(this));
 
 	_scroll->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		inner->resizeToWidth(width);
 	}, inner->lifetime());
 
@@ -317,7 +324,7 @@ not_null<RpWidget*> EditCard::setupContent() {
 		.validator = CvcValidator([=] { return _number->value(); }),
 	});
 	container->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		const auto left = (width - st::paymentsExpireCvcSkip) / 2;
 		const auto right = width - st::paymentsExpireCvcSkip - left;
 		_expire->widget()->resizeToWidth(left);
@@ -359,7 +366,7 @@ not_null<RpWidget*> EditCard::setupContent() {
 		});
 		if (_country) {
 			_country->finished(
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				_zip->setFocus();
 			}, lifetime());
 		}
@@ -374,9 +381,18 @@ not_null<RpWidget*> EditCard::setupContent() {
 	}
 
 	last->submitted(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_delegate->panelValidateCard(collect(), _save && _save->checked());
 	}, lifetime());
+	const auto refreshSensitiveText = [=] {
+		_hasSensitiveText = !_number->value().isEmpty()
+			|| !_cvc->value().isEmpty();
+	};
+	_number->textPossiblyChanged(
+	) | rpl::on_next(refreshSensitiveText, lifetime());
+	_cvc->textPossiblyChanged(
+	) | rpl::on_next(refreshSensitiveText, lifetime());
+	refreshSensitiveText();
 
 	return inner;
 }

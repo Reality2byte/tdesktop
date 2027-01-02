@@ -7,27 +7,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/edit_discussion_link_box.h"
 
-#include "lang/lang_keys.h"
+#include "apiwrap.h"
+#include "boxes/add_contact_box.h"
+#include "boxes/peer_list_box.h"
+#include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
+#include "lang/lang_keys.h"
+#include "main/main_session.h"
 #include "settings/settings_common.h" // AddButton.
-#include "data/data_changes.h"
-#include "ui/widgets/labels.h"
-#include "ui/vertical_list.h"
+#include "ui/boxes/confirm_box.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/vertical_layout.h"
-#include "ui/text/text_utilities.h" // Ui::Text::RichLangValue
-#include "boxes/peer_list_box.h"
-#include "ui/boxes/confirm_box.h"
-#include "boxes/add_contact_box.h"
-#include "apiwrap.h"
-#include "main/main_session.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+
+#include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
-#include "styles/style_boxes.h"
-#include "styles/style_info.h"
-#include "styles/style_settings.h"
 
 namespace {
 
@@ -81,7 +78,7 @@ Controller::Controller(
 		Data::PeerUpdate::Flag::FullInfo
 	) | rpl::filter([=](const Data::PeerUpdate &update) {
 		return (update.peer == _waitForFull);
-	}) | rpl::start_with_next([=](const Data::PeerUpdate &update) {
+	}) | rpl::on_next([=](const Data::PeerUpdate &update) {
 		choose(std::exchange(_waitForFull, nullptr));
 	}, lifetime());
 }
@@ -111,7 +108,7 @@ void Controller::prepare() {
 	if (_chat) {
 		appendRow(_chat);
 	} else {
-		for (const auto chat : _chats) {
+		for (const auto &chat : _chats) {
 			appendRow(chat);
 		}
 		if (_chats.size() >= kEnableSearchRowsCount) {
@@ -146,10 +143,10 @@ void Controller::choose(not_null<ChannelData*> chat) {
 	auto text = tr::lng_manage_discussion_group_sure(
 		tr::now,
 		lt_group,
-		Ui::Text::Bold(chat->name()),
+		tr::bold(chat->name()),
 		lt_channel,
-		Ui::Text::Bold(_channel->name()),
-		Ui::Text::WithEntities);
+		tr::bold(_channel->name()),
+		tr::marked);
 	if (!_channel->isPublic()) {
 		text.append(
 			"\n\n" + tr::lng_manage_linked_channel_private(tr::now));
@@ -161,7 +158,7 @@ void Controller::choose(not_null<ChannelData*> chat) {
 			text.append("\n\n");
 			text.append(tr::lng_manage_discussion_group_warning(
 				tr::now,
-				Ui::Text::RichLangValue));
+				tr::rich));
 		}
 	}
 	const auto sure = [=](Fn<void()> &&close) {
@@ -180,10 +177,10 @@ void Controller::choose(not_null<ChatData*> chat) {
 	auto text = tr::lng_manage_discussion_group_sure(
 		tr::now,
 		lt_group,
-		Ui::Text::Bold(chat->name()),
+		tr::bold(chat->name()),
 		lt_channel,
-		Ui::Text::Bold(_channel->name()),
-		Ui::Text::WithEntities);
+		tr::bold(_channel->name()),
+		tr::marked);
 	if (!_channel->isPublic()) {
 		text.append("\n\n" + tr::lng_manage_linked_channel_private(tr::now));
 	}
@@ -191,7 +188,7 @@ void Controller::choose(not_null<ChatData*> chat) {
 	text.append("\n\n");
 	text.append(tr::lng_manage_discussion_group_warning(
 		tr::now,
-		Ui::Text::RichLangValue));
+		tr::rich));
 	const auto sure = [=](Fn<void()> &&close) {
 		close();
 		const auto done = [=](not_null<ChannelData*> chat) {
@@ -213,15 +210,15 @@ void Controller::choose(not_null<ChatData*> chat) {
 	if (!channel->isBroadcast()) {
 		return tr::lng_manage_linked_channel_about(
 			lt_channel,
-			rpl::single(Ui::Text::Bold(chat->name())),
-			Ui::Text::WithEntities);
+			rpl::single(tr::bold(chat->name())),
+			tr::marked);
 	} else if (chat != nullptr) {
 		return tr::lng_manage_discussion_group_about_chosen(
 			lt_group,
-			rpl::single(Ui::Text::Bold(chat->name())),
-			Ui::Text::WithEntities);
+			rpl::single(tr::bold(chat->name())),
+			tr::marked);
 	}
-	return tr::lng_manage_discussion_group_about(Ui::Text::WithEntities);
+	return tr::lng_manage_discussion_group_about(tr::marked);
 }
 
 [[nodiscard]] object_ptr<Ui::BoxContent> EditDiscussionLinkBox(
@@ -361,5 +358,5 @@ void ShowForumForDiscussionError(
 	navigation->showToast(
 		tr::lng_forum_topics_no_discussion(
 			tr::now,
-			Ui::Text::RichLangValue));
+			tr::rich));
 }

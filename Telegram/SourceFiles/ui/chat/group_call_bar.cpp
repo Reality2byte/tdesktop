@@ -7,18 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/group_call_bar.h"
 
-#include "ui/chat/group_call_userpics.h"
-#include "ui/widgets/shadow.h"
-#include "ui/widgets/buttons.h"
-#include "ui/painter.h"
-#include "lang/lang_keys.h"
 #include "base/unixtime.h"
+#include "lang/lang_keys.h"
+#include "styles/palette.h"
+#include "ui/chat/group_call_userpics.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/shadow.h"
+#include "ui/painter.h"
+
+#include "styles/style_calls.h"
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
-#include "styles/style_calls.h"
 #include "styles/style_info.h" // st::topBarArrowPadding, like TopBarWidget.
 #include "styles/style_window.h" // st::columnMinimalWidthLeft
-#include "styles/palette.h"
 
 #include <QtGui/QtEvents>
 #include <QtCore/QLocale>
@@ -31,7 +32,7 @@ GroupCallScheduledLeft::GroupCallScheduledLeft(TimeId date)
 , _timer([=] { update(); }) {
 	update();
 	base::unixtime::updates(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		restart();
 	}, _lifetime);
 }
@@ -120,7 +121,7 @@ GroupCallBar::GroupCallBar(
 	_shadow->hide();
 
 	_wrap.entity()->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		QPainter(_wrap.entity()).fillRect(clip, st::historyPinnedBg);
 	}, lifetime());
 	_wrap.setAttribute(Qt::WA_OpaquePaintEvent);
@@ -131,7 +132,7 @@ GroupCallBar::GroupCallBar(
 
 	rpl::duplicate(
 		copy
-	) | rpl::start_with_next([=](GroupCallBarContent &&content) {
+	) | rpl::on_next([=](GroupCallBarContent &&content) {
 		_content = content;
 		_userpics->update(_content.users, !_wrap.isHidden());
 		_inner->update();
@@ -145,7 +146,7 @@ GroupCallBar::GroupCallBar(
 		copy
 	) | rpl::map([=](const GroupCallBarContent &content) {
 		return !content.shown;
-	}) | rpl::start_with_next_done([=](bool hidden) {
+	}) | rpl::on_next_done([=](bool hidden) {
 		_shouldBeShown = !hidden;
 		if (!_forceHidden) {
 			_wrap.toggle(_shouldBeShown, anim::type::normal);
@@ -200,9 +201,10 @@ void GroupCallBar::refreshScheduledProcess() {
 			_inner.get(),
 			_scheduledProcess->text(GroupCallScheduledLeft::Negative::Show),
 			st::groupCallTopBarOpen);
+		_open->setTextTransform(RoundButtonTextTransform::ToUpper);
 		setupRightButton(_open.get());
 		_open->widthValue(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			refreshOpenBrush();
 		}, _open->lifetime());
 	} else {
@@ -213,8 +215,8 @@ void GroupCallBar::refreshScheduledProcess() {
 void GroupCallBar::setupInner() {
 	_inner->resize(0, st::historyReplyHeight);
 	_inner->paintRequest(
-	) | rpl::start_with_next([=](QRect rect) {
-		auto p = Painter(_inner);
+	) | rpl::on_next([=](QRect rect) {
+		auto p = QPainter(_inner);
 		paint(p);
 	}, _inner->lifetime());
 
@@ -237,7 +239,7 @@ void GroupCallBar::setupInner() {
 	) | rpl::to_empty | rpl::start_to_stream(_barClicks, _inner->lifetime());
 
 	_wrap.geometryValue(
-	) | rpl::start_with_next([=](QRect rect) {
+	) | rpl::on_next([=](QRect rect) {
 		updateShadowGeometry(rect);
 		updateControlsGeometry(rect);
 	}, _inner->lifetime());
@@ -248,7 +250,7 @@ void GroupCallBar::setupRightButton(not_null<RoundButton*> button) {
 	rpl::combine(
 		_inner->widthValue(),
 		button->widthValue()
-	) | rpl::start_with_next([=](int outerWidth, int buttonWidth) {
+	) | rpl::on_next([=](int outerWidth, int buttonWidth) {
 		// Skip shadow of the bar above.
 		const auto top = (st::historyReplyHeight
 			- st::lineWidth
@@ -265,9 +267,13 @@ void GroupCallBar::setupRightButton(not_null<RoundButton*> button) {
 	}, button->lifetime());
 
 	button->clicks() | rpl::start_to_stream(_joinClicks, button->lifetime());
+
+	// This button is created and replaced deeper in the tree than the bars
+	// container watches, so it wouldn't be placed in the visual Tab order.
+	RefreshVisualTabOrder(button);
 }
 
-void GroupCallBar::paint(Painter &p) {
+void GroupCallBar::paint(QPainter &p) {
 	p.fillRect(_inner->rect(), st::historyComposeAreaBg);
 
 	const auto narrow = (_inner->width() < st::columnMinimalWidthLeft / 2);
@@ -277,7 +283,7 @@ void GroupCallBar::paint(Painter &p) {
 	}
 }
 
-void GroupCallBar::paintTitleAndStatus(Painter &p) {
+void GroupCallBar::paintTitleAndStatus(QPainter &p) {
 	const auto left = st::topBarArrowPadding.right();
 	const auto titleTop = st::msgReplyPadding.top();
 	const auto textTop = titleTop + st::msgServiceNameFont->height;
@@ -288,7 +294,8 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 
 	const auto available = (_join ? _join->x() : _open->x()) - left;
 	const auto titleWidth = font->width(_content.title);
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		left,
 		titleTop,
 		width,
@@ -331,7 +338,8 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 				time);
 		}
 	}();
-	p.drawTextLeft(
+	Ui::DrawTextLeft(
+		p,
 		left,
 		textTop,
 		width,
@@ -349,7 +357,7 @@ void GroupCallBar::paintTitleAndStatus(Painter &p) {
 			: tr::lng_group_call_no_members(tr::now)));
 }
 
-void GroupCallBar::paintUserpics(Painter &p) {
+void GroupCallBar::paintUserpics(QPainter &p) {
 	const auto size = st::historyGroupCallUserpics.size;
 	// Skip shadow of the bar above.
 	const auto top = (st::historyReplyHeight - st::lineWidth - size) / 2

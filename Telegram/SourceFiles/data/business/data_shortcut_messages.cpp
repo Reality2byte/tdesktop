@@ -8,16 +8,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/business/data_shortcut_messages.h"
 
 #include "api/api_hash.h"
+#include "api/api_text_entities.h"
 #include "apiwrap.h"
-#include "base/unixtime.h"
+#include "data/business/data_business_info.h"
+#include "data/data_messages.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
-#include "api/api_text_entities.h"
-#include "main/main_session.h"
+#include "data/data_user.h"
 #include "history/history.h"
 #include "history/history_item_components.h"
 #include "history/history_item_helpers.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
 
 namespace Data {
 namespace {
@@ -38,6 +39,16 @@ constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
 
 [[nodiscard]] bool TooEarlyForRequest(crl::time received) {
 	return (received > 0) && (received + kRequestTimeLimit > crl::now());
+}
+
+void ReloadMessageSettings(
+		not_null<Main::Session*> session,
+		BusinessShortcutId removedId) {
+	const auto &info = session->data().businessInfo();
+	if (info.awaySettings().shortcutId == removedId
+		|| info.greetingSettings().shortcutId == removedId) {
+		session->api().reloadFullPeer(session->user());
+	}
 }
 
 [[nodiscard]] MTPMessage PrepareMessage(
@@ -67,14 +78,19 @@ constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
 			data.vid(),
 			data.vfrom_id() ? *data.vfrom_id() : MTPPeer(),
 			MTPint(), // from_boosts_applied
+			MTPstring(), // from_rank
 			data.vpeer_id(),
 			data.vsaved_peer_id() ? *data.vsaved_peer_id() : MTPPeer(),
 			data.vfwd_from() ? *data.vfwd_from() : MTPMessageFwdHeader(),
 			MTP_long(data.vvia_bot_id().value_or_empty()),
 			MTP_long(data.vvia_business_bot_id().value_or_empty()),
+			data.vguestchat_via_from() ? *data.vguestchat_via_from() : MTPPeer(),
 			data.vreply_to() ? *data.vreply_to() : MTPMessageReplyHeader(),
 			data.vdate(),
 			data.vmessage(),
+			(data.vtranscription_timestamps()
+				? *data.vtranscription_timestamps()
+				: MTPVector<MTPTranscriptionTimestamp>()),
 			data.vmedia() ? *data.vmedia() : MTPMessageMedia(),
 			data.vreply_markup() ? *data.vreply_markup() : MTPReplyMarkup(),
 			(data.ventities()
@@ -96,7 +112,12 @@ constexpr auto kRequestTimeLimit = 60 * crl::time(1000);
 			MTP_long(data.vpaid_message_stars().value_or_empty()),
 			(data.vsuggested_post()
 				? *data.vsuggested_post()
-				: MTPSuggestedPost()));
+				: MTPSuggestedPost()),
+			MTP_int(data.vschedule_repeat_period().value_or_empty()),
+			MTP_string(qs(data.vsummary_from_language().value_or_empty())),
+			(data.vrich_message()
+				? *data.vrich_message()
+				: MTPRichMessage()));
 	});
 }
 
@@ -113,8 +134,22 @@ ShortcutMessages::ShortcutMessages(not_null<Session*> owner)
 	owner->itemRemoved(
 	) | rpl::filter([](not_null<const HistoryItem*> item) {
 		return item->isBusinessShortcut();
-	}) | rpl::start_with_next([=](not_null<const HistoryItem*> item) {
+	}) | rpl::on_next([=](not_null<const HistoryItem*> item) {
 		remove(item);
+	}, _lifetime);
+
+	_shortcutIdChanges.events(
+	) | rpl::on_next([=](ShortcutIdChange change) {
+		if (change.newId) {
+			for (auto &[oldId, newId] : _replacedIds) {
+				if (newId == change.oldId) {
+					newId = change.newId;
+				}
+			}
+			_replacedIds[change.oldId] = change.newId;
+		} else {
+			_replacedIds.remove(change.oldId);
+		}
 	}, _lifetime);
 }
 
@@ -177,6 +212,8 @@ void ShortcutMessages::updateShortcuts(const QVector<MTPQuickReply> &list) {
 void ShortcutMessages::mergeMessagesFromTo(
 		BusinessShortcutId fromId,
 		BusinessShortcutId toId) {
+	ReloadMessageSettings(_session, fromId);
+
 	auto &to = _data[toId];
 	const auto i = _data.find(fromId);
 	if (i == end(_data)) {
@@ -193,9 +230,10 @@ void ShortcutMessages::mergeMessagesFromTo(
 			destroy.emplace(item.get());
 		}
 	}
-	for (const auto &item : destroy) {
-		item->destroy();
-	}
+	_session->data().destroyMessagesWithCacheCleanup(
+		std::vector<not_null<HistoryItem*>>(
+			begin(destroy),
+			end(destroy)));
 	_data.remove(fromId);
 
 	cancelRequest(fromId);
@@ -338,21 +376,20 @@ void ShortcutMessages::apply(
 	if (!shortcutId) {
 		return;
 	}
-	auto i = _data.find(shortcutId);
+	const auto i = _data.find(shortcutId);
 	if (i == end(_data)) {
 		return;
 	}
+	auto items = std::vector<not_null<HistoryItem*>>();
+	items.reserve(update.vmessages().v.size());
 	for (const auto &id : update.vmessages().v) {
 		const auto &list = i->second;
 		const auto j = list.itemById.find(id.v);
 		if (j != end(list.itemById)) {
-			j->second->destroy();
-			i = _data.find(shortcutId);
-			if (i == end(_data)) {
-				break;
-			}
+			items.push_back(j->second);
 		}
 	}
+	_session->data().destroyMessagesWithCacheCleanup(items);
 	_updates.fire_copy(shortcutId);
 	updateCount(shortcutId);
 
@@ -365,10 +402,16 @@ void ShortcutMessages::apply(const MTPDupdateDeleteQuickReply &update) {
 	if (!shortcutId) {
 		return;
 	}
-	auto i = _data.find(shortcutId);
-	while (i != end(_data) && !i->second.itemById.empty()) {
-		i->second.itemById.back().second->destroy();
-		i = _data.find(shortcutId);
+	ReloadMessageSettings(_session, shortcutId);
+
+	const auto i = _data.find(shortcutId);
+	if (i != end(_data)) {
+		auto items = std::vector<not_null<HistoryItem*>>();
+		items.reserve(i->second.itemById.size());
+		for (const auto &entry : i->second.itemById) {
+			items.push_back(entry.second);
+		}
+		_session->data().destroyMessagesWithCacheCleanup(items);
 	}
 	_updates.fire_copy(shortcutId);
 	if (_data.contains(shortcutId)) {
@@ -388,7 +431,7 @@ void ShortcutMessages::apply(
 	auto &list = i->second;
 	const auto j = list.itemById.find(id);
 	if (j != end(list.itemById) || !IsServerMsgId(id)) {
-		local->destroy();
+		_session->data().destroyMessageWithCacheCleanup(local);
 	} else {
 		Assert(!list.itemById.contains(local->id));
 		local->setRealId(localMessageId(id));
@@ -400,6 +443,9 @@ void ShortcutMessages::appendSending(not_null<HistoryItem*> item) {
 	Expects(item->isSending());
 	Expects(item->isBusinessShortcut());
 
+	if (const auto shortcut = lookupShortcut(item->shortcutId())) {
+		item->setRealShortcutId(shortcut->id);
+	}
 	const auto shortcutId = item->shortcutId();
 	auto &list = _data[shortcutId];
 	list.items.emplace_back(item);
@@ -411,7 +457,7 @@ void ShortcutMessages::removeSending(not_null<HistoryItem*> item) {
 	Expects(item->isSending() || item->hasFailed());
 	Expects(item->isBusinessShortcut());
 
-	item->destroy();
+	_session->data().destroyMessageWithCacheCleanup(item);
 }
 
 rpl::producer<> ShortcutMessages::updates(BusinessShortcutId shortcutId) {
@@ -426,12 +472,15 @@ rpl::producer<> ShortcutMessages::updates(BusinessShortcutId shortcutId) {
 Data::MessagesSlice ShortcutMessages::list(BusinessShortcutId shortcutId) {
 	auto result = Data::MessagesSlice();
 	const auto i = _data.find(shortcutId);
-	if (i == end(_data)) {
-		const auto i = _requests.find(shortcutId);
-		if (i == end(_requests)) {
-			return result;
+	if (i == end(_data) || i->second.items.empty()) {
+		const auto j = _requests.find(shortcutId);
+		const auto requested = (j != end(_requests));
+		if (requested || i != end(_data)) {
+			result.skippedAfter = result.skippedBefore = 0;
 		}
-		result.fullCount = result.skippedAfter = result.skippedBefore = 0;
+		if (shortcutId < 0 || (requested && !j->second.requestId)) {
+			result.fullCount = 0; // Unknown until the server answers.
+		}
 		return result;
 	}
 	const auto &list = i->second.items;
@@ -484,8 +533,6 @@ auto ShortcutMessages::shortcutIdChanged() const
 }
 
 BusinessShortcutId ShortcutMessages::emplaceShortcut(QString name) {
-	Expects(_shortcutsLoaded);
-
 	for (auto &[id, shortcut] : _shortcuts.list) {
 		if (shortcut.name == name) {
 			return id;
@@ -496,11 +543,18 @@ BusinessShortcutId ShortcutMessages::emplaceShortcut(QString name) {
 	return result;
 }
 
-Shortcut ShortcutMessages::lookupShortcut(BusinessShortcutId id) const {
-	const auto i = _shortcuts.list.find(id);
-
-	Ensures(i != end(_shortcuts.list));
-	return i->second;
+std::optional<Shortcut> ShortcutMessages::lookupShortcut(
+		BusinessShortcutId id) const {
+	auto i = _shortcuts.list.find(id);
+	if (i == end(_shortcuts.list)) {
+		const auto j = _replacedIds.find(id);
+		if (j != end(_replacedIds)) {
+			i = _shortcuts.list.find(j->second);
+		}
+	}
+	return (i != end(_shortcuts.list))
+		? std::make_optional(i->second)
+		: std::nullopt;
 }
 
 BusinessShortcutId ShortcutMessages::lookupShortcutId(
@@ -561,21 +615,27 @@ void ShortcutMessages::editShortcut(
 }
 
 void ShortcutMessages::removeShortcut(BusinessShortcutId shortcutId) {
-	auto i = _data.find(shortcutId);
-	while (i != end(_data)) {
-		if (i->second.items.empty()) {
-			_data.erase(i);
-		} else {
-			i->second.items.front()->destroy();
+	const auto i = _data.find(shortcutId);
+	if (i != end(_data)) {
+		auto items = std::vector<not_null<HistoryItem*>>();
+		items.reserve(i->second.items.size());
+		for (const auto &item : i->second.items) {
+			items.push_back(item.get());
 		}
-		i = _data.find(shortcutId);
+		_session->data().destroyMessagesWithCacheCleanup(items);
 	}
+	_data.remove(shortcutId);
 	_shortcuts.list.remove(shortcutId);
 	_shortcutIdChanges.fire({ shortcutId, 0 });
 
-	_session->api().request(MTPmessages_DeleteQuickReplyShortcut(
+	const auto session = _session;
+	session->api().request(MTPmessages_DeleteQuickReplyShortcut(
 		MTP_int(shortcutId)
-	)).send();
+	)).done([=](const MTPBool &result) {
+		if (mtpIsTrue(result)) {
+			ReloadMessageSettings(session, shortcutId);
+		}
+	}).send();
 }
 
 void ShortcutMessages::cancelRequest(BusinessShortcutId shortcutId) {
@@ -644,6 +704,7 @@ void ShortcutMessages::parse(
 		}
 		updated(shortcutId, received, clear);
 	});
+	updateCount(shortcutId);
 }
 
 HistoryItem *ShortcutMessages::append(
@@ -660,12 +721,7 @@ HistoryItem *ShortcutMessages::append(
 			if (data.is_edit_hide()) {
 				existing->applyEdition(HistoryMessageEdition(_session, data));
 			} else {
-				existing->updateSentContent({
-					qs(data.vmessage()),
-					Api::EntitiesFromMTP(
-						_session,
-						data.ventities().value_or_empty())
-				}, data.vmedia());
+				existing->updateSentContent(data);
 				existing->updateReplyMarkup(
 					HistoryMessageMarkupData(data.vreply_markup()));
 				existing->updateForwardedInfo(data.vfwd_from());
@@ -714,11 +770,10 @@ void ShortcutMessages::updated(
 		BusinessShortcutId shortcutId,
 		const base::flat_set<not_null<HistoryItem*>> &added,
 		const base::flat_set<not_null<HistoryItem*>> &clear) {
-	if (!clear.empty()) {
-		for (const auto &item : clear) {
-			item->destroy();
-		}
-	}
+	_session->data().destroyMessagesWithCacheCleanup(
+		std::vector<not_null<HistoryItem*>>(
+			begin(clear),
+			end(clear)));
 	const auto i = _data.find(shortcutId);
 	if (i != end(_data)) {
 		sort(i->second);
@@ -738,7 +793,8 @@ void ShortcutMessages::remove(not_null<const HistoryItem*> item) {
 	Assert(i != end(_data));
 	auto &list = i->second;
 
-	if (!item->isSending() && !item->hasFailed()) {
+	const auto wasOnServer = !item->isSending() && !item->hasFailed();
+	if (wasOnServer) {
 		list.itemById.remove(lookupId(item));
 	}
 	const auto k = ranges::find(list.items, item, &OwnedItem::get);
@@ -748,9 +804,13 @@ void ShortcutMessages::remove(not_null<const HistoryItem*> item) {
 
 	if (list.items.empty()) {
 		_data.erase(i);
+	} else if (ranges::contains(list.items, nullptr, &OwnedItem::get)) {
+		return; // mergeMessagesFromTo() is moving the messages out.
 	}
 	_updates.fire_copy(shortcutId);
-	updateCount(shortcutId);
+	if (wasOnServer) {
+		updateCount(shortcutId);
+	}
 }
 
 uint64 ShortcutMessages::countListHash(const List &list) const {
@@ -776,10 +836,14 @@ uint64 ShortcutMessages::countListHash(const List &list) const {
 MTPInputQuickReplyShortcut ShortcutIdToMTP(
 		not_null<Main::Session*> session,
 		BusinessShortcutId id) {
-	return id
-		? MTP_inputQuickReplyShortcut(MTP_string(
-			session->data().shortcutMessages().lookupShortcut(id).name))
-		: MTPInputQuickReplyShortcut();
+	if (!id) {
+		return MTPInputQuickReplyShortcut();
+	}
+	const auto &messages = session->data().shortcutMessages();
+	const auto shortcut = messages.lookupShortcut(id);
+	return shortcut
+		? MTP_inputQuickReplyShortcut(MTP_string(shortcut->name))
+		: MTP_inputQuickReplyShortcutId(MTP_int(id));
 }
 
 } // namespace Data

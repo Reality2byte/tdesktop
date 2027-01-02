@@ -22,15 +22,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_stories.h"
 #include "data/data_thread.h"
 #include "data/data_user.h"
+#include "history/view/history_view_context_menu.h" // CopyStoryLink.
 #include "history/history.h"
 #include "history/history_item_helpers.h" // GetErrorForSending.
-#include "history/view/history_view_context_menu.h" // CopyStoryLink.
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "settings/settings_credits_graphics.h"
-#include "ui/boxes/confirm_box.h"
-#include "ui/text/text_utilities.h"
-#include "styles/style_calls.h"
 
 namespace Media::Stories {
 
@@ -48,6 +45,10 @@ namespace Media::Stories {
 		return { nullptr };
 	}
 	const auto canCopyLink = story->hasDirectLink();
+	const auto shareJustLink = (story->call() != nullptr);
+	if (!canCopyLink && shareJustLink) {
+		return { nullptr };
+	}
 
 	auto copyCallback = [=] {
 		const auto story = resolve();
@@ -65,10 +66,16 @@ namespace Media::Stories {
 	};
 	const auto state = std::make_shared<State>();
 	auto filterCallback = [=](not_null<Data::Thread*> thread) {
+		if (thread->peer()->isSecretChat()) {
+			return false;
+		}
 		if (const auto user = thread->peer()->asUser()) {
 			if (user->canSendIgnoreMoneyRestrictions()) {
 				return true;
 			}
+		}
+		if (shareJustLink) {
+			return ::Data::CanSend(thread, ChatRestriction::SendOther);
 		}
 		return Data::CanSend(thread, ChatRestriction::SendPhotos)
 			&& Data::CanSend(thread, ChatRestriction::SendVideos);
@@ -77,7 +84,15 @@ namespace Media::Stories {
 		? Fn<void()>(std::move(copyCallback))
 		: Fn<void()>();
 	auto countMessagesCallback = [=](const TextWithTags &comment) {
-		return comment.text.isEmpty() ? 1 : 2;
+		if (!shareJustLink) {
+			return 1 + CountSharedTextParts(session, comment);
+		}
+		const auto story = resolve();
+		return story
+			? CountSharedTextParts(
+				session,
+				ShareLinkText(session->api().directStoryLink(story), comment))
+			: 0;
 	};
 	auto submitCallback = [=](
 			std::vector<not_null<Data::Thread*>> &&result,
@@ -92,25 +107,46 @@ namespace Media::Stories {
 		if (!story) {
 			return;
 		}
+		if (ranges::any_of(result, [](const auto thread) {
+				return thread->peer()->isSecretChat();
+			})) {
+			show->showToast(tr::lng_secret_forward_unavailable(tr::now));
+			return;
+		}
 		const auto peer = story->peer();
 		const auto error = GetErrorForSending(
 			result,
-			{ .story = story, .text = &comment });
+			{ .story = shareJustLink ? nullptr : story, .text = &comment });
 		if (error.error) {
 			show->showBox(MakeSendErrorBox(error, result.size() > 1));
 			return;
 		} else if (!checkPaid()) {
 			return;
+		} else if (shareJustLink) {
+			const auto text = ShareLinkText(
+				session->api().exportDirectStoryLink(story),
+				std::move(comment));
+			auto &api = show->session().api();
+			for (const auto &thread : result) {
+				auto message = Api::MessageToSend(
+					Api::SendAction::FromOutsideChat(thread, options));
+				message.textWithTags = text;
+				api.sendMessage(std::move(message));
+			}
+			show->showToast(tr::lng_share_done(tr::now));
+			show->hideLayer();
+			return;
 		}
 
-		const auto api = &story->owner().session().api();
+		const auto api = &story->session().api();
 		auto &histories = story->owner().histories();
-		for (const auto thread : result) {
-			const auto action = Api::SendAction(thread, options);
+		for (const auto &thread : result) {
+			const auto action = Api::SendAction::FromOutsideChat(
+				thread,
+				options);
 			if (!comment.text.isEmpty()) {
 				auto message = Api::MessageToSend(action);
 				message.textWithTags = comment;
-				message.action.clearDraft = false;
 				api->sendMessage(std::move(message));
 			}
 			const auto session = &thread->session();
@@ -128,6 +164,9 @@ namespace Media::Stories {
 			}
 			if (options.scheduled) {
 				sendFlags |= SendFlag::f_schedule_date;
+				if (options.scheduleRepeatPeriod) {
+					sendFlags |= SendFlag::f_schedule_repeat_period;
+				}
 			}
 			if (options.shortcutId) {
 				sendFlags |= SendFlag::f_quick_reply_shortcut;
@@ -162,14 +201,16 @@ namespace Media::Stories {
 				randomId,
 				Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
 					MTP_flags(sendFlags),
-					threadPeer->input,
+					threadPeer->input(),
 					Data::Histories::ReplyToPlaceholder(),
-					MTP_inputMediaStory(peer->input, MTP_int(id.story)),
+					MTP_inputMediaStory(peer->input(), MTP_int(id.story)),
 					MTPstring(),
+					MTPVector<MTPTranscriptionTimestamp>(), // transcription_timestamps
 					MTP_long(randomId),
 					MTPReplyMarkup(),
 					MTPVector<MTPMessageEntity>(),
 					MTP_int(options.scheduled),
+					MTP_int(options.scheduleRepeatPeriod),
 					MTP_inputPeerEmpty(),
 					Data::ShortcutIdToMTP(session, options.shortcutId),
 					MTP_long(options.effectId),
@@ -194,6 +235,13 @@ namespace Media::Stories {
 	return Box<ShareBox>(ShareBox::Descriptor{
 		.session = session,
 		.copyCallback = std::move(copyLinkCallback),
+		.qrLink = [=] {
+			const auto story = resolve();
+			return (story && story->hasDirectLink())
+				? session->api().exportDirectStoryLink(story)
+				: QString();
+		},
+		.qrPeer = story->peer(),
 		.countMessagesCallback = std::move(countMessagesCallback),
 		.submitCallback = std::move(submitCallback),
 		.filterCallback = std::move(filterCallback),
@@ -262,6 +310,17 @@ object_ptr<Ui::BoxContent> PrepareShareAtTimeBox(
 	return Box<ShareBox>(ShareBox::Descriptor{
 		.session = session,
 		.copyCallback = std::move(copyLinkCallback),
+		.qrLink = [=] {
+			const auto item = owner->message(id);
+			return (item && item->hasDirectLink())
+				? session->api().exportDirectMessageLink(
+					item,
+					false,
+					false,
+					videoTimestamp)
+				: QString();
+		},
+		.qrPeer = history->peer,
 		.countMessagesCallback = ShareBox::DefaultForwardCountMessages(
 			history,
 			{ id }),

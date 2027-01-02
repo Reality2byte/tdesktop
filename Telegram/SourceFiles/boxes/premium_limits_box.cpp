@@ -7,36 +7,35 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/premium_limits_box.h"
 
-#include "ui/boxes/confirm_box.h"
-#include "ui/controls/peer_list_dummy.h"
-#include "ui/effects/premium_bubble.h"
-#include "ui/effects/premium_graphics.h"
-#include "ui/widgets/checkbox.h"
-#include "ui/wrap/padding_wrap.h"
-#include "ui/text/text_utilities.h"
-#include "ui/vertical_list.h"
-#include "main/main_session.h"
-#include "main/main_account.h"
-#include "main/main_domain.h"
-#include "boxes/peer_list_controllers.h"
+#include "apiwrap.h"
+#include "base/unixtime.h"
 #include "boxes/peers/prepare_short_info_box.h" // PrepareShortInfoBox
-#include "window/window_session_controller.h"
-#include "data/data_chat_filters.h"
-#include "data/data_user.h"
+#include "boxes/peer_list_controllers.h"
 #include "data/data_channel.h"
+#include "data/data_chat_filters.h"
+#include "data/data_folder.h"
 #include "data/data_forum.h"
+#include "data/data_premium_limits.h"
 #include "data/data_saved_messages.h"
 #include "data/data_session.h"
-#include "data/data_folder.h"
-#include "data/data_premium_limits.h"
+#include "data/data_user.h"
 #include "lang/lang_keys.h"
-#include "settings/settings_premium.h" // ShowPremium.
-#include "base/unixtime.h"
-#include "apiwrap.h"
-#include "styles/style_premium.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "settings/sections/settings_premium.h" // ShowPremium.
+#include "ui/boxes/confirm_box.h"
+#include "ui/effects/premium_bubble.h"
+#include "ui/effects/premium_graphics.h"
+#include "ui/effects/skeleton_rows.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/vertical_list.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
-#include "styles/style_info.h"
+#include "styles/style_premium.h"
+#include "styles/style_premium_limits.h"
 #include "styles/style_settings.h"
 
 namespace {
@@ -45,7 +44,7 @@ struct InfographicDescriptor {
 	float64 defaultLimit = 0;
 	float64 current = 0;
 	float64 premiumLimit = 0;
-	const style::icon *icon;
+	const style::icon *icon = nullptr;
 	std::optional<tr::phrase<lngtag_count>> phrase;
 	bool complexRatio = false;
 };
@@ -366,11 +365,11 @@ void PublicsController::rowRightActionClicked(not_null<PeerListRow*> row) {
 		}
 		*once = true;
 		peer->session().api().request(MTPchannels_UpdateUsername(
-			peer->asChannel()->inputChannel,
+			peer->asChannel()->inputChannel(),
 			MTP_string()
 		)).done([=] {
 			peer->session().api().request(MTPchannels_DeactivateAllUsernames(
-				peer->asChannel()->inputChannel
+				peer->asChannel()->inputChannel()
 			)).done([=] {
 				closeBox();
 				close();
@@ -517,13 +516,13 @@ void SimplePinsLimitBox(
 		tr::lng_filter_pin_limit1(
 			lt_count,
 			rpl::single(premium ? premiumLimit : defaultLimit),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
 			? rpl::single(TextWithEntities())
 			: tr::lng_filter_pin_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -556,13 +555,13 @@ void ChannelsLimitBox(
 		tr::lng_channels_limit1(
 			lt_count,
 			rpl::single(current),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
-			? tr::lng_channels_limit2_final(Ui::Text::RichLangValue)
+			? tr::lng_channels_limit2_final(tr::rich)
 			: tr::lng_channels_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return a.append(QChar(' ')).append(std::move(b));
 	});
@@ -585,23 +584,26 @@ void ChannelsLimitBox(
 
 	const auto content = box->addRow(
 		object_ptr<PeerListContent>(box, controller),
-		{});
+		style::margins());
 	delegate->setContent(content);
 	controller->setDelegate(delegate);
 
 	const auto count = 100;
 	const auto placeholder = box->addRow(
-		object_ptr<PeerListDummy>(box, count, st::defaultPeerList),
-		{});
+		Ui::Skeleton::CreateStaticPeerRows(
+			box,
+			st::defaultPeerList.item,
+			count),
+		style::margins());
 
 	using namespace rpl::mappers;
 	controller->countValue(
-	) | rpl::filter(_1 > 0) | rpl::start_with_next([=] {
+	) | rpl::filter(_1 > 0) | rpl::on_next([=] {
 		delete placeholder;
 	}, placeholder->lifetime());
 
 	delegate->selectedCountChanges(
-	) | rpl::start_with_next([=](int count) {
+	) | rpl::on_next([=](int count) {
 		const auto leave = [=](const base::flat_set<PeerListRowId> &ids) {
 			for (const auto rowId : ids) {
 				const auto id = peerToChannel(PeerId(rowId));
@@ -646,13 +648,13 @@ void PublicLinksLimitBox(
 		tr::lng_links_limit1(
 			lt_count,
 			rpl::single(current),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
-			? tr::lng_links_limit2_final(Ui::Text::RichLangValue)
+			? tr::lng_links_limit2_final(tr::rich)
 			: tr::lng_links_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return a.append(QChar(' ')).append(std::move(b));
 	});
@@ -676,18 +678,21 @@ void PublicLinksLimitBox(
 
 	const auto content = box->addRow(
 		object_ptr<PeerListContent>(box, controller),
-		{});
+		style::margins());
 	delegate->setContent(content);
 	controller->setDelegate(delegate);
 
 	const auto count = defaultLimit;
 	const auto placeholder = box->addRow(
-		object_ptr<PeerListDummy>(box, count, st::defaultPeerList),
-		{});
+		Ui::Skeleton::CreateStaticPeerRows(
+			box,
+			st::defaultPeerList.item,
+			count),
+		style::margins());
 
 	using namespace rpl::mappers;
 	controller->countValue(
-	) | rpl::filter(_1 > 0) | rpl::start_with_next([=] {
+	) | rpl::filter(_1 > 0) | rpl::on_next([=] {
 		delete placeholder;
 	}, placeholder->lifetime());
 }
@@ -714,13 +719,13 @@ void FilterChatsLimitBox(
 			: tr::lng_filter_chats_exlude_limit1)(
 				lt_count,
 				rpl::single(premium ? premiumLimit : defaultLimit),
-				Ui::Text::RichLangValue),
+				tr::rich),
 		((premium || !premiumPossible)
 			? rpl::single(TextWithEntities())
 			: tr::lng_filter_chats_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -752,13 +757,13 @@ void FilterLinksLimitBox(
 		tr::lng_filter_links_limit1(
 			lt_count,
 			rpl::single(premium ? premiumLimit : defaultLimit),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
 			? rpl::single(TextWithEntities())
 			: tr::lng_filter_links_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -801,13 +806,13 @@ void FiltersLimitBox(
 		tr::lng_filters_limit1(
 			lt_count,
 			rpl::single(premium ? premiumLimit : defaultLimit),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
 			? rpl::single(TextWithEntities())
 			: tr::lng_filters_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -840,13 +845,13 @@ void ShareableFiltersLimitBox(
 		tr::lng_filter_shared_limit1(
 			lt_count,
 			rpl::single(premium ? premiumLimit : defaultLimit),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((premium || !premiumPossible)
 			? rpl::single(TextWithEntities())
 			: tr::lng_filter_shared_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -929,7 +934,7 @@ void ForumPinsLimitBox(
 	auto text = tr::lng_forum_pin_limit(
 		lt_count,
 		rpl::single(current),
-		Ui::Text::RichLangValue);
+		tr::rich);
 	SimpleLimitBox(
 		box,
 		nullptr,
@@ -962,13 +967,13 @@ void CaptionLimitBox(
 		tr::lng_caption_limit1(
 			lt_count,
 			rpl::single(currentLimit),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		(!premiumPossible
 			? rpl::single(TextWithEntities())
 			: tr::lng_caption_limit2(
 				lt_count,
 				rpl::single(premiumLimit),
-				Ui::Text::RichLangValue))
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -1035,14 +1040,14 @@ void FileSizeLimitBox(
 	auto text = rpl::combine(
 		tr::lng_file_size_limit1(
 			lt_size,
-			rpl::single(Ui::Text::Bold(gb(showLimit))),
-			Ui::Text::RichLangValue),
+			rpl::single(tr::bold(gb(showLimit))),
+			tr::rich),
 		(!premiumPossible
 			? rpl::single(TextWithEntities())
 			: tr::lng_file_size_limit2(
 				lt_size,
-				rpl::single(Ui::Text::Bold(gb(premiumGb))),
-				Ui::Text::RichLangValue))
+				rpl::single(tr::bold(gb(premiumGb))),
+				tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return a.append(QChar(' ')).append(std::move(b));
 	});
@@ -1090,10 +1095,10 @@ void AccountsLimitBox(
 		tr::lng_accounts_limit1(
 			lt_count,
 			rpl::single<float64>(current),
-			Ui::Text::RichLangValue),
+			tr::rich),
 		((!premiumPossible || current > premiumLimit)
 			? rpl::single(TextWithEntities())
-			: tr::lng_accounts_limit2(Ui::Text::RichLangValue))
+			: tr::lng_accounts_limit2(tr::rich))
 	) | rpl::map([](TextWithEntities &&a, TextWithEntities &&b) {
 		return b.text.isEmpty()
 			? a
@@ -1115,18 +1120,20 @@ void AccountsLimitBox(
 		(!premiumPossible
 			? (current * 2)
 			: (current > defaultLimit)
-			? (current + 1)
+			? std::min(current + 1, premiumLimit)
 			: (defaultLimit * 2)),
 		ChooseBubbleType(premiumPossible),
 		std::nullopt,
 		&st::premiumIconAccounts);
 	Ui::AddSkip(top, st::premiumLineTextSkip);
 	if (premiumPossible) {
+		const auto nextMax = std::max(current, defaultLimit) + 1;
 		Ui::Premium::AddLimitRow(
 			top,
 			st::defaultPremiumLimits,
-			(QString::number(std::max(current, defaultLimit) + 1)
-				+ ((current + 1 == premiumLimit) ? "" : "+")),
+			((nextMax >= premiumLimit)
+				? QString::number(premiumLimit)
+				: (QString::number(nextMax) + QChar('+'))),
 			QString::number(defaultLimit));
 		Ui::AddSkip(top, st::premiumInfographicPadding.bottom());
 	}
@@ -1162,7 +1169,7 @@ void AccountsLimitBox(
 			return;
 		}
 		*switchingLifetime = session->domain().activeSessionChanges(
-		) | rpl::start_with_next([=](Main::Session *session) mutable {
+		) | rpl::on_next([=](Main::Session *session) mutable {
 			if (session) {
 				Settings::ShowPremium(session, ref);
 			}

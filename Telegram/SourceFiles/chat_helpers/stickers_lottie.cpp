@@ -7,22 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "chat_helpers/stickers_lottie.h"
 
-#include "lottie/lottie_single_player.h"
-#include "lottie/lottie_multi_player.h"
 #include "data/stickers/data_stickers_set.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
-#include "data/data_session.h"
 #include "data/data_file_origin.h"
+#include "data/data_session.h"
+#include "history/view/media/history_view_media_common.h"
+#include "lottie/lottie_multi_player.h"
+#include "lottie/lottie_single_player.h"
+#include "main/main_session.h"
+#include "media/clip/media_clip_reader.h"
 #include "storage/cache/storage_cache_database.h"
 #include "storage/localimageloader.h"
-#include "history/view/media/history_view_media_common.h"
-#include "media/clip/media_clip_reader.h"
 #include "ui/chat/attach/attach_prepare.h"
 #include "ui/effects/path_shift_gradient.h"
 #include "ui/image/image_location_factory.h"
 #include "ui/painter.h"
-#include "main/main_session.h"
 
 #include <xxhash.h>
 
@@ -324,18 +324,14 @@ QSize ComputeStickerSize(not_null<DocumentData*> document, QSize box) {
 not_null<DocumentData*> GenerateLocalSticker(
 		not_null<Main::Session*> session,
 		const QString &path) {
-	auto task = FileLoadTask(
-		session,
-		path,
-		QByteArray(),
-		nullptr,
-		nullptr,
-		SendMediaType::File,
-		FileLoadTo(0, {}, {}, 0),
-		{},
-		false,
-		nullptr,
-		LocalStickerId(path));
+	auto task = FileLoadTask(FileLoadTask::Args{
+		.session = session,
+		.filepath = path,
+		.type = SendMediaType::File,
+		.to = FileLoadTo(0, {}, {}, 0),
+		.caption = {},
+		.idOverride = LocalStickerId(path),
+	});
 	task.process({ .generateGoodThumbnail = false });
 	const auto result = task.peekResult();
 	Assert(result != nullptr);
@@ -353,10 +349,42 @@ not_null<DocumentData*> GenerateLocalSticker(
 
 not_null<DocumentData*> GenerateLocalTgsSticker(
 		not_null<Main::Session*> session,
-		const QString &name) {
+		const QString &name,
+		bool useTextColor) {
+	const auto cache = [&] {
+		struct Session {
+			base::weak_ptr<Main::Session> session;
+			base::flat_map<QString, not_null<DocumentData*>> cache;
+		};
+		static auto Map = std::vector<Session>();
+		for (auto i = begin(Map); i != end(Map);) {
+			if (const auto strong = i->session.get()) {
+				if (strong == session) {
+					return &i->cache;
+				}
+				++i;
+			} else {
+				i = Map.erase(i);
+			}
+		}
+		Map.push_back({ .session = session });
+		return &Map.back().cache;
+	}();
+
+	const auto key = useTextColor ? (name + u"/:/1"_q) : name;
+	const auto i = cache->find(key);
+	if (i != end(*cache)) {
+		return i->second;
+	}
+
 	const auto result = GenerateLocalSticker(
 		session,
 		u":/animations/"_q + name + u".tgs"_q);
+	if (useTextColor) {
+		result->overrideEmojiUsesTextColor(true);
+	}
+
+	cache->emplace(key, result);
 
 	Ensures(result->sticker()->isLottie());
 	return result;

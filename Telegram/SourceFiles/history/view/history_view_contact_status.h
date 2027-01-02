@@ -7,9 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-#include "ui/wrap/slide_wrap.h"
 #include "ui/widgets/shadow.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/rp_widget.h"
 
 namespace Data {
 class ForumTopic;
@@ -93,9 +93,14 @@ private:
 			UnarchiveOrReport,
 			SharePhoneNumber,
 			RequestChatInfo,
+			SetBotPhoto,
+			BotInvite,
+			Spam,
 		};
 		Type type = Type::None;
 		int starsPerMessage = 0;
+		UserData *botInviter = nullptr;
+		UserData *botOwner = nullptr;
 		QString requestChatName;
 		TimeId requestDate = 0;
 		bool requestChatIsBroadcast = false;
@@ -105,12 +110,15 @@ private:
 	void setupHandlers(not_null<PeerData*> peer);
 	void setupAddHandler(not_null<UserData*> user);
 	void setupBlockHandler(not_null<UserData*> user);
+	void setupNotSpamHandler(not_null<UserData*> user);
 	void setupShareHandler(not_null<UserData*> user);
 	void setupUnarchiveHandler(not_null<PeerData*> peer);
 	void setupReportHandler(not_null<PeerData*> peer);
+	void showBotInviteReportBox(not_null<UserData*> bot);
 	void setupCloseHandler(not_null<PeerData*> peer);
 	void setupRequestInfoHandler(not_null<PeerData*> peer);
 	void setupEmojiStatusHandler(not_null<PeerData*> peer);
+	void setupSetBotPhotoHandler(not_null<UserData*> user);
 
 	static rpl::producer<State> PeerState(not_null<PeerData*> peer);
 
@@ -208,7 +216,7 @@ private:
 
 	const not_null<Window::SessionController*> _controller;
 	const not_null<UserData*> _user;
-	rpl::variable<int> _paidAlready;
+	std::shared_ptr<rpl::variable<int>> _paidAlready;
 	State _state;
 	QPointer<Bar> _inner;
 	SlidingBar _bar;

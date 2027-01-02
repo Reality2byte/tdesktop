@@ -7,9 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/stories/info_stories_provider.h"
 
-#include "info/media/info_media_widget.h"
-#include "info/media/info_media_list_section.h"
-#include "info/info_controller.h"
+#include "core/application.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
 #include "data/data_document.h"
@@ -17,14 +15,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_session.h"
 #include "data/data_stories.h"
 #include "data/data_stories_ids.h"
-#include "main/main_account.h"
-#include "main/main_session.h"
+#include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "history/history.h"
-#include "core/application.h"
-#include "storage/storage_shared_media.h"
+#include "info/media/info_media_list_section.h"
+#include "info/media/info_media_widget.h"
+#include "info/info_controller.h"
 #include "layout/layout_selection.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+
 #include "styles/style_info.h"
 
 namespace Info::Stories {
@@ -49,9 +49,10 @@ Provider::Provider(not_null<AbstractController*> controller)
 : _controller(controller)
 , _peer(controller->key().storiesPeer())
 , _history(_peer->owner().history(_peer))
-, _tab(controller->key().storiesTab()) {
+, _albumId(controller->key().storiesAlbumId())
+, _addingToAlbumId(controller->key().storiesAddToAlbumId()) {
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		for (auto &layout : _layouts) {
 			layout.second.item->invalidateCache();
 		}
@@ -61,7 +62,7 @@ Provider::Provider(not_null<AbstractController*> controller)
 		Data::StoryUpdate::Flag::Destroyed
 	) | rpl::filter([=](const Data::StoryUpdate &update) {
 		return update.story->peer() == _peer;
-	}) | rpl::start_with_next([=](const Data::StoryUpdate &update) {
+	}) | rpl::on_next([=](const Data::StoryUpdate &update) {
 		storyRemoved(update.story);
 	}, _lifetime);
 }
@@ -158,7 +159,7 @@ void Provider::checkPreload(
 		if (!preloadRequired) {
 			auto delta = _slice.distance(_aroundId, id);
 			Assert(delta != std::nullopt);
-			preloadRequired = (qAbs(*delta) >= minIdDelta);
+			preloadRequired = (std::abs(*delta) >= minIdDelta);
 		}
 		if (preloadRequired) {
 			_idsLimit = preloadIdsLimit;
@@ -177,15 +178,16 @@ void Provider::checkPreload(
 void Provider::setSearchQuery(QString query) {
 }
 
+void Provider::jumpToMessage(MsgId messageId, Fn<void(FullMsgId)>) {
+}
+
 void Provider::refreshViewer() {
 	_viewerLifetime.destroy();
-	const auto idForViewer = _aroundId;
-	auto ids = (_tab == Tab::Saved)
-		? Data::SavedStoriesIds(_peer, idForViewer, _idsLimit)
-		: Data::ArchiveStoriesIds(_peer, idForViewer, _idsLimit);
+	const auto aroundId = _aroundId;
+	auto ids = Data::AlbumStoriesIds(_peer, _albumId, aroundId, _idsLimit);
 	std::move(
 		ids
-	) | rpl::start_with_next([=](Data::StoriesIdsSlice &&slice) {
+	) | rpl::on_next([=](Data::StoriesIdsSlice &&slice) {
 		if (!slice.fullCount()) {
 			// Don't display anything while full count is unknown.
 			return;
@@ -195,8 +197,8 @@ void Provider::refreshViewer() {
 		auto nearestId = std::optional<StoryId>();
 		for (auto i = 0; i != _slice.size(); ++i) {
 			if (!nearestId
-				|| std::abs(*nearestId - idForViewer)
-					> std::abs(_slice[i] - idForViewer)) {
+				|| std::abs(*nearestId - aroundId)
+					> std::abs(_slice[i] - aroundId)) {
 				nearestId = _slice[i];
 			}
 		}
@@ -248,13 +250,16 @@ void Provider::markLayoutsStale() {
 }
 
 void Provider::clearStaleLayouts() {
+	const auto keepSelection = (_addingToAlbumId != 0);
 	for (auto i = _layouts.begin(); i != _layouts.end();) {
 		if (i->second.stale) {
 			_peer->owner().stories().unregisterPolling(
 				{ _peer->id, i->first },
 				Data::Stories::Polling::Chat);
 			_layoutRemoved.fire(i->second.item.get());
-			const auto taken = _items.take(i->first);
+			const auto taken = keepSelection
+				? std::nullopt
+				: _items.take(i->first);
 			i = _layouts.erase(i);
 		} else {
 			++i;
@@ -267,7 +272,11 @@ rpl::producer<not_null<BaseLayout*>> Provider::layoutRemoved() {
 }
 
 BaseLayout *Provider::lookupLayout(const HistoryItem *item) {
-	return nullptr;
+	if (!item || !isMyItem(item)) {
+		return nullptr;
+	}
+	const auto i = _layouts.find(StoryIdFromMsgId(item->id));
+	return (i != end(_layouts)) ? i->second.item.get() : nullptr;
 }
 
 bool Provider::isMyItem(not_null<const HistoryItem*> item) {
@@ -277,20 +286,23 @@ bool Provider::isMyItem(not_null<const HistoryItem*> item) {
 bool Provider::isAfter(
 		not_null<const HistoryItem*> a,
 		not_null<const HistoryItem*> b) {
-	return (a->id < b->id);
+	const auto first = lookupLayout(a);
+	const auto second = lookupLayout(b);
+	return first && second && (first->position() > second->position());
 }
 
 void Provider::storyRemoved(not_null<Data::Story*> story) {
 	Expects(story->peer() == _peer);
 
-	if (const auto i = _layouts.find(story->id()); i != end(_layouts)) {
+	const auto id = story->id();
+	// The list may refresh itself from layoutRemoved(), without this story.
+	const auto item = _items.take(id);
+	if (const auto node = _layouts.extract(id)) {
 		_peer->owner().stories().unregisterPolling(
 			story,
 			Data::Stories::Polling::Chat);
-		_layoutRemoved.fire(i->second.item.get());
-		_layouts.erase(i);
+		_layoutRemoved.fire(node.mapped().item.get());
 	}
-	_items.remove(story->id());
 }
 
 BaseLayout *Provider::getLayout(
@@ -344,10 +356,20 @@ std::unique_ptr<BaseLayout> Provider::createLayout(
 		}
 		return nullptr;
 	};
+
+	const auto peer = item->history()->peer;
+	const auto channel = peer->asChannel();
+	const auto showPinned = (_albumId == Data::kStoriesAlbumIdSaved);
+	const auto showHidden = peer->isSelf()
+		|| (channel && channel->canEditStories());
+
 	using namespace Overview::Layout;
 	const auto options = MediaOptions{
-		.pinned = item->isPinned(),
 		.story = true,
+		.storyPinned = showPinned && item->isPinned(),
+		.storyShowPinned = showPinned,
+		.storyHidden = showHidden && !item->storyInProfile(),
+		.storyShowHidden = showHidden,
 	};
 	if (const auto photo = getPhoto()) {
 		return std::make_unique<Photo>(delegate, item, photo, options);
@@ -368,7 +390,7 @@ ListItemSelectionData Provider::computeSelectionData(
 		TextSelection selection) {
 	auto result = ListItemSelectionData(selection);
 	const auto id = item->id;
-	if (!IsStoryMsgId(id)) {
+	if (_addingToAlbumId || !IsStoryMsgId(id)) {
 		return result;
 	}
 	const auto peer = item->history()->peer;
@@ -380,6 +402,7 @@ ListItemSelectionData Provider::computeSelectionData(
 		result.canForward = peer->isSelf() && story->canShare();
 		result.canDelete = story->canDelete();
 		result.canUnpinStory = story->pinnedToTop();
+		result.storyInProfile = story->inProfile();
 	}
 	result.canToggleStoryPin = peer->isSelf()
 		|| (channel && channel->canEditStories());
@@ -392,23 +415,18 @@ void Provider::applyDragSelection(
 		bool skipFrom,
 		not_null<const HistoryItem*> tillItem,
 		bool skipTill) {
-	const auto fromId = fromItem->id - (skipFrom ? 1 : 0);
-	const auto tillId = tillItem->id - (skipTill ? 0 : 1);
-	for (auto i = selected.begin(); i != selected.end();) {
-		const auto itemId = i->first->id;
-		if (itemId > fromId || itemId <= tillId) {
-			i = selected.erase(i);
-		} else {
-			++i;
-		}
+	selected.clear();
+	const auto from = lookupLayout(fromItem);
+	const auto till = lookupLayout(tillItem);
+	if (!from || !till) {
+		return;
 	}
-	for (auto &layoutItem : _layouts) {
-		const auto storyId = layoutItem.first;
-		const auto id = StoryIdToMsgId(storyId);
-		if (id <= fromId && id > tillId) {
-			const auto i = _items.find(storyId);
-			Assert(i != end(_items));
-			const auto item = i->second.get();
+	const auto first = from->position() + (skipFrom ? 1 : 0);
+	const auto last = till->position() - (skipTill ? 1 : 0);
+	for (const auto &[id, layout] : _layouts) {
+		const auto position = layout.item->position();
+		if (position >= first && position <= last) {
+			const auto item = layout.item->getItem();
 			ChangeItemSelection(
 				selected,
 				item,
@@ -465,7 +483,7 @@ void Provider::saveState(
 		not_null<Media::Memento*> memento,
 		ListScrollTopState scrollState) {
 	if (_aroundId != kDefaultAroundId && scrollState.item) {
-		memento->setAroundId({ _peer->id, _aroundId });
+		memento->setAroundId({ _peer->id, StoryIdToMsgId(_aroundId) });
 		memento->setIdsLimit(_idsLimit);
 		memento->setScrollTopItem(scrollState.item->globalId());
 		memento->setScrollTopItemPosition(scrollState.position);

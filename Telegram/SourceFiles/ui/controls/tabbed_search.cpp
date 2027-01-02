@@ -7,17 +7,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/controls/tabbed_search.h"
 
+#include "base/event_filter.h"
 #include "base/qt_signal_producer.h"
 #include "lang/lang_keys.h"
+#include "ui/text/text_custom_emoji.h"
 #include "ui/widgets/fields/input_field.h"
-#include "ui/wrap/fade_wrap.h"
 #include "ui/widgets/buttons.h"
+#include "ui/wrap/fade_wrap.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/ui_utility.h"
+
 #include "styles/style_chat_helpers.h"
 
+#include <QtGui/QStyleHints>
 #include <QtWidgets/QApplication>
+#include <QtWidgets/QScrollBar>
+#include <QtWidgets/QStyle>
+#include <QtWidgets/QTextEdit>
 
 namespace Ui {
 namespace {
@@ -60,6 +67,7 @@ private:
 	void mousePressEvent(QMouseEvent *e) override;
 	void mouseReleaseEvent(QMouseEvent *e) override;
 
+	void paintButtons(QPainter &p, QRect clip);
 	void fireChosenGroup();
 
 	static inline auto FindById(auto &&buttons, QStringView id) {
@@ -67,6 +75,7 @@ private:
 	}
 
 	const style::TabbedSearch &_st;
+	const not_null<QWidget*> _pill;
 	const Text::CustomEmojiFactory _factory;
 
 	std::vector<Button> _buttons;
@@ -80,10 +89,49 @@ private:
 };
 
 [[nodiscard]] std::vector<QString> FieldQuery(not_null<InputField*> field) {
-	if (const auto last = field->getLastText(); !last.isEmpty()) {
+	if (const auto last = field->getLastText().trimmed(); !last.isEmpty()) {
 		return { last };
 	}
 	return {};
+}
+
+[[nodiscard]] bool Floating(const style::TabbedSearch &st) {
+	return !st.outer->c.alpha();
+}
+
+[[nodiscard]] int FadeLeftStart(const style::TabbedSearch &st) {
+	return st.search.iconPosition.x() + st.search.icon.width();
+}
+
+[[nodiscard]] base::EventFilterResult AnswerCaretRects(
+		not_null<QTextEdit*> edit,
+		not_null<QEvent*> e,
+		int width) {
+	using Result = base::EventFilterResult;
+	if (e->type() != QEvent::InputMethodQuery) {
+		return Result::Continue;
+	}
+	const auto query = static_cast<QInputMethodQueryEvent*>(e.get());
+	const auto queries = query->queries();
+	const auto rects = Qt::ImCursorRectangle | Qt::ImAnchorRectangle;
+	if (!(queries & rects)) {
+		return Result::Continue;
+	}
+	for (auto bit = 1U; bit != 0; bit <<= 1) {
+		const auto q = Qt::InputMethodQuery(bit);
+		if (!queries.testFlag(q)) {
+			continue;
+		}
+		auto value = edit->inputMethodQuery(q);
+		if (rects.testFlag(q)) {
+			auto rect = value.toRectF();
+			rect.setWidth(width);
+			value = rect;
+		}
+		query->setValue(q, value);
+	}
+	query->accept();
+	return Result::Cancel;
 }
 
 GroupsStrip::GroupsStrip(
@@ -93,6 +141,7 @@ GroupsStrip::GroupsStrip(
 	Text::CustomEmojiFactory factory)
 : RpWidget(parent)
 , _st(st)
+, _pill(parent)
 , _factory(std::move(factory)) {
 	init(std::move(groups));
 }
@@ -114,7 +163,7 @@ void GroupsStrip::clearChosen() {
 void GroupsStrip::init(rpl::producer<std::vector<EmojiGroup>> groups) {
 	std::move(
 		groups
-	) | rpl::start_with_next([=](std::vector<EmojiGroup> &&list) {
+	) | rpl::on_next([=](std::vector<EmojiGroup> &&list) {
 		set(std::move(list));
 	}, lifetime());
 
@@ -146,7 +195,7 @@ void GroupsStrip::set(std::vector<EmojiGroup> list) {
 			const auto stopAtLastFrame = true;
 			_buttons.push_back({
 				.iconId = group.iconId,
-				.icon = std::make_unique<Text::LimitedLoopsEmoji>(
+				.icon = MakeWrappedEmoji<Text::LimitedLoopsEmoji>(
 					_factory(
 						group.iconId,
 						{ .repaint = updater(group.iconId) }),
@@ -171,11 +220,48 @@ void GroupsStrip::set(std::vector<EmojiGroup> list) {
 
 void GroupsStrip::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
+	if (!Floating(_st)) {
+		paintButtons(p, e->rect());
+		return;
+	}
+	{
+		const auto pill = QRect(mapFrom(_pill.get(), QPoint()), _pill->size());
+		const auto radius = pill.height() / 2.;
+		auto path = QPainterPath();
+		path.addRoundedRect(pill, radius, radius);
+		auto hq = PainterHighQualityEnabler(p);
+		p.setClipPath(path);
+	}
+	const auto fade = mapFrom(_pill.get(), QPoint(FadeLeftStart(_st), 0)).x();
+	const auto ramp = _st.fadeLeft.width();
+	if (fade + ramp <= 0) {
+		paintButtons(p, e->rect());
+		return;
+	} else if (size().isEmpty()) {
+		return;
+	}
+	// A translucent pill can't be painted over, so the fade erases the icons.
+	const auto ratio = style::DevicePixelRatio();
+	auto layer = QImage(size() * ratio, QImage::Format_ARGB32_Premultiplied);
+	layer.setDevicePixelRatio(ratio);
+	layer.fill(Qt::transparent);
+	auto q = QPainter(&layer);
+	paintButtons(q, e->rect());
+	q.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+	const auto erase = QColor(0, 0, 0);
+	if (fade > 0) {
+		q.fillRect(QRect(0, 0, fade, height()), erase);
+	}
+	_st.fadeLeft.fill(q, QRect(fade, 0, ramp, height()), erase);
+	q.end();
+	p.drawImage(0, 0, layer);
+}
+
+void GroupsStrip::paintButtons(QPainter &p, QRect clip) {
 	auto index = 0;
 	const auto single = _st.groupWidth;
 	const auto skip = _st.groupSkip;
 	const auto height = this->height();
-	const auto clip = e->rect();
 	const auto now = crl::now();
 	for (const auto &button : _buttons) {
 		const auto left = index * single;
@@ -221,7 +307,7 @@ void GroupsStrip::scrollByWheel(QWheelEvent *e) {
 }
 
 void GroupsStrip::mouseMoveEvent(QMouseEvent *e) {
-	const auto point = e->globalPos();
+	const auto point = e->globalPosition().toPoint();
 	if (!_dragging) {
 		const auto distance = (point - _globalPressPoint).manhattanLength();
 		if (distance >= QApplication::startDragDistance()) {
@@ -242,7 +328,7 @@ void GroupsStrip::mousePressEvent(QMouseEvent *e) {
 		? -1
 		: index;
 	_pressed = chosen;
-	_globalPressPoint = e->globalPos();
+	_globalPressPoint = e->globalPosition().toPoint();
 }
 
 void GroupsStrip::mouseReleaseEvent(QMouseEvent *e) {
@@ -313,8 +399,15 @@ anim::type SearchWithGroups::animated() const {
 }
 
 void SearchWithGroups::initField() {
+	_fieldCursorWidth = _field->rawTextEdit()->cursorWidth();
+	if (Floating(_st)) {
+		// WHY: Qt inverts pixels under its caret, unseen on a mid-grey pill,
+		// and its zero-width caret rect misplaces input method windows.
+		_field->rawTextEdit()->setCursorWidth(0);
+		initCaret();
+	}
 	_field->changes(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		const auto last = FieldQuery(_field);
 		_query = last;
 		const auto empty = last.empty();
@@ -341,29 +434,97 @@ void SearchWithGroups::initField() {
 	_debouncedQuery = last;
 	_fieldEmpty = last.empty();
 	_fieldEmpty.value(
-	) | rpl::start_with_next([=](bool empty) {
+	) | rpl::on_next([=](bool empty) {
 		_cancel->toggle(!empty, animated());
 		_groups->toggle(empty, animated());
 		resizeToWidth(width());
 	}, lifetime());
 }
 
+void SearchWithGroups::initCaret() {
+	_caret = CreateChild<RpWidget>(this);
+	_caret->setAttribute(Qt::WA_TransparentForMouseEvents);
+	_caret->paintRequest() | rpl::on_next([=] {
+		if (_caretOn) {
+			QPainter(_caret).fillRect(_caret->rect(), _st.field.textFg);
+		}
+	}, _caret->lifetime());
+
+	_caretBlink.setCallback([=] {
+		const auto blinkSelected = QApplication::style()->styleHint(
+			QStyle::SH_BlinkCursorWhenTextSelected);
+		_caretOn = !_caretOn
+			&& (blinkSelected || !_field->textCursor().hasSelection());
+		updateCaret();
+	});
+
+	const auto edit = _field->rawTextEdit();
+	rpl::merge(
+		_field->focusedChanges() | rpl::to_empty,
+		_field->changes(),
+		base::qt_signal_producer(
+			edit.get(),
+			&QTextEdit::cursorPositionChanged)
+	) | rpl::on_next([=] {
+		restartCaretBlink();
+	}, lifetime());
+	base::qt_signal_producer(
+		edit->horizontalScrollBar(),
+		&QScrollBar::valueChanged
+	) | rpl::on_next([=] {
+		updateCaret();
+	}, lifetime());
+
+	base::install_event_filter(edit, [edit, width = _fieldCursorWidth](
+			not_null<QEvent*> e) {
+		return AnswerCaretRects(edit, e, width);
+	});
+
+	restartCaretBlink();
+}
+
+void SearchWithGroups::restartCaretBlink() {
+	_caretOn = _field->hasFocus();
+	const auto interval = QGuiApplication::styleHints()->cursorFlashTime() / 2;
+	if (_caretOn && interval > 0) {
+		_caretBlink.callEach(interval);
+	} else {
+		_caretBlink.cancel();
+	}
+	updateCaret();
+}
+
+void SearchWithGroups::updateCaret() {
+	if (!_caret) {
+		return;
+	}
+	const auto edit = _field->rawTextEdit();
+	const auto viewport = edit->viewport();
+	const auto origin = viewport->mapTo(this, QPoint());
+	const auto cursor = edit->cursorRect();
+	_caret->setGeometry(QRect(
+		origin + cursor.topLeft(),
+		QSize(_fieldCursorWidth, cursor.height())
+	).intersected(QRect(origin, viewport->size())));
+	_caret->setVisible(!_fieldPushed && _field->hasFocus());
+	_caret->update();
+}
+
 void SearchWithGroups::initGroups() {
 	const auto widget = static_cast<GroupsStrip*>(_groups->entity());
 
-	const auto &search = _st.search;
-	_fadeLeftStart = search.iconPosition.x() + search.icon.width();
+	_fadeLeftStart = FadeLeftStart(_st);
 	_groups->move(_fadeLeftStart + _st.defaultFieldWidth, 0);
 	widget->resize(widget->width(), _st.height);
 	widget->widthValue(
 	) | rpl::filter([=] {
 		return (width() > 0);
-	}) | rpl::start_with_next([=] {
+	}) | rpl::on_next([=] {
 		resizeToWidth(width());
 	}, widget->lifetime());
 
 	widget->chosen(
-	) | rpl::start_with_next([=](const GroupsStrip::Chosen &chosen) {
+	) | rpl::on_next([=](const GroupsStrip::Chosen &chosen) {
 		_chosenGroup = chosen.group->iconId;
 		_query = (chosen.group->type == EmojiGroupType::Premium)
 			? std::vector{ PremiumGroupFakeEmoticon() }
@@ -374,14 +535,14 @@ void SearchWithGroups::initGroups() {
 	}, lifetime());
 
 	widget->moveRequests(
-	) | rpl::start_with_next([=](int delta) {
+	) | rpl::on_next([=](int delta) {
 		moveGroupsBy(width(), delta);
 	}, lifetime());
 
 	_chosenGroup.value(
 	) | rpl::map([=](const QString &id) {
 		return id.isEmpty();
-	}) | rpl::start_with_next([=](bool empty) {
+	}) | rpl::on_next([=](bool empty) {
 		_search->toggle(empty, animated());
 		_back->toggle(!empty, animated());
 		if (empty) {
@@ -428,8 +589,18 @@ void SearchWithGroups::scrollGroupsTo(int left) {
 }
 
 void SearchWithGroups::initEdges() {
-	paintRequest() | rpl::start_with_next([=](QRect clip) {
-		QPainter(this).fillRect(clip, _st.bg);
+	const auto floating = Floating(_st);
+	paintRequest() | rpl::on_next([=](QRect clip) {
+		auto p = QPainter(this);
+		if (floating) {
+			auto hq = PainterHighQualityEnabler(p);
+			p.setPen(Qt::NoPen);
+			p.setBrush(_st.bg);
+			const auto radius = height() / 2.;
+			p.drawRoundedRect(rect(), radius, radius);
+		} else {
+			p.fillRect(clip, _st.bg);
+		}
 	}, lifetime());
 
 	const auto makeEdge = [&](bool left) {
@@ -440,13 +611,10 @@ void SearchWithGroups::initEdges() {
 		if (left) {
 			edge->move(0, 0);
 		} else {
-			widthValue(
-			) | rpl::start_with_next([=](int width) {
-				edge->move(width - edge->width(), 0);
-			}, edge->lifetime());
+			_rightEdge = edge;
 		}
 		edge->paintRequest(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			const auto ratio = edge->devicePixelRatioF();
 			ensureRounding(height(), ratio);
 			const auto size = _rounding.height();
@@ -457,16 +625,18 @@ void SearchWithGroups::initEdges() {
 				QRect(left ? 0 : _rounding.width() - half, 0, half, size));
 		}, edge->lifetime());
 	};
-	makeEdge(true);
-	makeEdge(false);
+	if (!floating) {
+		makeEdge(true);
+		makeEdge(false);
+	}
 
 	_fadeOpacity.changes(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_fade->update();
 	}, _fade->lifetime());
 
 	_fade->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(_fade);
 		p.setOpacity(_fadeOpacity.current());
 		const auto fill = QRect(0, 0, _fadeLeftStart, _st.height);
@@ -483,9 +653,12 @@ void SearchWithGroups::initEdges() {
 		}
 	}, _fade->lifetime());
 	_fade->setAttribute(Qt::WA_TransparentForMouseEvents);
+	if (floating) {
+		_fade->hide();
+	}
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_rounding = QImage();
 	}, lifetime());
 }
@@ -503,18 +676,24 @@ void SearchWithGroups::initButtons() {
 		scrollGroupsToStart();
 	});
 	_field->focusedChanges(
-	) | rpl::filter(rpl::mappers::_1) | rpl::start_with_next([=] {
+	) | rpl::filter(rpl::mappers::_1) | rpl::on_next([=] {
 		scrollGroupsToStart();
 	}, _field->lifetime());
 	_field->raise();
+	if (_caret) {
+		_caret->raise();
+	}
 	_fade->raise();
 	_search->raise();
 	_back->raise();
 	_cancel->raise();
+	if (Floating(_st)) {
+		refreshColors();
+	}
 }
 
 void SearchWithGroups::ensureRounding(int size, float64 ratio) {
-	const auto rounded = qRound(size * ratio);
+	const auto rounded = int(base::SafeRound(size * ratio));
 	const auto full = QSize(rounded + 4, rounded);
 	if (_rounding.size() != full) {
 		_rounding = QImage(full, QImage::Format_ARGB32_Premultiplied);
@@ -540,6 +719,10 @@ rpl::producer<std::vector<QString>> SearchWithGroups::queryValue() const {
 auto SearchWithGroups::debouncedQueryValue() const
 -> rpl::producer<std::vector<QString>> {
 	return _debouncedQuery.value();
+}
+
+not_null<QTextEdit*> SearchWithGroups::rawTextEdit() const {
+	return _field->rawTextEdit();
 }
 
 void SearchWithGroups::cancel() {
@@ -568,6 +751,17 @@ void SearchWithGroups::returnFocus() {
 	}
 }
 
+void SearchWithGroups::refreshColors() {
+	_field->updatePalette();
+	if (Floating(_st)) {
+		_field->document()->clearUndoRedoStacks();
+		const auto icon = _st.fgActive->c;
+		_search->entity()->setIconColorOverride(icon);
+		_back->entity()->setIconColorOverride(icon);
+	}
+	update();
+}
+
 int SearchWithGroups::IconSizeOverride() {
 	return style::ConvertScale(kCategoryIconSizeOverride);
 }
@@ -579,6 +773,9 @@ int SearchWithGroups::resizeGetHeight(int newWidth) {
 	_back->moveToLeft(0, 0, newWidth);
 	_search->moveToLeft(0, 0, newWidth);
 	_cancel->moveToRight(0, 0, newWidth);
+	if (_rightEdge) {
+		_rightEdge->move(newWidth - _rightEdge->width(), 0);
+	}
 
 	moveGroupsBy(newWidth, 0);
 
@@ -623,7 +820,11 @@ void SearchWithGroups::moveGroupsTo(int width, int to) {
 		: _fadeLeftStart;
 	_field->moveToLeft(fieldLeft, 0);
 
-	if (fieldLeft >= _fadeLeftStart) {
+	if (Floating(_st)) {
+		_fieldPushed = (fieldLeft < _fadeLeftStart);
+		_field->setPlaceholderHidden(_fieldPushed);
+		updateCaret();
+	} else if (fieldLeft >= _fadeLeftStart) {
 		if (!_fade->isHidden()) {
 			_fade->hide();
 		}
@@ -646,9 +847,17 @@ TabbedSearch::TabbedSearch(
 	_search.move(_st.searchMargin.left(), _st.searchMargin.top());
 
 	parent->widthValue(
-	) | rpl::start_with_next([=](int width) {
-		_search.resizeToWidth(width - rect::m::sum::h(_st.searchMargin));
+	) | rpl::on_next([=](int width) {
+		_outerWidth = width;
+		updateSearchGeometry();
 	}, _search.lifetime());
+}
+
+void TabbedSearch::updateSearchGeometry() {
+	const auto inner = _outerWidth
+		- rect::m::sum::h(_st.searchMargin)
+		- _rightReserved;
+	_search.resizeToWidth(std::max(inner, 0));
 }
 
 int TabbedSearch::height() const {
@@ -657,6 +866,10 @@ int TabbedSearch::height() const {
 
 QImage TabbedSearch::grab() {
 	return Ui::GrabWidgetToImage(&_search);
+}
+
+not_null<QTextEdit*> TabbedSearch::rawTextEdit() const {
+	return _search.rawTextEdit();
 }
 
 void TabbedSearch::cancel() {
@@ -673,6 +886,18 @@ void TabbedSearch::stealFocus() {
 
 void TabbedSearch::returnFocus() {
 	_search.returnFocus();
+}
+
+void TabbedSearch::setRightReserved(int value) {
+	if (_rightReserved == value) {
+		return;
+	}
+	_rightReserved = value;
+	updateSearchGeometry();
+}
+
+void TabbedSearch::refreshColors() {
+	_search.refreshColors();
 }
 
 rpl::producer<> TabbedSearch::escapes() const {

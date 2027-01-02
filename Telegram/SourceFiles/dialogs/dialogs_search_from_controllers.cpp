@@ -7,13 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_search_from_controllers.h"
 
-#include "lang/lang_keys.h"
-#include "data/data_peer_values.h"
 #include "data/data_channel.h"
-#include "data/data_chat.h"
-#include "data/data_user.h"
-#include "main/main_session.h"
-#include "apiwrap.h"
+#include "lang/lang_keys.h"
 
 namespace Dialogs {
 
@@ -41,7 +36,7 @@ object_ptr<Ui::BoxContent> SearchFromBox(
 					box->closeBox();
 				});
 			});
-		box->boxClosing() | rpl::start_with_next(
+		box->boxClosing() | rpl::on_next(
 			std::move(closedCallback),
 			*subscription);
 		return box;

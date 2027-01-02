@@ -7,21 +7,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_replies_list.h"
 
+#include "apiwrap.h"
+#include "core/application.h"
+#include "data/data_changes.h"
+#include "data/data_channel.h"
+#include "data/data_forum.h"
+#include "data/data_forum_topic.h"
+#include "data/data_histories.h"
+#include "data/data_messages.h"
+#include "data/data_session.h"
+#include "data/data_unread_value.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_item_helpers.h"
-#include "main/main_session.h"
-#include "data/data_histories.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_channel.h"
-#include "data/data_messages.h"
-#include "data/data_forum.h"
-#include "data/data_forum_topic.h"
-#include "window/notifications_manager.h"
-#include "core/application.h"
 #include "lang/lang_keys.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
+#include "window/notifications_manager.h"
 
 namespace Data {
 namespace {
@@ -71,7 +72,7 @@ RepliesList::RepliesList(
 , _readRequestTimer([=] { sendReadTillRequest(); }) {
 	if (_owningTopic) {
 		_owningTopic->destroyed(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_owningTopic = nullptr;
 			subscribeToUpdates();
 		}, _lifetime);
@@ -96,7 +97,7 @@ void RepliesList::subscribeToUpdates() {
 	) | rpl::filter([=](const RepliesReadTillUpdate &update) {
 		return (update.id.msg == _rootId)
 			&& (update.id.peer == _history->peer->id);
-	}) | rpl::start_with_next([=](const RepliesReadTillUpdate &update) {
+	}) | rpl::on_next([=](const RepliesReadTillUpdate &update) {
 		apply(update);
 	}, _lifetime);
 
@@ -105,18 +106,18 @@ void RepliesList::subscribeToUpdates() {
 		| MessageUpdate::Flag::NewMaybeAdded
 		| MessageUpdate::Flag::ReplyToTopAdded
 		| MessageUpdate::Flag::Destroyed
-	) | rpl::start_with_next([=](const MessageUpdate &update) {
+	) | rpl::on_next([=](const MessageUpdate &update) {
 		apply(update);
 	}, _lifetime);
 
 	_history->session().changes().topicUpdates(
 		TopicUpdate::Flag::Creator
-	) | rpl::start_with_next([=](const TopicUpdate &update) {
+	) | rpl::on_next([=](const TopicUpdate &update) {
 		apply(update);
 	}, _lifetime);
 
 	_history->owner().channelDifferenceTooLong(
-	) | rpl::start_with_next([=](not_null<ChannelData*> channel) {
+	) | rpl::on_next([=](not_null<ChannelData*> channel) {
 		if (channel == _history->peer) {
 			applyDifferenceTooLong();
 		}
@@ -126,10 +127,24 @@ void RepliesList::subscribeToUpdates() {
 void RepliesList::apply(const RepliesReadTillUpdate &update) {
 	if (update.out) {
 		setOutboxReadTill(update.readTillId);
+		return;
 	} else if (update.readTillId >= _inboxReadTillId) {
 		setInboxReadTill(
 			update.readTillId,
-			computeUnreadCountLocally(update.readTillId));
+			ComputeUnreadCountLocally(
+				update.readTillId,
+				_rootId,
+				_list,
+				_skippedBefore,
+				_skippedAfter,
+				_fullCount.current(),
+				_unreadCount.current(),
+				_inboxReadTillId));
+	}
+	if (const auto topic = _history->peer->forumTopicFor(_rootId)) {
+		Core::App().notifications().clearReadFromTopic(
+			topic,
+			update.readTillId);
 	}
 }
 
@@ -194,19 +209,19 @@ rpl::producer<MessagesSlice> RepliesList::source(
 		_history->session().changes().historyUpdates(
 			_history,
 			HistoryUpdate::Flag::ClientSideMessages
-		) | rpl::start_with_next(pushDelayed, lifetime);
+		) | rpl::on_next(pushDelayed, lifetime);
 
 		_history->session().changes().messageUpdates(
 			MessageUpdate::Flag::Destroyed
 		) | rpl::filter([=](const MessageUpdate &update) {
 			return applyItemDestroyed(viewer, update.item);
-		}) | rpl::start_with_next(pushDelayed, lifetime);
+		}) | rpl::on_next(pushDelayed, lifetime);
 
 		_listChanges.events(
-		) | rpl::start_with_next(pushDelayed, lifetime);
+		) | rpl::on_next(pushDelayed, lifetime);
 
 		_instantChanges.events(
-		) | rpl::start_with_next(pushInstant, lifetime);
+		) | rpl::on_next(pushInstant, lifetime);
 
 		pushInstant();
 		return lifetime;
@@ -231,7 +246,7 @@ void RepliesList::appendClientSideMessages(MessagesSlice &slice) {
 		ranges::sort(slice.ids);
 		return;
 	}
-	auto &owner = _history->owner();
+	const auto &owner = _history->owner();
 	auto dates = std::vector<TimeId>();
 	dates.reserve(slice.ids.size());
 	for (const auto &id : slice.ids) {
@@ -456,16 +471,16 @@ bool RepliesList::applyItemDestroyed(
 bool RepliesList::applyUpdate(const MessageUpdate &update) {
 	using Flag = MessageUpdate::Flag;
 
-	if (update.item->history() != _history
-		|| !update.item->isRegular()
-		|| !update.item->inThread(_rootId)) {
+	if (update.item->history() != _history || !update.item->isRegular()) {
 		return false;
 	}
+
 	const auto id = update.item->id;
+	const auto inThread = update.item->inThread(_rootId);
 	const auto added = (update.flags & Flag::ReplyToTopAdded);
 	const auto i = ranges::lower_bound(_list, id, std::greater<>());
 	if (update.flags & Flag::Destroyed) {
-		if (!added) {
+		if (!added && inThread) {
 			changeUnreadCountByPost(id, -1);
 		}
 		if (i == end(_list) || *i != id) {
@@ -480,6 +495,8 @@ bool RepliesList::applyUpdate(const MessageUpdate &update) {
 			}
 		}
 		return true;
+	} else if (!inThread) {
+		return false;
 	}
 	if (added) {
 		changeUnreadCountByPost(id, 1);
@@ -502,6 +519,17 @@ void RepliesList::applyDifferenceTooLong() {
 		_skippedAfter = std::nullopt;
 		_listChanges.fire({});
 	}
+}
+
+void RepliesList::markJustCreated() {
+	Expects(!_creating);
+
+	_skippedBefore = _skippedAfter = 0;
+	_list.clear();
+	if (lookupRoot()) {
+		_list.push_back(_rootId);
+	}
+	_fullCount = int(_list.size());
 }
 
 void RepliesList::changeUnreadCountByPost(MsgId id, int delta) {
@@ -534,7 +562,7 @@ void RepliesList::loadAround(MsgId id) {
 
 	const auto send = [=](Fn<void()> finish) {
 		return _history->session().api().request(MTPmessages_GetReplies(
-			_history->peer->input,
+			_history->peer->input(),
 			MTP_int(_rootId),
 			MTP_int(id), // offset_id
 			MTP_int(0), // offset_date
@@ -591,7 +619,7 @@ void RepliesList::loadBefore() {
 	const auto last = _list.back();
 	const auto send = [=](Fn<void()> finish) {
 		return _history->session().api().request(MTPmessages_GetReplies(
-			_history->peer->input,
+			_history->peer->input(),
 			MTP_int(_rootId),
 			MTP_int(last), // offset_id
 			MTP_int(0), // offset_date
@@ -635,7 +663,7 @@ void RepliesList::loadAfter() {
 	const auto first = _list.front();
 	const auto send = [=](Fn<void()> finish) {
 		return _history->session().api().request(MTPmessages_GetReplies(
-			_history->peer->input,
+			_history->peer->input(),
 			MTP_int(_rootId),
 			MTP_int(first + 1), // offset_id
 			MTP_int(0), // offset_date
@@ -691,17 +719,19 @@ bool RepliesList::processMessagesIsEmpty(const MTPmessages_Messages &result) {
 			"(HistoryWidget::messagesReceived)"));
 		return 0;
 	}, [&](const MTPDmessages_messages &data) {
+		_history->peer->processTopics(data.vtopics());
 		return int(data.vmessages().v.size());
 	}, [&](const MTPDmessages_messagesSlice &data) {
+		_history->peer->processTopics(data.vtopics());
 		return data.vcount().v;
 	}, [&](const MTPDmessages_channelMessages &data) {
 		if (const auto channel = _history->peer->asChannel()) {
 			channel->ptsReceived(data.vpts().v);
-			channel->processTopics(data.vtopics());
 		} else {
 			LOG(("API Error: received messages.channelMessages when "
 				"no channel was passed! (HistoryWidget::messagesReceived)"));
 		}
+		_history->peer->processTopics(data.vtopics());
 		return data.vcount().v;
 	});
 
@@ -739,30 +769,13 @@ bool RepliesList::processMessagesIsEmpty(const MTPmessages_Messages &result) {
 		_list = std::move(refreshed);
 	}
 
-	const auto nowSize = int(_list.size());
-	auto &decrementFrom = toFront ? _skippedAfter : _skippedBefore;
-	if (decrementFrom.has_value()) {
-		*decrementFrom = std::max(
-			*decrementFrom - (nowSize - wasSize),
-			0);
-	}
-
-	const auto checkedCount = std::max(fullCount - skipped, nowSize);
-	if (_skippedBefore && _skippedAfter) {
-		auto &correct = toFront ? _skippedBefore : _skippedAfter;
-		*correct = std::max(
-			checkedCount - *decrementFrom - nowSize,
-			0);
-		*decrementFrom = checkedCount - *correct - nowSize;
-		Assert(*decrementFrom >= 0);
-	} else if (_skippedBefore) {
-		*_skippedBefore = std::min(*_skippedBefore, checkedCount - nowSize);
-		_skippedAfter = checkedCount - *_skippedBefore - nowSize;
-	} else if (_skippedAfter) {
-		*_skippedAfter = std::min(*_skippedAfter, checkedCount - nowSize);
-		_skippedBefore = checkedCount - *_skippedAfter - nowSize;
-	}
-	_fullCount = checkedCount;
+	_fullCount = ReconcileSkippedCounts(
+		_skippedBefore,
+		_skippedAfter,
+		toFront,
+		wasSize,
+		int(_list.size()),
+		fullCount - skipped);
 
 	checkReadTillEnd();
 
@@ -866,57 +879,6 @@ void RepliesList::checkReadTillEnd() {
 	}
 }
 
-std::optional<int> RepliesList::computeUnreadCountLocally(
-		MsgId afterId) const {
-	Expects(afterId >= _inboxReadTillId);
-
-	const auto currentUnreadCountAfter = _unreadCount.current();
-	const auto startingMarkingAsRead = (currentUnreadCountAfter == 0)
-		&& (_inboxReadTillId == 1)
-		&& (afterId > 1);
-	const auto wasUnreadCountAfter = startingMarkingAsRead
-		? _fullCount.current().value_or(0)
-		: currentUnreadCountAfter;
-	const auto readTillId = std::max(afterId, _rootId);
-	const auto wasReadTillId = _inboxReadTillId;
-	const auto backLoaded = (_skippedBefore == 0);
-	const auto frontLoaded = (_skippedAfter == 0);
-	const auto fullLoaded = backLoaded && frontLoaded;
-	const auto allUnread = (readTillId == _rootId)
-		|| (fullLoaded && _list.empty());
-	if (allUnread && fullLoaded) {
-		// Should not happen too often unless the list is empty.
-		return int(_list.size());
-	} else if (frontLoaded && !_list.empty() && readTillId >= _list.front()) {
-		// Always "count by local data" if read till the end.
-		return 0;
-	} else if (wasReadTillId == readTillId) {
-		// Otherwise don't recount the same value over and over.
-		return wasUnreadCountAfter;
-	} else if (frontLoaded && !_list.empty() && readTillId >= _list.back()) {
-		// And count by local data if it is available and read-till changed.
-		return int(ranges::lower_bound(_list, readTillId, std::greater<>())
-			- begin(_list));
-	} else if (_list.empty()) {
-		return std::nullopt;
-	} else if (wasUnreadCountAfter.has_value()
-		&& (frontLoaded || readTillId <= _list.front())
-		&& (backLoaded || wasReadTillId >= _list.back())) {
-		// Count how many were read since previous value.
-		const auto from = ranges::lower_bound(
-			_list,
-			readTillId,
-			std::greater<>());
-		const auto till = ranges::lower_bound(
-			from,
-			end(_list),
-			wasReadTillId,
-			std::greater<>());
-		return std::max(*wasUnreadCountAfter - int(till - from), 0);
-	}
-	return std::nullopt;
-}
-
 void RepliesList::requestUnreadCount() {
 	if (_reloadUnreadCountRequestId) {
 		return;
@@ -938,7 +900,7 @@ void RepliesList::requestUnreadCount() {
 	};
 	_reloadUnreadCountRequestId = session->api().request(
 		MTPmessages_GetDiscussionMessage(
-			_history->peer->input,
+			_history->peer->input(),
 			MTP_int(_rootId))
 	).done([=](const MTPmessages_DiscussionMessage &result) {
 		if (weak) {
@@ -973,7 +935,15 @@ void RepliesList::readTill(
 	if (now < was) {
 		return;
 	}
-	const auto unreadCount = computeUnreadCountLocally(now);
+	const auto unreadCount = ComputeUnreadCountLocally(
+		now,
+		_rootId,
+		_list,
+		_skippedBefore,
+		_skippedAfter,
+		_fullCount.current(),
+		_unreadCount.current(),
+		_inboxReadTillId);
 	const auto fast = (tillIdItem && tillIdItem->out()) || !unreadCount.has_value();
 	if (was < now || (fast && now == was)) {
 		setInboxReadTill(now, unreadCount);
@@ -1002,7 +972,7 @@ void RepliesList::sendReadTillRequest() {
 	api->request(base::take(_readRequestId)).cancel();
 
 	_readRequestId = api->request(MTPmessages_ReadDiscussion(
-		_history->peer->input,
+		_history->peer->input(),
 		MTP_int(_rootId),
 		MTP_int(computeInboxReadTillFull())
 	)).done(crl::guard(this, [=] {
@@ -1040,6 +1010,19 @@ bool RepliesList::canDeleteMyTopic() const {
 		}
 	}
 	return true;
+}
+
+bool RepliesList::hasNonServiceMessage() const {
+	const auto owner = &_history->owner();
+	const auto peerId = _history->peer->id;
+	for (const auto &id : _list) {
+		if (const auto item = owner->message(peerId, id)) {
+			if (!item->isService() && item->topicRootId() == _rootId) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 } // namespace Data

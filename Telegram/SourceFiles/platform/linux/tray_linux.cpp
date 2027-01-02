@@ -7,16 +7,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "platform/linux/tray_linux.h"
 
+#include "base/platform/linux/base_linux_dbus_utilities.h"
 #include "base/invoke_queued.h"
 #include "base/qt_signal_producer.h"
-#include "base/platform/linux/base_linux_dbus_utilities.h"
 #include "core/application.h"
 #include "core/sandbox.h"
+#include "core/version.h"
 #include "platform/platform_specific.h"
-#include "ui/ui_utility.h"
+#include "tray.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/ui_utility.h"
 #include "window/window_controller.h"
-#include "styles/style_window.h"
 
 #include <QtCore/QCoreApplication>
 #include <QtWidgets/QMenu>
@@ -292,13 +293,13 @@ void Tray::createIcon() {
 
 		_icon = base::make_unique_q<QSystemTrayIcon>(nullptr);
 		_icon->setIcon(_iconGraphic->trayIcon());
-		_icon->setToolTip(AppName.utf16());
+		_icon->setToolTip(Core::TrayIconToolTip());
 
 		using Reason = QSystemTrayIcon::ActivationReason;
 		base::qt_signal_producer(
 			_icon.get(),
 			&QSystemTrayIcon::activated
-		) | rpl::start_with_next([=](Reason reason) {
+		) | rpl::on_next([=](Reason reason) {
 			if (reason == QSystemTrayIcon::Context) {
 				showCustom();
 			} else {
@@ -312,7 +313,7 @@ void Tray::createIcon() {
 			_eventFilter = base::make_unique_q<TrayEventFilter>(
 				QCoreApplication::instance());
 			_eventFilter->contextMenuFilters(
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				showCustom();
 			}, _lifetime);
 		}
@@ -335,6 +336,7 @@ void Tray::updateIcon() {
 	if (_iconGraphic->isRefreshNeeded()) {
 		_icon->setIcon(_iconGraphic->trayIcon());
 	}
+	_icon->setToolTip(Core::TrayIconToolTip());
 }
 
 void Tray::createMenu() {
@@ -360,7 +362,7 @@ void Tray::addAction(rpl::producer<QString> text, Fn<void()> &&callback) {
 		const auto action = _menuCustom->addAction(QString(), callback);
 		rpl::duplicate(
 			text
-		) | rpl::start_with_next([=](const QString &text) {
+		) | rpl::on_next([=](const QString &text) {
 			action->setText(text);
 		}, _actionsLifetime);
 	}
@@ -369,7 +371,7 @@ void Tray::addAction(rpl::producer<QString> text, Fn<void()> &&callback) {
 		const auto action = _menu->addAction(QString(), std::move(callback));
 		std::move(
 			text
-		) | rpl::start_with_next([=](const QString &text) {
+		) | rpl::on_next([=](const QString &text) {
 			action->setText(text);
 		}, _actionsLifetime);
 	}
@@ -387,7 +389,7 @@ rpl::producer<> Tray::aboutToShowRequests() const {
 		_aboutToShowRequests.events(),
 		_menu
 			? base::qt_signal_producer(_menu.get(), &QMenu::aboutToShow)
-			: rpl::never<>() | rpl::type_erased());
+			: rpl::never<>() | rpl::type_erased);
 }
 
 rpl::producer<> Tray::showFromTrayRequests() const {

@@ -12,6 +12,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class History;
 class PeerData;
+class UserData;
 class HistoryItem;
 
 namespace Dialogs {
@@ -41,6 +42,7 @@ namespace Data {
 class ForumTopic;
 class SavedSublist;
 class Story;
+class Thread;
 
 struct NameUpdate {
 	NameUpdate(
@@ -66,7 +68,7 @@ struct PeerUpdate {
 		Notifications       = (1ULL << 4),
 		Migration           = (1ULL << 5),
 		UnavailableReason   = (1ULL << 6),
-		ChatThemeEmoji      = (1ULL << 7),
+		ChatThemeToken      = (1ULL << 7),
 		ChatWallPaper       = (1ULL << 8),
 		IsBlocked           = (1ULL << 9),
 		MessagesTTL         = (1ULL << 10),
@@ -74,53 +76,63 @@ struct PeerUpdate {
 		Usernames           = (1ULL << 12),
 		TranslationDisabled = (1ULL << 13),
 		Color               = (1ULL << 14),
-		BackgroundEmoji     = (1ULL << 15),
-		StoriesState        = (1ULL << 16),
-		VerifyInfo          = (1ULL << 17),
-		StarsPerMessage     = (1ULL << 18),
+		ColorProfile        = (1ULL << 15),
+		BackgroundEmoji     = (1ULL << 16),
+		StoriesState        = (1ULL << 17),
+		VerifyInfo          = (1ULL << 18),
+		StarsPerMessage     = (1ULL << 19),
 
 		// For users
-		CanShareContact     = (1ULL << 19),
-		IsContact           = (1ULL << 20),
-		PhoneNumber         = (1ULL << 21),
-		OnlineStatus        = (1ULL << 22),
-		BotCommands         = (1ULL << 23),
-		BotCanBeInvited     = (1ULL << 24),
-		BotStartToken       = (1ULL << 25),
-		CommonChats         = (1ULL << 26),
-		PeerGifts           = (1ULL << 27),
-		HasCalls            = (1ULL << 28),
-		SupportInfo         = (1ULL << 29),
-		IsBot               = (1ULL << 30),
-		EmojiStatus         = (1ULL << 31),
-		BusinessDetails     = (1ULL << 32),
-		Birthday            = (1ULL << 33),
-		PersonalChannel     = (1ULL << 34),
-		StarRefProgram      = (1ULL << 35),
-		PaysPerMessage      = (1ULL << 36),
-		GiftSettings        = (1ULL << 37),
+		CanShareContact     = (1ULL << 20),
+		IsContact           = (1ULL << 21),
+		PhoneNumber         = (1ULL << 22),
+		OnlineStatus        = (1ULL << 23),
+		BotCommands         = (1ULL << 24),
+		BotCanBeInvited     = (1ULL << 25),
+		BotStartToken       = (1ULL << 26),
+		CommonChats         = (1ULL << 27),
+		PeerGifts           = (1ULL << 28),
+		HasCalls            = (1ULL << 29),
+		SupportInfo         = (1ULL << 30),
+		IsBot               = (1ULL << 31),
+		EmojiStatus         = (1ULL << 32),
+		BusinessDetails     = (1ULL << 33),
+		Birthday            = (1ULL << 34),
+		PersonalChannel     = (1ULL << 35),
+		StarRefProgram      = (1ULL << 36),
+		PaysPerMessage      = (1ULL << 37),
+		GiftSettings        = (1ULL << 38),
+		StarsRating         = (1ULL << 39),
+		ContactNote         = (1ULL << 40),
 
 		// For chats and channels
-		InviteLinks         = (1ULL << 38),
-		Members             = (1ULL << 39),
-		Admins              = (1ULL << 40),
-		BannedUsers         = (1ULL << 41),
-		Rights              = (1ULL << 42),
-		PendingRequests     = (1ULL << 43),
-		Reactions           = (1ULL << 44),
+		InviteLinks         = (1ULL << 41),
+		Members             = (1ULL << 42),
+		Admins              = (1ULL << 43),
+		BannedUsers         = (1ULL << 44),
+		Rights              = (1ULL << 45),
+		PendingRequests     = (1ULL << 46),
+		Reactions           = (1ULL << 47),
 
 		// For channels
-		ChannelAmIn         = (1ULL << 45),
-		StickersSet         = (1ULL << 46),
-		EmojiSet            = (1ULL << 47),
-		DiscussionLink      = (1ULL << 48),
-		MonoforumLink       = (1ULL << 49),
-		ChannelLocation     = (1ULL << 50),
-		Slowmode            = (1ULL << 51),
-		GroupCall           = (1ULL << 52),
+		ChannelAmIn         = (1ULL << 48),
+		StickersSet         = (1ULL << 49),
+		EmojiSet            = (1ULL << 50),
+		DiscussionLink      = (1ULL << 51),
+		MonoforumLink       = (1ULL << 52),
+		ChannelLocation     = (1ULL << 53),
+		Slowmode            = (1ULL << 54),
+		GroupCall           = (1ULL << 55),
+		ManagedBot          = (1ULL << 56),
+
+		MainProfileTab      = (1ULL << 57),
+		WalletCard          = (1ULL << 58),
+		BarSettings         = (1ULL << 59),
+		SpamMark            = (1ULL << 60),
+		BotProfileWidget    = (1ULL << 61),
 
 		// For iteration
-		LastUsedBit         = (1ULL << 52),
+		LastUsedBit         = (1ULL << 61),
 	};
 	using Flags = base::flags<Flag>;
 	friend inline constexpr auto is_flag_type(Flag) { return true; }
@@ -149,8 +161,11 @@ struct HistoryUpdate {
 		CloudDraft         = (1U << 12),
 		TranslateFrom      = (1U << 13),
 		TranslatedTo       = (1U << 14),
+		UnreadPollVotes    = (1U << 15),
+		StreamedDrafts     = (1U << 16),
+		ComposeStash       = (1U << 17),
 
-		LastUsedBit        = (1U << 14),
+		LastUsedBit        = (1U << 17),
 	};
 	using Flags = base::flags<Flag>;
 	friend inline constexpr auto is_flag_type(Flag) { return true; }
@@ -175,8 +190,9 @@ struct TopicUpdate {
 		Closed          = (1U << 9),
 		Creator         = (1U << 10),
 		Destroyed       = (1U << 11),
+		UnreadPollVotes = (1U << 12),
 
-		LastUsedBit     = (1U << 11),
+		LastUsedBit     = (1U << 12),
 	};
 	using Flags = base::flags<Flag>;
 	friend inline constexpr auto is_flag_type(Flag) { return true; }
@@ -194,8 +210,9 @@ struct SublistUpdate {
 		UnreadReactions = (1U << 2),
 		CloudDraft = (1U << 3),
 		Destroyed = (1U << 4),
+		UnreadPollVotes = (1U << 5),
 
-		LastUsedBit = (1U << 4),
+		LastUsedBit = (1U << 5),
 	};
 	using Flags = base::flags<Flag>;
 	friend inline constexpr auto is_flag_type(Flag) { return true; }
@@ -240,8 +257,10 @@ struct EntryUpdate {
 		LocalDraftSet     = (1U << 3),
 		Height            = (1U << 4),
 		Destroyed         = (1U << 5),
+		DraftReleased     = (1U << 6),
+		Visibility        = (1U << 7),
 
-		LastUsedBit       = (1U << 5),
+		LastUsedBit       = (1U << 7),
 	};
 	using Flags = base::flags<Flag>;
 	friend inline constexpr auto is_flag_type(Flag) { return true; }
@@ -279,6 +298,17 @@ struct ChatAdminChange {
 	QString rank;
 };
 
+struct ChatMemberRankChange {
+	not_null<PeerData*> peer;
+	not_null<UserData*> user;
+	QString rank;
+};
+
+struct LocalDraftAddition {
+	not_null<Thread*> thread;
+	Fn<void()> append;
+};
+
 class Changes final {
 public:
 	explicit Changes(not_null<Main::Session*> session);
@@ -301,8 +331,6 @@ public:
 	[[nodiscard]] rpl::producer<PeerUpdate> peerFlagsValue(
 		not_null<PeerData*> peer,
 		PeerUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<PeerUpdate> realtimePeerUpdates(
-		PeerUpdate::Flag flag) const;
 
 	void historyUpdated(
 		not_null<History*> history,
@@ -312,11 +340,11 @@ public:
 	[[nodiscard]] rpl::producer<HistoryUpdate> historyUpdates(
 		not_null<History*> history,
 		HistoryUpdate::Flags flags) const;
+	[[nodiscard]] rpl::producer<HistoryUpdate> realtimeHistoryUpdates(
+		HistoryUpdate::Flag flag) const;
 	[[nodiscard]] rpl::producer<HistoryUpdate> historyFlagsValue(
 		not_null<History*> history,
 		HistoryUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<HistoryUpdate> realtimeHistoryUpdates(
-		HistoryUpdate::Flag flag) const;
 
 	void topicUpdated(
 		not_null<ForumTopic*> topic,
@@ -329,8 +357,6 @@ public:
 	[[nodiscard]] rpl::producer<TopicUpdate> topicFlagsValue(
 		not_null<ForumTopic*> topic,
 		TopicUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<TopicUpdate> realtimeTopicUpdates(
-		TopicUpdate::Flag flag) const;
 	void topicRemoved(not_null<ForumTopic*> topic);
 
 	void sublistUpdated(
@@ -341,11 +367,6 @@ public:
 	[[nodiscard]] rpl::producer<SublistUpdate> sublistUpdates(
 		not_null<SavedSublist*> sublist,
 		SublistUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<SublistUpdate> sublistFlagsValue(
-		not_null<SavedSublist*> sublist,
-		SublistUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<SublistUpdate> realtimeSublistUpdates(
-		SublistUpdate::Flag flag) const;
 	void sublistRemoved(not_null<SavedSublist*> sublist);
 
 	void messageUpdated(
@@ -373,8 +394,6 @@ public:
 	[[nodiscard]] rpl::producer<EntryUpdate> entryFlagsValue(
 		not_null<Dialogs::Entry*> entry,
 		EntryUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<EntryUpdate> realtimeEntryUpdates(
-		EntryUpdate::Flag flag) const;
 	void entryRemoved(not_null<Dialogs::Entry*> entry);
 
 	void storyUpdated(
@@ -385,11 +404,6 @@ public:
 	[[nodiscard]] rpl::producer<StoryUpdate> storyUpdates(
 		not_null<Story*> story,
 		StoryUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<StoryUpdate> storyFlagsValue(
-		not_null<Story*> story,
-		StoryUpdate::Flags flags) const;
-	[[nodiscard]] rpl::producer<StoryUpdate> realtimeStoryUpdates(
-		StoryUpdate::Flag flag) const;
 
 	void chatAdminChanged(
 		not_null<PeerData*> peer,
@@ -397,6 +411,17 @@ public:
 		ChatAdminRights rights,
 		QString rank);
 	[[nodiscard]] rpl::producer<ChatAdminChange> chatAdminChanges() const;
+
+	void chatMemberRankChanged(
+		not_null<PeerData*> peer,
+		not_null<UserData*> user,
+		QString rank);
+	[[nodiscard]] rpl::producer<ChatMemberRankChange> chatMemberRankChanges() const;
+
+	void localDraftAdded(not_null<Thread*> thread, Fn<void()> append);
+	[[nodiscard]] rpl::producer<LocalDraftAddition> localDraftAdditions() const;
+	[[nodiscard]] bool localDraftAwaitsField(not_null<Thread*> thread) const;
+	[[nodiscard]] bool cloudDraftAwaitsField(not_null<Thread*> thread) const;
 
 	void sendNotifications();
 
@@ -421,6 +446,9 @@ private:
 		[[nodiscard]] rpl::producer<UpdateType> realtimeUpdates(
 			Flag flag) const;
 
+		[[nodiscard]] bool scheduled(
+			not_null<DataType*> data,
+			Flags flags) const;
 		void drop(not_null<DataType*> data);
 
 		void sendNotifications();
@@ -451,6 +479,8 @@ private:
 	Manager<Dialogs::Entry, EntryUpdate> _entryChanges;
 	Manager<Story, StoryUpdate> _storyChanges;
 	rpl::event_stream<ChatAdminChange> _chatAdminChanges;
+	rpl::event_stream<ChatMemberRankChange> _chatMemberRankChanges;
+	rpl::event_stream<LocalDraftAddition> _localDraftAdditions;
 
 	bool _notify = false;
 

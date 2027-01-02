@@ -70,13 +70,23 @@ struct SharedContact final {
 		Note,
 		Birthday,
 		Organization,
+		Nickname,
+		JobTitle,
+		Role,
+		Messenger,
+		Social,
 		Name,
 	};
 
-	using VcardItems = base::flat_map<VcardItemType, QString>;
+	struct VcardItem {
+		VcardItemType type;
+		QString value;
+	};
+
+	using VcardItems = std::vector<VcardItem>;
 	static VcardItems ParseVcard(const QString &);
 
-	VcardItems vcardItems;
+	QString vcard;
 };
 
 struct Call {
@@ -133,42 +143,85 @@ struct GiveawayResults {
 	bool all = false;
 };
 
+struct DiceGameOptions {
+	QByteArray seedHash;
+	int64 previousSteakNanoTon = 0;
+	std::array<int, 6> milliRewards;
+	int jackpotMilliReward = 0;
+	int currentStreak = 0;
+	int playsLeft = 0;
+
+	explicit operator bool() const {
+		return !seedHash.isEmpty();
+	}
+};
+
+struct DiceGameOutcome {
+	int64 nanoTon = 0;
+	int64 stakeNanoTon = 0;
+	QByteArray seed;
+
+	explicit operator bool() const {
+		return stakeNanoTon != 0;
+	}
+};
+
 enum class GiftType : uchar {
-	Premium, // count - months
+	Premium, // count - days
 	Credits, // count - credits
 	Ton, // count - nano tons
 	StarGift, // count - stars
+	ChatTheme,
+	BirthdaySuggest,
+	GiftOffer,
+	OnchainOffer,
 };
 
 struct GiftCode {
 	QString slug;
 	uint64 stargiftId = 0;
 	DocumentData *document = nullptr;
+	PeerData *stargiftReleasedBy = nullptr;
 	std::shared_ptr<UniqueGift> unique;
 	TextWithEntities message;
+	PeerData *messageAuthor = nullptr;
+	PeerData *auctionTo = nullptr;
 	ChannelData *channel = nullptr;
 	PeerData *channelFrom = nullptr;
 	uint64 channelSavedId = 0;
+	QString giftPrepayUpgradeHash;
+	QString giftTitle;
 	MsgId giveawayMsgId = 0;
-	MsgId upgradeMsgId = 0;
+	MsgId realGiftMsgId = 0;
 	int starsConverted = 0;
 	int starsToUpgrade = 0;
 	int starsUpgradedBySender = 0;
+	int starsForDetailsRemove = 0;
+	int starsBid = 0;
+	int giftNum = 0;
 	int limitedCount = 0;
 	int limitedLeft = 0;
 	int64 count = 0;
 	GiftType type = GiftType::Premium;
 	bool viaGiveaway : 1 = false;
 	bool transferred : 1 = false;
+	bool upgradeSeparate : 1 = false;
+	bool upgradeGifted : 1 = false;
 	bool upgradable : 1 = false;
 	bool unclaimed : 1 = false;
+	bool messageFromUniqueAction : 1 = false;
 	bool anonymous : 1 = false;
 	bool converted : 1 = false;
 	bool upgraded : 1 = false;
 	bool refunded : 1 = false;
 	bool upgrade : 1 = false;
 	bool saved : 1 = false;
+	bool craft : 1 = false;
 };
+
+inline constexpr auto kTimeToLiveSingleView = crl::time(0x7FFFFFFF);
+
+class MediaDice;
 
 class Media {
 public:
@@ -202,9 +255,11 @@ public:
 	virtual bool paperForBoth() const;
 	virtual FullStoryId storyId() const;
 	virtual bool storyExpired(bool revalidate = false);
+	virtual bool storyUnsupported() const;
 	virtual bool storyMention() const;
 	virtual const GiveawayStart *giveawayStart() const;
 	virtual const GiveawayResults *giveawayResults() const;
+	virtual DiceGameOutcome diceGameOutcome() const;
 
 	virtual bool uploading() const;
 	virtual Storage::SharedMediaTypesMask sharedMediaTypes() const;
@@ -227,7 +282,9 @@ public:
 	virtual bool dropForwardedInfo() const;
 	virtual bool forceForwardedInfo() const;
 	[[nodiscard]] virtual bool hasSpoiler() const;
+	[[nodiscard]] bool hasSpoilerForPreview() const;
 	[[nodiscard]] virtual crl::time ttlSeconds() const;
+	[[nodiscard]] bool ttlSecondsSingleView() const;
 
 	[[nodiscard]] virtual bool consumeMessageText(
 		const TextWithEntities &text);
@@ -262,10 +319,15 @@ private:
 
 class MediaPhoto final : public Media {
 public:
+	struct Args {
+		crl::time ttlSeconds = 0;
+		bool spoiler = false;
+	};
+
 	MediaPhoto(
 		not_null<HistoryItem*> parent,
 		not_null<PhotoData*> photo,
-		bool spoiler);
+		Args &&args);
 	MediaPhoto(
 		not_null<HistoryItem*> parent,
 		not_null<PeerData*> chat,
@@ -289,6 +351,8 @@ public:
 	bool allowsEditCaption() const override;
 	bool allowsEditMedia() const override;
 	bool hasSpoiler() const override;
+	crl::time ttlSeconds() const override;
+	bool allowsForward() const override;
 
 	bool updateInlineResultMedia(const MTPMessageMedia &media) override;
 	bool updateSentMedia(const MTPMessageMedia &media) override;
@@ -300,6 +364,7 @@ public:
 private:
 	not_null<PhotoData*> _photo;
 	PeerData *_chat = nullptr;
+	crl::time _ttlSeconds = 0;
 	bool _spoiler = false;
 
 };
@@ -357,7 +422,7 @@ private:
 	not_null<DocumentData*> _document;
 	PhotoData *_videoCover = nullptr;
 
-	// Video (unsupported) / Voice / Round.
+	// Video / Voice / Round.
 	crl::time _ttlSeconds = 0;
 
 	QString _emoji;
@@ -376,12 +441,13 @@ public:
 		const QString &firstName,
 		const QString &lastName,
 		const QString &phoneNumber,
-		const SharedContact::VcardItems &vcardItems);
+		const QString &vcard);
 	~MediaContact();
 
 	std::unique_ptr<Media> clone(not_null<HistoryItem*> parent) override;
 
 	const SharedContact *sharedContact() const override;
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
@@ -411,11 +477,31 @@ public:
 		not_null<HistoryItem*> parent,
 		const LocationPoint &point,
 		const QString &title,
-		const QString &description);
+		const QString &description,
+		const QString &provider,
+		const QString &venueId);
 
 	std::unique_ptr<Media> clone(not_null<HistoryItem*> parent) override;
 
 	CloudImage *location() const override;
+	[[nodiscard]] const LocationPoint &point() const {
+		return _point;
+	}
+	[[nodiscard]] bool live() const {
+		return _livePeriod != 0;
+	}
+	[[nodiscard]] const QString &title() const {
+		return _title;
+	}
+	[[nodiscard]] const QString &description() const {
+		return _description;
+	}
+	[[nodiscard]] const QString &provider() const {
+		return _provider;
+	}
+	[[nodiscard]] const QString &venueId() const {
+		return _venueId;
+	}
 	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
@@ -434,17 +520,21 @@ public:
 		const LocationPoint &point,
 		TimeId livePeriod,
 		const QString &title,
-		const QString &description);
+		const QString &description,
+		const QString &provider,
+		const QString &venueId);
 
 private:
 
 	[[nodiscard]] QString typeString() const;
 
 	LocationPoint _point;
-	not_null<CloudImage*> _location;
+	std::shared_ptr<CloudImage> _location;
 	TimeId _livePeriod = 0;
 	QString _title;
 	QString _description;
+	QString _provider;
+	QString _venueId;
 
 };
 
@@ -456,6 +546,7 @@ public:
 	std::unique_ptr<Media> clone(not_null<HistoryItem*> parent) override;
 
 	const Call *call() const override;
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
@@ -595,10 +686,14 @@ public:
 	std::unique_ptr<Media> clone(not_null<HistoryItem*> parent) override;
 
 	PollData *poll() const override;
+	Storage::SharedMediaTypesMask sharedMediaTypes() const override;
 
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
+	bool consumeMessageText(const TextWithEntities &text) override;
+	TextWithEntities consumedMessageText() const override;
 
 	bool updateInlineResultMedia(const MTPMessageMedia &media) override;
 	bool updateSentMedia(const MTPMessageMedia &media) override;
@@ -609,6 +704,7 @@ public:
 
 private:
 	not_null<PollData*> _poll;
+	TextWithEntities _consumedText;
 
 };
 
@@ -623,6 +719,7 @@ public:
 
 	TodoListData *todolist() const override;
 
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
@@ -642,7 +739,11 @@ private:
 
 class MediaDice final : public Media {
 public:
-	MediaDice(not_null<HistoryItem*> parent, QString emoji, int value);
+	MediaDice(
+		not_null<HistoryItem*> parent,
+		DiceGameOutcome outcome,
+		QString emoji,
+		int value);
 
 	std::unique_ptr<Media> clone(not_null<HistoryItem*> parent) override;
 
@@ -654,6 +755,7 @@ public:
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
 	bool forceForwardedInfo() const override;
+	DiceGameOutcome diceGameOutcome() const override;
 
 	bool updateInlineResultMedia(const MTPMessageMedia &media) override;
 	bool updateSentMedia(const MTPMessageMedia &media) override;
@@ -668,6 +770,7 @@ public:
 		const QString &emoji);
 
 private:
+	DiceGameOutcome _outcome;
 	QString _emoji;
 	int _value = 0;
 
@@ -749,8 +852,10 @@ public:
 
 	FullStoryId storyId() const override;
 	bool storyExpired(bool revalidate = false) override;
+	bool storyUnsupported() const override;
 	bool storyMention() const override;
 
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
@@ -770,6 +875,7 @@ private:
 	const FullStoryId _storyId;
 	const bool _mention = false;
 	bool _viewMayExist = false;
+	bool _unsupported = false;
 	bool _expired = false;
 
 };
@@ -784,6 +890,7 @@ public:
 
 	const GiveawayStart *giveawayStart() const override;
 
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;
@@ -810,6 +917,7 @@ public:
 
 	const GiveawayResults *giveawayResults() const override;
 
+	ItemPreview toPreview(ToPreviewOptions options) const override;
 	TextWithEntities notificationText() const override;
 	QString pinnedTextSubstring() const override;
 	TextForMimeData clipboardText() const override;

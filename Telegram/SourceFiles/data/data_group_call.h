@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/timer.h"
+#include "base/weak_ptr.h"
 
 class PeerData;
 
@@ -56,11 +57,15 @@ struct GroupCallParticipant {
 
 	[[nodiscard]] const std::string &cameraEndpoint() const;
 	[[nodiscard]] const std::string &screenEndpoint() const;
-	[[nodiscard]] bool cameraPaused() const;
-	[[nodiscard]] bool screenPaused() const;
 };
 
-class GroupCall final {
+enum class GroupCallOrigin : uchar {
+	Group,
+	Conference,
+	VideoStream,
+};
+
+class GroupCall final : public base::has_weak_ptr {
 public:
 	GroupCall(
 		not_null<PeerData*> peer,
@@ -68,14 +73,17 @@ public:
 		uint64 accessHash,
 		TimeId scheduleDate,
 		bool rtmp,
-		bool conference);
+		GroupCallOrigin origin);
 	~GroupCall();
 
 	[[nodiscard]] Main::Session &session() const;
 
 	[[nodiscard]] CallId id() const;
 	[[nodiscard]] bool loaded() const;
+	[[nodiscard]] rpl::producer<bool> loadedValue() const;
 	[[nodiscard]] bool rtmp() const;
+	[[nodiscard]] GroupCallOrigin origin() const;
+	[[nodiscard]] bool creator() const;
 	[[nodiscard]] bool canManage() const;
 	[[nodiscard]] bool listenersHidden() const;
 	[[nodiscard]] bool blockchainMayBeEmpty() const;
@@ -108,6 +116,12 @@ public:
 	[[nodiscard]] rpl::producer<TimeId> scheduleDateChanges() const {
 		return _scheduleDate.changes();
 	}
+	[[nodiscard]] MTP::DcId streamDcId() const {
+		return _streamDcId.current();
+	}
+	[[nodiscard]] rpl::producer<MTP::DcId> streamDcIdChanges() const {
+		return _streamDcId.changes();
+	}
 	[[nodiscard]] bool scheduleStartSubscribed() const {
 		return _scheduleStartSubscribed.current();
 	}
@@ -118,7 +132,7 @@ public:
 		return _unmutedVideoLimit.current();
 	}
 	[[nodiscard]] bool recordVideo() const {
-		return _recordVideo.current();
+		return _recordVideo;
 	}
 
 	void setPeer(not_null<PeerData*> peer);
@@ -148,8 +162,6 @@ public:
 		-> rpl::producer<not_null<Participant*>>;
 
 	void setParticipantsWithAccess(base::flat_set<UserId> list);
-	[[nodiscard]] auto participantsWithAccessCurrent() const
-		-> const base::flat_set<UserId> &;
 	[[nodiscard]] auto participantsWithAccessValue() const
 		-> rpl::producer<base::flat_set<UserId>>;
 	[[nodiscard]] auto staleParticipantIds() const
@@ -180,7 +192,7 @@ public:
 	[[nodiscard]] QString conferenceInviteLink() const;
 
 	void setInCall();
-	void reload();
+	void reload(Fn<void(bool)> done = nullptr);
 	void reloadIfStale();
 	void processFullCall(const MTPphone_GroupCall &call);
 
@@ -188,6 +200,31 @@ public:
 	[[nodiscard]] bool joinMuted() const;
 	[[nodiscard]] bool canChangeJoinMuted() const;
 	[[nodiscard]] bool joinedToTop() const;
+
+	void setMessagesEnabledLocally(bool enabled);
+	[[nodiscard]] bool canChangeMessagesEnabled() const {
+		return _canChangeMessagesEnabled;
+	}
+	[[nodiscard]] bool messagesEnabled() const {
+		return _messagesEnabled.current();
+	}
+	[[nodiscard]] rpl::producer<bool> messagesEnabledValue() const {
+		return _messagesEnabled.value();
+	}
+	[[nodiscard]] int messagesMinPrice() const {
+		return _messagesMinPrice.current();
+	}
+	[[nodiscard]] rpl::producer<int> messagesMinPriceValue() const {
+		return _messagesMinPrice.value();
+	}
+
+	[[nodiscard]] not_null<PeerData*> resolveSendAs() const {
+		return _savedSendAs.current();
+	}
+	[[nodiscard]] rpl::producer<not_null<PeerData*>> sendAsValue() const {
+		return _savedSendAs.value();
+	}
+	void saveSendAs(not_null<PeerData*> peer);
 
 private:
 	enum class ApplySliceSource {
@@ -222,6 +259,7 @@ private:
 	[[nodiscard]] bool requestParticipantsAfterReload(
 		const MTPphone_GroupCall &call) const;
 	[[nodiscard]] bool processSavedFullCall();
+	void runReloadCallbacks(bool success);
 	void finishParticipantsSliceRequest();
 	[[nodiscard]] Participant *findParticipant(not_null<PeerData*> peer);
 
@@ -230,9 +268,11 @@ private:
 
 	not_null<PeerData*> _peer;
 	int _version = 0;
+	rpl::variable<bool> _loaded = false;
 	mtpRequestId _participantsRequestId = 0;
 	mtpRequestId _reloadRequestId = 0;
 	crl::time _reloadLastFinished = 0;
+	std::vector<Fn<void(bool)>> _reloadCallbacks;
 	rpl::variable<QString> _title;
 	QString _conferenceInviteLink;
 
@@ -250,9 +290,11 @@ private:
 	int _serverParticipantsCount = 0;
 	rpl::variable<int> _fullCount = 0;
 	rpl::variable<int> _unmutedVideoLimit = 0;
-	rpl::variable<bool> _recordVideo = 0;
+	rpl::variable<bool> _messagesEnabled = false;
+	rpl::variable<int> _messagesMinPrice = 0;
 	rpl::variable<TimeId> _recordStartDate = 0;
 	rpl::variable<TimeId> _scheduleDate = 0;
+	rpl::variable<MTP::DcId> _streamDcId = 0;
 	rpl::variable<bool> _scheduleStartSubscribed = false;
 
 	base::flat_map<uint32, LastSpokeTimes> _unknownSpokenSsrcs;
@@ -271,14 +313,19 @@ private:
 	rpl::event_stream<base::flat_set<UserId>> _staleParticipantIds;
 	rpl::lifetime _checkStaleLifetime;
 
+	rpl::variable<not_null<PeerData*>> _savedSendAs;
+
 	bool _creator : 1 = false;
 	bool _joinMuted : 1 = false;
+	bool _recordVideo : 1 = false;
 	bool _canChangeJoinMuted : 1 = true;
+	bool _canChangeMessagesEnabled : 1 = true;
 	bool _allParticipantsLoaded : 1 = false;
 	bool _joinedToTop : 1 = false;
 	bool _applyingQueuedUpdates : 1 = false;
 	bool _rtmp : 1 = false;
 	bool _conference : 1 = false;
+	bool _videoStream : 1 = false;
 	bool _listenersHidden : 1 = false;
 
 };

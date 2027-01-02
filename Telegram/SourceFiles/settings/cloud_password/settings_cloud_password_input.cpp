@@ -8,13 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/cloud_password/settings_cloud_password_input.h"
 
 #include "api/api_cloud_password.h"
-#include "base/qt_signal_producer.h"
 #include "base/timer.h"
 #include "base/unixtime.h"
 #include "core/core_cloud_password.h"
 #include "data/components/promo_suggestions.h"
 #include "lang/lang_keys.h"
-#include "lottie/lottie_icon.h"
 #include "main/main_session.h"
 #include "settings/cloud_password/settings_cloud_password_common.h"
 #include "settings/cloud_password/settings_cloud_password_email_confirm.h"
@@ -24,17 +22,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "settings/cloud_password/settings_cloud_password_validate_icon.h"
 #include "ui/boxes/boost_box.h" // Ui::StartFireworks.
 #include "ui/boxes/confirm_box.h"
-#include "ui/rect.h"
 #include "ui/text/format_values.h"
-#include "ui/ui_utility.h"
-#include "ui/vertical_list.h"
-#include "ui/widgets/buttons.h"
 #include "ui/widgets/fields/password_input.h"
+#include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/wrap/vertical_layout.h"
+#include "ui/ui_utility.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
-#include "styles/style_boxes.h"
+
 #include "styles/style_layers.h"
+#include "styles/style_passcode_box.h"
 #include "styles/style_settings.h"
 
 /*
@@ -69,37 +67,6 @@ namespace Settings {
 namespace CloudPassword {
 namespace {
 
-struct Icon {
-	not_null<Lottie::Icon*> icon;
-	Fn<void()> update;
-};
-
-Icon CreateInteractiveLottieIcon(
-		not_null<Ui::VerticalLayout*> container,
-		Lottie::IconDescriptor &&descriptor,
-		style::margins padding) {
-	auto object = object_ptr<Ui::RpWidget>(container);
-	const auto raw = object.data();
-
-	const auto width = descriptor.sizeOverride.width();
-	raw->resize((Rect(descriptor.sizeOverride) + padding).size());
-
-	auto owned = Lottie::MakeIcon(std::move(descriptor));
-	const auto icon = owned.get();
-
-	raw->lifetime().add([kept = std::move(owned)]{});
-
-	raw->paintRequest(
-	) | rpl::start_with_next([=] {
-		auto p = QPainter(raw);
-		const auto left = (raw->width() - width) / 2;
-		icon->paint(p, left, padding.top());
-	}, raw->lifetime());
-
-	container->add(std::move(object));
-	return { .icon = icon, .update = [=] { raw->update(); } };
-}
-
 [[nodiscard]] not_null<Ui::LinkButton*> AddLinkButton(
 		not_null<Ui::VerticalLayout*> content,
 		not_null<Ui::PasswordInput*> input) {
@@ -110,7 +77,7 @@ Icon CreateInteractiveLottieIcon(
 	rpl::merge(
 		content->geometryValue(),
 		input->geometryValue()
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		const auto topLeft = input->mapTo(content, input->pos());
 		button->moveToLeft(
 			input->pos().x(),
@@ -126,7 +93,7 @@ public:
 	using TypedAbstractStep::TypedAbstractStep;
 
 	[[nodiscard]] rpl::producer<QString> title() override;
-	[[nodiscard]] QPointer<Ui::RpWidget> createPinnedToTop(
+	[[nodiscard]] base::weak_qptr<Ui::RpWidget> createPinnedToTop(
 		not_null<QWidget*> parent) override;
 	void setupContent();
 	void setupValidateGood();
@@ -156,7 +123,7 @@ rpl::producer<QString> Input::title() {
 	return tr::lng_settings_cloud_password_password_title();
 }
 
-QPointer<Ui::RpWidget> Input::createPinnedToTop(
+base::weak_qptr<Ui::RpWidget> Input::createPinnedToTop(
 		not_null<QWidget*> parent) {
 	_parent = parent;
 	return nullptr;
@@ -170,11 +137,8 @@ void Input::setupValidateGood() {
 	}
 
 	if (auto owned = CreateValidateGoodIcon(&controller()->session())) {
-		owned->setParent(content);
 		content->add(
-			object_ptr<Ui::CenterWrap<>>(
-				content,
-				std::move(owned)),
+			std::move(owned),
 			QMargins(0, st::lineWidth * 75, 0, 0));
 	}
 
@@ -223,53 +187,29 @@ void Input::setupContent() {
 		};
 	}
 
-	const auto icon = CreateInteractiveLottieIcon(
-		content,
-		{
-			.name = currentStepValidate
-				? u"cloud_password/validate"_q
-				: u"cloud_password/password_input"_q,
-			.sizeOverride = Size(st::settingsCloudPasswordIconSize),
-		},
-		st::settingLocalPasscodeIconPadding);
-
-	SetupHeader(
-		content,
-		QString(),
-		rpl::never<>(),
-		currentStepValidate
-			? tr::lng_settings_suggestion_password_step_input_title()
-			: isCheck
-			? tr::lng_settings_cloud_password_check_subtitle()
-			: hasPassword
-			? tr::lng_settings_cloud_password_manage_password_change()
-			: tr::lng_settings_cloud_password_password_subtitle(),
-		currentStepValidate
-			? tr::lng_settings_suggestion_password_step_input_about()
-			: isCheck
-			? tr::lng_settings_cloud_password_manage_about1()
-			: tr::lng_cloud_password_about());
-
-	Ui::AddSkip(content, st::settingLocalPasscodeDescriptionBottomSkip);
-
-	const auto newInput = AddPasswordField(
-		content,
-		isCheck
-			? tr::lng_cloud_password_enter_old()
-			: tr::lng_cloud_password_enter_new(),
-			currentStepDataPassword);
-	const auto reenterInput = isCheck
-		? (Ui::PasswordInput*)(nullptr)
-		: AddPasswordField(
-			content,
-			tr::lng_cloud_password_confirm_new(),
-			currentStepDataPassword).get();
-	const auto error = AddError(content, newInput);
-	if (reenterInput) {
-		QObject::connect(reenterInput, &Ui::MaskedInputField::changed, [=] {
-			error->hide();
-		});
+	auto descriptor = CreatePasswordDescriptor(currentStepDataPassword);
+	if (currentStepValidate) {
+		descriptor.lottie = u"cloud_password/validate"_q;
+		descriptor.reactToTyping = false;
+		descriptor.title
+			= tr::lng_settings_suggestion_password_step_input_title();
+		descriptor.about
+			= tr::lng_settings_suggestion_password_step_input_about();
+	} else if (isCheck) {
+		descriptor.title = tr::lng_settings_cloud_password_check_subtitle();
+		descriptor.about = tr::lng_settings_cloud_password_manage_about1();
+	} else if (hasPassword) {
+		descriptor.title
+			= tr::lng_settings_cloud_password_manage_password_change();
 	}
+	if (isCheck) {
+		descriptor.placeholder = tr::lng_cloud_password_enter_old();
+		descriptor.confirm = false;
+	}
+	const auto fields = SetupPasswordFields(content, std::move(descriptor));
+	const auto newInput = fields.input;
+	const auto reenterInput = fields.confirm;
+	const auto error = fields.error;
 
 	if (isCheck) {
 		AddSkipInsteadOfField(content);
@@ -280,12 +220,15 @@ void Input::setupContent() {
 			tr::lng_signin_hint(tr::now, lt_password_hint, hint),
 			st::defaultFlatLabel);
 		hintInfo->setVisible(!hint.isEmpty());
-		error->geometryValue(
-		) | rpl::start_with_next([=](const QRect &r) {
-			hintInfo->setGeometry(r);
+		rpl::combine(
+			error->geometryValue(),
+			newInput->geometryValue()
+		) | rpl::on_next([=](QRect r, QRect input) {
+			hintInfo->resizeToWidth(input.width());
+			hintInfo->moveToLeft(input.x(), r.y());
 		}, hintInfo->lifetime());
 		error->shownValue(
-		) | rpl::start_with_next([=](bool shown) {
+		) | rpl::on_next([=](bool shown) {
 			if (shown) {
 				hintInfo->hide();
 			} else {
@@ -303,7 +246,7 @@ void Input::setupContent() {
 			}
 			if (state->hasRecovery) {
 				_requestLifetime = cloudPassword().requestPasswordRecovery(
-				) | rpl::start_with_next_error([=](const QString &pattern) {
+				) | rpl::on_next_error([=](const QString &pattern) {
 					_requestLifetime.destroy();
 
 					auto data = stepData();
@@ -328,7 +271,7 @@ void Input::setupContent() {
 					}
 					close();
 					_requestLifetime = cloudPassword().resetPassword(
-					) | rpl::start_with_next_error_done([=](
+					) | rpl::on_next_error_done([=](
 							Api::CloudPassword::ResetRetryDate retryDate) {
 						_requestLifetime.destroy();
 						const auto left = std::max(
@@ -361,7 +304,7 @@ void Input::setupContent() {
 			QString(),
 			st::boxDividerLabel);
 		recover->geometryValue(
-		) | rpl::start_with_next([=](const QRect &r) {
+		) | rpl::on_next([=](const QRect &r) {
 			resetInfo->moveToLeft(r.x(), r.y() + st::passcodeTextLine);
 		}, resetInfo->lifetime());
 
@@ -381,7 +324,7 @@ void Input::setupContent() {
 				currentStepProcessRecover.checkedCode,
 				QString(),
 				QString()
-			) | rpl::start_with_error_done([=](const QString &type) {
+			) | rpl::on_error_done([=](const QString &type) {
 				_requestLifetime.destroy();
 
 				error->show();
@@ -402,19 +345,13 @@ void Input::setupContent() {
 		Ui::AddSkip(content);
 	}
 
-	if (currentStepValidate) {
-		icon.icon->animate(icon.update, 0, icon.icon->framesCount() - 1);
-	} else if (!newInput->text().isEmpty()) {
-		icon.icon->jumpTo(icon.icon->framesCount() / 2, icon.update);
-	}
-
 	const auto checkPassword = [=](const QString &pass) {
 		if (_requestLifetime) {
 			return;
 		}
 		_requestLifetime = cloudPassword().check(
 			pass
-		) | rpl::start_with_error_done([=](const QString &type) {
+		) | rpl::on_error_done([=](const QString &type) {
 			_requestLifetime.destroy();
 
 			newInput->setFocus();
@@ -436,7 +373,7 @@ void Input::setupContent() {
 				if (state->pendingResetDate > 0) {
 					auto lifetime = rpl::lifetime();
 					lifetime = cloudPassword().cancelResetPassword(
-					) | rpl::start_with_next([] {});
+					) | rpl::on_next([] {});
 				}
 			}
 
@@ -459,66 +396,27 @@ void Input::setupContent() {
 		content,
 		isCheck ? tr::lng_passcode_check_button() : tr::lng_continue());
 	button->setClickedCallback([=] {
-		const auto newText = newInput->text();
-		const auto reenterText = isCheck ? QString() : reenterInput->text();
-		if (newText.isEmpty()) {
-			newInput->setFocus();
-			newInput->showError();
-		} else if (reenterInput && reenterText.isEmpty()) {
-			reenterInput->setFocus();
-			reenterInput->showError();
-		} else if (reenterInput && (newText != reenterText)) {
-			reenterInput->setFocus();
-			reenterInput->showError();
-			reenterInput->selectAll();
-			error->show();
-			error->setText(tr::lng_cloud_password_differ(tr::now));
-		} else if (isCheck) {
-			checkPassword(newText);
+		const auto password = ValidatePasswordFields(fields);
+		if (!password) {
+			return;
+		}
+		if (isCheck) {
+			checkPassword(*password);
 		} else {
 			auto data = stepData();
 			data.processRecover = currentStepProcessRecover;
-			data.password = newText;
+			data.password = *password;
 			setStepData(std::move(data));
 			showOther(CloudPasswordHintId());
 		}
 	});
 
-	if (!currentStepValidate) {
-		base::qt_signal_producer(
-			newInput.get(),
-			&QLineEdit::textChanged // Covers Undo.
-		) | rpl::map([=] {
-			return newInput->text().isEmpty();
-		}) | rpl::distinct_until_changed(
-		) | rpl::start_with_next([=](bool empty) {
-			const auto from = icon.icon->frameIndex();
-			const auto to = empty ? 0 : (icon.icon->framesCount() / 2 - 1);
-			icon.icon->animate(icon.update, from, to);
-		}, content->lifetime());
-	}
-
-	const auto submit = [=] {
-		if (!reenterInput || reenterInput->hasFocus()) {
-			button->clicked({}, Qt::LeftButton);
-		} else {
-			reenterInput->setFocus();
-		}
-	};
-	QObject::connect(newInput, &Ui::MaskedInputField::submitted, submit);
-	if (reenterInput) {
-		using namespace Ui;
-		QObject::connect(reenterInput, &MaskedInputField::submitted, submit);
-	}
+	SubmitPasswordFields(fields, [=] {
+		button->clicked({}, Qt::LeftButton);
+	});
 
 	setFocusCallback(crl::guard(content, [=] {
-		if (isCheck || newInput->text().isEmpty()) {
-			newInput->setFocus();
-		} else if (reenterInput->text().isEmpty()) {
-			reenterInput->setFocus();
-		} else {
-			newInput->setFocus();
-		}
+		FocusPasswordFields(fields);
 	}));
 
 	Ui::ResizeFitChild(this, content);
@@ -564,7 +462,7 @@ void Input::setupRecoverButton(
 	updateStatus();
 
 	state->status.value(
-	) | rpl::start_with_next([=](const Status &status) {
+	) | rpl::on_next([=](const Status &status) {
 		switch (status.suggest) {
 		case Status::SuggestAction::Recover: {
 			info->setText(QString());
@@ -587,7 +485,7 @@ void Input::setupRecoverButton(
 	}, container->lifetime());
 
 	cloudPassword().state(
-	) | rpl::start_with_next([=](const Core::CloudPasswordState &passState) {
+	) | rpl::on_next([=](const Core::CloudPasswordState &passState) {
 		updateStatus();
 		state->timer.cancel();
 		if (passState.pendingResetDate) {
@@ -611,7 +509,7 @@ void Input::setupRecoverButton(
 				}
 				close();
 				_requestLifetime = cloudPassword().cancelResetPassword(
-				) | rpl::start_with_error_done([=](const QString &error) {
+				) | rpl::on_error_done([=](const QString &error) {
 					_requestLifetime.destroy();
 				}, [=] {
 					_requestLifetime.destroy();
@@ -625,7 +523,7 @@ void Input::setupRecoverButton(
 			}));
 		} else if (suggest == Status::SuggestAction::Reset) {
 			_requestLifetime = cloudPassword().resetPassword(
-			) | rpl::start_with_next_error_done([=](
+			) | rpl::on_next_error_done([=](
 					Api::CloudPassword::ResetRetryDate retryDate) {
 				_requestLifetime.destroy();
 				const auto left = std::max(
@@ -648,7 +546,7 @@ void Input::setupRecoverButton(
 					return !s.hasPassword;
 				}) | rpl::take(
 					1
-				) | rpl::start_with_next([=](const PasswordState &s) {
+				) | rpl::on_next([=](const PasswordState &s) {
 					_requestLifetime.destroy();
 					controller()->show(Ui::MakeInformBox(
 						tr::lng_cloud_password_removed()));

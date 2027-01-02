@@ -7,25 +7,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "passport/passport_panel_controller.h"
 
-#include "main/main_account.h"
-#include "main/main_session.h"
-#include "lang/lang_keys.h"
-#include "passport/passport_panel_edit_document.h"
-#include "passport/passport_panel_edit_contact.h"
-#include "passport/passport_panel_edit_scans.h"
-#include "passport/passport_panel.h"
-#include "passport/ui/passport_details_row.h"
 #include "base/unixtime.h"
 #include "boxes/passcode_box.h"
-#include "ui/boxes/confirm_box.h"
-#include "window/window_session_controller.h"
-#include "ui/toast/toast.h"
-#include "ui/rp_widget.h"
-#include "ui/countryinput.h"
-#include "ui/text/format_values.h"
-#include "ui/widgets/sent_code_field.h"
 #include "core/update_checker.h"
 #include "countries/countries_instance.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+#include "passport/ui/passport_details_row.h"
+#include "passport/passport_panel.h"
+#include "passport/passport_panel_edit_contact.h"
+#include "passport/passport_panel_edit_document.h"
+#include "passport/passport_panel_edit_scans.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/text/format_values.h"
+#include "ui/widgets/sent_code_field.h"
+#include "ui/rp_widget.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_layers.h"
 
 namespace Passport {
@@ -502,6 +501,9 @@ EditContactScheme GetContactScheme(Scope::Type type) {
 		result.newHeader = tr::lng_passport_new_email(tr::now);
 		result.newPlaceholder = tr::lng_passport_email_title();
 		result.aboutNew = tr::lng_passport_new_email_code(tr::now);
+		result.inputHints = Qt::ImhEmailCharactersOnly
+			| Qt::ImhNoAutoUppercase
+			| Qt::ImhNoPredictiveText;
 		result.validate = [](const QString &value) {
 			const auto at = value.indexOf('@');
 			const auto dot = value.lastIndexOf('.');
@@ -532,15 +534,6 @@ const std::map<QString, QString> &NativeToLatinMap() {
 		{ "middle_name_native"_q, "middle_name"_q },
 	};
 	return result;
-}
-
-QString AdjustKeyName(not_null<const Value*> value, const QString &key) {
-	if (!value->nativeNames) {
-		return key;
-	}
-	const auto &map = LatinToNativeMap();
-	const auto i = map.find(key);
-	return (i == end(map)) ? key : i->second;
 }
 
 bool SkipFieldCheck(not_null<const Value*> value, const QString &key) {
@@ -575,20 +568,20 @@ PanelController::PanelController(not_null<FormController*> form)
 : _form(form)
 , _scopes(ComputeScopes(_form->form())) {
 	_form->secretReadyEvents(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		ensurePanelCreated();
 		_panel->showForm();
 	}, lifetime());
 
 	_form->verificationNeeded(
-	) | rpl::start_with_next([=](not_null<const Value*> value) {
+	) | rpl::on_next([=](not_null<const Value*> value) {
 		processVerificationNeeded(value);
 	}, lifetime());
 
 	_form->verificationUpdate(
 	) | rpl::filter([=](not_null<const Value*> field) {
 		return (field->verification.codeLength == 0);
-	}) | rpl::start_with_next([=](not_null<const Value*> field) {
+	}) | rpl::on_next([=](not_null<const Value*> field) {
 		_verificationBoxes.erase(field);
 	}, lifetime());
 }
@@ -704,7 +697,7 @@ void PanelController::setupPassword() {
 
 	auto box = show(Box<PasscodeBox>(&_form->window()->session(), fields));
 	box->newPasswordSet(
-	) | rpl::start_with_next([=](const QByteArray &password) {
+	) | rpl::on_next([=](const QByteArray &password) {
 		if (password.isEmpty()) {
 			_form->reloadPassword();
 		} else {
@@ -713,12 +706,12 @@ void PanelController::setupPassword() {
 	}, box->lifetime());
 
 	box->passwordReloadNeeded(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_form->reloadPassword();
 	}, box->lifetime());
 
 	box->clearUnconfirmedPassword(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_form->cancelPassword();
 	}, box->lifetime());
 }
@@ -741,13 +734,13 @@ void PanelController::validateRecoveryEmail() {
 
 	std::move(
 		validation.reloadRequests
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_form->reloadPassword();
 	}, validation.box->lifetime());
 
 	std::move(
 		validation.cancelRequests
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_form->cancelPassword();
 	}, validation.box->lifetime());
 
@@ -910,7 +903,7 @@ void PanelController::suggestReset(Fn<void()> callback) {
 		.confirmed = [=] { resetPassport(callback); },
 		.cancelled = [=] { cancelReset(); },
 		.confirmText = Lang::Hard::PassportCorruptedReset(),
-	})).data());
+	})).get());
 }
 
 void PanelController::resetPassport(Fn<void()> callback) {
@@ -921,7 +914,7 @@ void PanelController::resetPassport(Fn<void()> callback) {
 		.confirmText = Lang::Hard::PassportCorruptedReset(),
 		.confirmStyle = &st::attentionBoxButton,
 	}));
-	_resetBox = Ui::BoxPointer(box.data());
+	_resetBox = Ui::BoxPointer(box.get());
 }
 
 void PanelController::cancelReset() {
@@ -1210,7 +1203,7 @@ void PanelController::startScopeEdit(
 					std::move(scans),
 					std::move(translations),
 					PrepareSpecialFiles(*_editDocument));
-			const auto weak = Ui::MakeWeak(result.data());
+			const auto weak = base::make_weak(result.data());
 			_panelHasUnsavedChanges = [=] {
 				return weak ? weak->hasUnsavedChanges() : false;
 			};
@@ -1229,7 +1222,7 @@ void PanelController::startScopeEdit(
 					std::move(preferredLanguage)),
 				_editValue->error,
 				_editValue->data.parsedInEdit);
-			const auto weak = Ui::MakeWeak(result.data());
+			const auto weak = base::make_weak(result.data());
 			_panelHasUnsavedChanges = [=] {
 				return weak ? weak->hasUnsavedChanges() : false;
 			};
@@ -1265,12 +1258,12 @@ void PanelController::startScopeEdit(
 	_panel->setBackAllowed(true);
 
 	_panel->backRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		cancelEditScope();
 	}, content->lifetime());
 
 	_form->valueSaveFinished(
-	) | rpl::start_with_next([=](not_null<const Value*> value) {
+	) | rpl::on_next([=](not_null<const Value*> value) {
 		processValueSaveFinished(value);
 	}, content->lifetime());
 
@@ -1343,7 +1336,7 @@ void PanelController::processVerificationNeeded(
 					return field->verification.call != nullptr;
 				}) | rpl::map([=](not_null<const Value*> field) {
 					return field->verification.call->getText();
-				})) : (rpl::single(QString()) | rpl::type_erased()),
+				})) : (rpl::single(QString()) | rpl::type_erased),
 
 				rpl::duplicate(
 					update
@@ -1351,7 +1344,7 @@ void PanelController::processVerificationNeeded(
 					return field->verification.error;
 				}) | rpl::distinct_until_changed()));
 			box->boxClosing(
-			) | rpl::start_with_next([=] {
+			) | rpl::on_next([=] {
 				account->setHandleLoginCode(nullptr);
 			}, box->lifetime());
 			return box;
@@ -1375,7 +1368,7 @@ void PanelController::processVerificationNeeded(
 	}();
 
 	box->boxClosing(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_form->cancelValueVerification(value);
 	}, lifetime());
 

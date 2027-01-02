@@ -10,7 +10,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "export/export_controller.h"
 #include "export/view/export_view_content.h"
 #include "base/unique_qptr.h"
-#include "base/timer.h"
 
 namespace Ui {
 class SeparatePanel;
@@ -24,7 +23,7 @@ class Session;
 namespace Export {
 namespace View {
 
-QPointer<Ui::BoxContent> SuggestStart(not_null<Main::Session*> session);
+base::weak_qptr<Ui::BoxContent> SuggestStart(not_null<Main::Session*> session);
 void ClearSuggestStart(not_null<Main::Session*> session);
 bool IsDefaultPath(not_null<Main::Session*> session, const QString &path);
 void ResolveSettings(not_null<Main::Session*> session, Settings &settings);
@@ -58,7 +57,6 @@ public:
 	}
 
 private:
-	void fillParams(const PasswordCheckState &state);
 	void stopExport();
 	void createPanel();
 	void updateState(State &&state);
@@ -74,12 +72,11 @@ private:
 	const not_null<Main::Session*> _session;
 	const not_null<Controller*> _process;
 	std::unique_ptr<Settings> _settings;
-	base::Timer _saveSettingsTimer;
 
 	base::unique_qptr<Ui::SeparatePanel> _panel;
 
 	State _state;
-	QPointer<Ui::BoxContent> _confirmStopBox;
+	base::weak_qptr<Ui::BoxContent> _confirmStopBox;
 	rpl::event_stream<rpl::producer<>> _panelCloseEvents;
 	bool _stopRequested = false;
 	rpl::lifetime _lifetime;

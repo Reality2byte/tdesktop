@@ -7,12 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/weak_ptr.h"
 #include "data/data_audio_msg_id.h"
 #include "data/data_shared_media.h"
 
 class AudioMsgId;
 class DocumentData;
 class History;
+class HistoryItem;
 
 namespace Media {
 enum class RepeatMode;
@@ -51,14 +53,24 @@ namespace Player {
 extern const char kOptionDisableAutoplayNext[];
 
 class Instance;
+class MusicListenTracker;
 struct TrackState;
+
+struct PlaylistContext {
+	MsgId topicRootId = 0;
+	PeerId monoforumPeerId = 0;
+};
 
 void start(not_null<Audio::Instance*> instance);
 void finish(not_null<Audio::Instance*> instance);
 
+[[nodiscard]] Instance *maybeInstance();
+
 void SaveLastPlaybackPosition(
 	not_null<DocumentData*> document,
 	const TrackState &state);
+
+[[nodiscard]] bool IsRealPlaybackContext(not_null<const HistoryItem*> item);
 
 not_null<Instance*> instance();
 
@@ -88,6 +100,9 @@ public:
 	void stop() {
 		stop(getActiveType());
 	}
+	[[nodiscard]] bool usesDocument(
+		not_null<const DocumentData*> document) const;
+	void stopForDocument(not_null<DocumentData*> document);
 	void playPause() {
 		playPause(getActiveType());
 	}
@@ -100,15 +115,30 @@ public:
 
 	void playPauseCancelClicked(AudioMsgId::Type type);
 
-	void play(const AudioMsgId &audioId);
-	void playPause(const AudioMsgId &audioId);
+	void play(
+		const AudioMsgId &audioId,
+		std::optional<PlaylistContext> context = {});
+	void playPause(
+		const AudioMsgId &audioId,
+		std::optional<PlaylistContext> context = {});
 	[[nodiscard]] TrackState getState(AudioMsgId::Type type) const;
+	[[nodiscard]] bool isPlaying(AudioMsgId::Type type) const;
 
+	[[nodiscard]] PlaylistContext playlistContext(
+		AudioMsgId::Type type) const {
+		if (const auto data = getData(type)) {
+			return { data->topicRootId, data->monoforumPeerId };
+		}
+		return {};
+	}
+
+	[[nodiscard]] bool roundVideoActive(not_null<HistoryItem*> item) const;
 	[[nodiscard]] Streaming::Instance *roundVideoStreamed(
 		HistoryItem *item) const;
 	[[nodiscard]] View::PlaybackProgress *roundVideoPlayback(
 		HistoryItem *item) const;
 
+	[[nodiscard]] rpl::producer<float64> roundVideoProgress() const;
 	[[nodiscard]] Streaming::Instance *roundVideoPreview(
 		not_null<DocumentData*> document) const;
 
@@ -126,10 +156,15 @@ public:
 		return false;
 	}
 	void startSeeking(AudioMsgId::Type type);
-	void finishSeeking(AudioMsgId::Type type, float64 progress);
+	void updateSeeking(AudioMsgId::Type type, float64 progress);
+	void finishSeeking(
+		AudioMsgId::Type type,
+		float64 progress,
+		std::optional<crl::time> position = {});
 	void cancelSeeking(AudioMsgId::Type type);
 
-	void updateVoicePlaybackSpeed();
+	void updatePlaybackSpeed();
+	void setPlaybackSpeed(float64 speed);
 
 	[[nodiscard]] bool nextAvailable(AudioMsgId::Type type) const;
 	[[nodiscard]] bool previousAvailable(AudioMsgId::Type type) const;
@@ -182,6 +217,7 @@ private:
 		Storage::SharedMediaType overview;
 		AudioMsgId current;
 		AudioMsgId seeking;
+		std::vector<not_null<DocumentData*>> currentTracks;
 		std::optional<SparseIdsMergedSlice> playlistSlice;
 		std::optional<SliceKey> playlistSliceKey;
 		std::optional<SliceKey> playlistRequestedKey;
@@ -199,6 +235,7 @@ private:
 		Main::Session *session = nullptr;
 		bool isPlaying = false;
 		bool resumeOnCallEnd = false;
+		bool resumeOnVoiceEnd = false;
 		std::unique_ptr<Streamed> streamed;
 		std::unique_ptr<ShuffleData> shuffleData;
 		std::unique_ptr<base::PowerSaveBlocker> powerSaveBlocker;
@@ -223,12 +260,22 @@ private:
 	Streaming::PlaybackOptions streamingOptions(
 		const AudioMsgId &audioId,
 		crl::time position = -1);
+	[[nodiscard]] crl::time streamedDuration(
+		not_null<Streamed*> streamed) const;
+	void seekStreamed(
+		not_null<Data*> data,
+		float64 progress,
+		bool keepPaused,
+		std::optional<crl::time> position = {});
 
 	// Observed notifications.
 	void handleSongUpdate(const AudioMsgId &audioId);
 
 	void pauseOnCall(AudioMsgId::Type type);
 	void resumeOnCall(AudioMsgId::Type type);
+
+	void pauseSongForVoice();
+	void resumeSongAfterVoice(bool force = false);
 
 	void setCurrent(const AudioMsgId &audioId);
 	void refreshPlaylist(not_null<Data*> data);
@@ -241,6 +288,10 @@ private:
 	bool validOtherPlaylist(not_null<const Data*> data) const;
 	void validateOtherPlaylist(not_null<Data*> data);
 	void playlistUpdated(not_null<Data*> data);
+	[[nodiscard]] AudioMsgId trackInItem(
+		not_null<const Data*> data,
+		int delta) const;
+	bool moveInItem(not_null<Data*> data, int delta, bool autonext);
 	bool moveInPlaylist(not_null<Data*> data, int delta, bool autonext);
 	void updatePowerSaveBlocker(
 		not_null<Data*> data,
@@ -298,13 +349,21 @@ private:
 	void setHistory(
 		not_null<Data*> data,
 		History *history,
-		Main::Session *sessionFallback = nullptr);
+		Main::Session *sessionFallback = nullptr,
+		HistoryItem *item = nullptr,
+		std::optional<PlaylistContext> context = {});
 	void setSession(not_null<Data*> data, Main::Session *session);
+
+	std::optional<PlaylistContext> _pendingContext;
+	AudioMsgId _pendingContextFor;
+	base::has_weak_ptr _secretPlayGuard;
 
 	Data _songData;
 	Data _voiceData;
+	std::unique_ptr<MusicListenTracker> _listenTracker;
 	bool _roundPlaying = false;
 
+	rpl::event_stream<float64> _roundVideoProgress;
 	rpl::event_stream<Switch> _switchToNext;
 	rpl::event_stream<AudioMsgId::Type> _tracksFinished;
 	rpl::event_stream<AudioMsgId::Type> _trackChanged;

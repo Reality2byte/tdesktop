@@ -7,7 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+class QPainter;
 class ClickHandlerHost;
+
+namespace Calls {
+class GroupCall;
+} // namespace Calls
 
 namespace ChatHelpers {
 class Show;
@@ -82,6 +87,11 @@ public:
 	~View();
 
 	void show(not_null<Data::Story*> story, Data::StoriesContext context);
+	void showPreview(
+		not_null<PeerData*> bot,
+		DocumentData *video,
+		int index,
+		int count);
 	void ready();
 
 	[[nodiscard]] Data::Story *story() const;
@@ -97,7 +107,7 @@ public:
 	void showFullCaption();
 
 	[[nodiscard]] QMargins repostCaptionPadding() const;
-	void drawRepostInfo(Painter &p, int x, int y, int availableWidth) const;
+	void drawRepostInfo(QPainter &p, int x, int y, int availableWidth) const;
 	[[nodiscard]] RepostClickHandler lookupRepostHandler(
 		QPoint position) const;
 
@@ -130,6 +140,9 @@ public:
 		QPoint desiredPosition);
 
 	[[nodiscard]] std::shared_ptr<ChatHelpers::Show> uiShow() const;
+
+	void updateVideoStream(not_null<Calls::GroupCall*> videoStream);
+	[[nodiscard]] rpl::producer<bool> commentsShownValue() const;
 
 	[[nodiscard]] rpl::lifetime &lifetime();
 

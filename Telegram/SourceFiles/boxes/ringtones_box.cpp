@@ -14,15 +14,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/timer_rpl.h"
 #include "base/unixtime.h"
 #include "core/application.h"
-#include "core/core_settings.h"
 #include "core/file_utilities.h"
 #include "core/mime_type.h"
+#include "data/notify/data_notify_settings.h"
+#include "data/notify/data_peer_notify_settings.h"
+#include "data/notify/data_peer_notify_volume.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_document_resolver.h"
-#include "data/data_thread.h"
+#include "data/data_peer.h"
 #include "data/data_session.h"
-#include "data/notify/data_notify_settings.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "media/audio/media_audio.h"
@@ -32,12 +33,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/text/format_values.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/popup_menu.h"
-#include "ui/widgets/scroll_area.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/vertical_list.h"
-#include "styles/style_menu_icons.h"
+
 #include "styles/style_boxes.h"
 #include "styles/style_layers.h"
+#include "styles/style_menu_icons.h"
 #include "styles/style_settings.h"
 
 namespace {
@@ -66,7 +67,7 @@ AudioCreator::AudioCreator()
 	});
 	base::timer_each(
 		kNoDetachTimeout
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		Media::Audio::StopDetachIfNotUsedSafe();
 	}, _lifetime);
 }
@@ -111,7 +112,8 @@ void RingtonesBox(
 		not_null<Ui::GenericBox*> box,
 		not_null<Main::Session*> session,
 		Data::NotifySound selected,
-		Fn<void(Data::NotifySound)> save) {
+		Fn<void(Data::NotifySound)> save,
+		Data::VolumeController volumeController) {
 	box->setTitle(tr::lng_ringtones_box_title());
 
 	const auto container = box->verticalLayout();
@@ -128,11 +130,16 @@ void RingtonesBox(
 		QPointer<Ui::Radiobutton> defaultButton;
 		QPointer<Ui::Radiobutton> chosenButton;
 		std::vector<QPointer<Ui::Radiobutton>> buttons;
+		ushort presavedVolume = 0;
 	};
 	const auto state = container->lifetime().make_state<State>(State{
 		.group = std::make_shared<Ui::RadiobuttonGroup>(),
 		.chosen = selected,
 	});
+
+	const auto volumeOverride = [volume = volumeController.volume] {
+		return volume ? (0.01 * volume()) : -1;
+	};
 
 	const auto addToGroup = [=](
 			not_null<Ui::VerticalLayout*> verticalLayout,
@@ -156,7 +163,10 @@ void RingtonesBox(
 		if (value == kDefaultValue) {
 			state->defaultButton = button;
 			button->setClickedCallback([=] {
-				Core::App().notifications().playSound(session, 0);
+				Core::App().notifications().playSound(
+					session,
+					0,
+					volumeOverride());
 			});
 		}
 		if (value < 0) {
@@ -170,7 +180,8 @@ void RingtonesBox(
 			if (media->loaded()) {
 				Core::App().notifications().playSound(
 					session,
-					media->owner()->id);
+					media->owner()->id,
+					volumeOverride());
 			}
 		});
 		base::install_event_filter(button, [=](not_null<QEvent*> e) {
@@ -194,7 +205,7 @@ void RingtonesBox(
 	};
 
 	session->api().ringtones().uploadFails(
-	) | rpl::start_with_next([=](const QString &error) {
+	) | rpl::on_next([=](const QString &error) {
 		if ((error == u"RINGTONE_DURATION_TOO_LONG"_q)) {
 			box->getDelegate()->show(Ui::MakeInformBox(
 				tr::lng_ringtones_error_max_duration(
@@ -251,17 +262,29 @@ void RingtonesBox(
 		}
 
 		custom->resizeToWidth(container->width());
-		if (!state->chosenButton) {
+		if (!state->chosenButton
+			&& state->group->current() != kNoSoundValue) {
 			state->group->setValue(kDefaultValue);
 			state->defaultButton->finishAnimating();
 		}
 	};
 
 	session->api().ringtones().listUpdates(
-	) | rpl::start_with_next(rebuild, container->lifetime());
+	) | rpl::on_next([=] {
+		const auto value = state->group->current();
+		if (value >= 0) {
+			state->chosen = Data::NotifySound{
+				.id = state->medias[value]->owner()->id,
+			};
+			state->chosenButton = nullptr;
+		} else if (value == kNoSoundValue || state->chosenButton) {
+			state->chosen = {};
+		}
+		rebuild();
+	}, container->lifetime());
 
 	session->api().ringtones().uploadDones(
-	) | rpl::start_with_next([=](DocumentId id) {
+	) | rpl::on_next([=](DocumentId id) {
 		state->chosen = Data::NotifySound{ .id = id };
 		rebuild();
 	}, container->lifetime());
@@ -320,6 +343,31 @@ void RingtonesBox(
 		}));
 	});
 
+	if (volumeController.volume && volumeController.saveVolume) {
+		auto saveAndTestVolume = [=](ushort currentVolume) {
+			state->presavedVolume = currentVolume;
+			const auto value = state->group->current();
+			if (value != kNoSoundValue) {
+				Core::App().notifications().playSound(
+					session,
+					(value == kDefaultValue)
+						? 0
+						: state->medias[value]->owner()->id,
+					0.01 * currentVolume);
+			}
+		};
+		Ui::AddRingtonesVolumeSlider(
+			container,
+			state->group->value() | rpl::map([=](int value) {
+				return value != kNoSoundValue;
+			}),
+			tr::lng_ringtones_box_volume(),
+			Data::VolumeController{
+				base::take(volumeController.volume),
+				std::move(saveAndTestVolume),
+			});
+	}
+
 	box->addSkip(st::ringtonesBoxSkip);
 	Ui::AddDividerText(container, tr::lng_ringtones_box_about());
 
@@ -333,17 +381,11 @@ void RingtonesBox(
 			: (value == kNoSoundValue)
 			? Data::NotifySound{ .none = true }
 			: Data::NotifySound{ .id = state->medias[value]->owner()->id };
+		if (state->presavedVolume) {
+			volumeController.saveVolume(state->presavedVolume);
+		}
 		save(sound);
 		box->closeBox();
 	});
 	box->addButton(tr::lng_cancel(), [=] { box->closeBox(); });
-}
-
-void ThreadRingtonesBox(
-		not_null<Ui::GenericBox*> box,
-		not_null<Data::Thread*> thread) {
-	const auto now = thread->owner().notifySettings().sound(thread);
-	RingtonesBox(box, &thread->session(), now, [=](Data::NotifySound sound) {
-		thread->owner().notifySettings().update(thread, {}, {}, sound);
-	});
 }

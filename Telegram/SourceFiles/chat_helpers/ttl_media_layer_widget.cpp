@@ -8,35 +8,39 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "chat_helpers/ttl_media_layer_widget.h"
 
 #include "base/event_filter.h"
+#include "core/application.h"
+#include "core/core_screenshot_protection.h"
 #include "data/data_document.h"
 #include "data/data_session.h"
 #include "editor/editor_layer_widget.h"
+#include "history/view/media/history_view_document.h"
+#include "history/view/history_view_element.h"
 #include "history/history.h"
 #include "history/history_item.h"
-#include "history/view/history_view_element.h"
-#include "history/view/media/history_view_document.h"
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "mainwidget.h"
 #include "media/audio/media_audio.h"
 #include "media/player/media_player_instance.h"
+#include "platform/platform_specific.h"
 #include "ui/chat/chat_style.h"
 #include "ui/chat/chat_theme.h"
 #include "ui/effects/path_shift_gradient.h"
-#include "ui/painter.h"
-#include "ui/rect.h"
-#include "ui/text/text_utilities.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/labels.h"
 #include "ui/widgets/tooltip.h"
+#include "ui/rect.h"
 #include "ui/ui_utility.h"
-#include "window/section_widget.h" // Window::ChatThemeValueFromPeer.
 #include "window/themes/window_theme.h"
+#include "window/section_widget.h" // Window::ChatThemeValueFromPeer.
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_dialogs.h"
+
+#include <QtGui/QPainter>
 
 namespace ChatHelpers {
 namespace {
@@ -72,7 +76,7 @@ PreviewDelegate::PreviewDelegate(
 }
 
 bool PreviewDelegate::elementAnimationsPaused() {
-	return _parent->window()->isActiveWindow();
+	return !_parent->window()->isActiveWindow();
 }
 
 not_null<Ui::PathShiftGradient*> PreviewDelegate::elementPathShiftGradient() {
@@ -102,9 +106,15 @@ public:
 
 private:
 	void paintEvent(QPaintEvent *e) override;
+	void paintElement(QPainter &p);
 	void createView();
 	[[nodiscard]] bool goodItem() const;
 	void clear();
+	void repaintElement();
+	void setupPresenter();
+	void placePresenter();
+	void paintPresenter();
+	[[nodiscard]] QRect presenterCrop() const;
 
 	const not_null<HistoryItem*> _item;
 	const std::unique_ptr<Ui::ChatStyle> _style;
@@ -122,6 +132,9 @@ private:
 
 	rpl::event_stream<> _closeRequests;
 
+	bool _shown = false;
+	base::unique_qptr<Ui::RpWidget> _presenter;
+
 };
 
 PreviewWrap::PreviewWrap(
@@ -138,37 +151,45 @@ PreviewWrap::PreviewWrap(
 	parent,
 	_style.get(),
 	std::move(chatWideValue),
-	[=] { update(_elementGeometry); }))
+	[=] { repaintElement(); }))
 , _globalViewport(std::move(viewportValue)) {
 	const auto closeCallback = [=] { _closeRequests.fire({}); };
-	HistoryView::TTLVoiceStops(
-		item->fullId()
-	) | rpl::start_with_next([=] {
-		_lastFrameCache = Ui::GrabWidgetToImage(this, _elementGeometry);
-		closeCallback();
-	}, lifetime());
-
 	const auto isRound = _item
 		&& _item->media()
 		&& _item->media()->document()
 		&& _item->media()->document()->isVideoMessage();
 
+	HistoryView::TTLVoiceStops(
+		item->fullId()
+	) | rpl::on_next([=] {
+		if (isRound && !_item->out()) {
+			clear();
+		} else if (!_presenter) {
+			_lastFrameCache = Ui::GrabWidgetToImage(this, _elementGeometry);
+		}
+		closeCallback();
+	}, lifetime());
+
 	std::move(
 		theme
-	) | rpl::start_with_next([=](std::shared_ptr<Ui::ChatTheme> theme) {
+	) | rpl::on_next([=](std::shared_ptr<Ui::ChatTheme> theme) {
 		_theme = std::move(theme);
 		_style->apply(_theme.get());
 	}, lifetime());
 
 	const auto session = &_item->history()->session();
 	session->data().viewRepaintRequest(
-	) | rpl::start_with_next([=](not_null<const HistoryView::Element*> view) {
-		if (view == _element.get()) {
-			update(_elementGeometry);
+	) | rpl::on_next([=](Data::RequestViewRepaint data) {
+		if (data.view == _element.get()) {
+			repaintElement();
 		}
 	}, lifetime());
+	session->data().peerDecorationsUpdated(
+	) | rpl::on_next([=] {
+		repaintElement();
+	}, lifetime());
 	session->data().itemViewRefreshRequest(
-	) | rpl::start_with_next([=](not_null<const HistoryItem*> item) {
+	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
 		if (item == _item) {
 			if (goodItem()) {
 				createView();
@@ -180,13 +201,13 @@ PreviewWrap::PreviewWrap(
 		}
 	}, lifetime());
 	session->data().itemDataChanges(
-	) | rpl::start_with_next([=](not_null<HistoryItem*> item) {
+	) | rpl::on_next([=](not_null<HistoryItem*> item) {
 		if (item == _item) {
 			_element->itemDataChanged();
 		}
 	}, lifetime());
 	session->data().itemRemoved(
-	) | rpl::start_with_next([=](not_null<const HistoryItem*> item) {
+	) | rpl::on_next([=](not_null<const HistoryItem*> item) {
 		if (item == _item) {
 			_closeRequests.fire({});
 		}
@@ -201,12 +222,11 @@ PreviewWrap::PreviewWrap(
 			st::ttlMediaButton);
 		close->setFullRadius(true);
 		close->setClickedCallback(closeCallback);
-		close->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 
 		rpl::combine(
 			sizeValue(),
 			_elementInner.value()
-		) | rpl::start_with_next([=](QSize size, QRect inner) {
+		) | rpl::on_next([=](QSize size, QRect inner) {
 			close->moveToLeft(
 				inner.x() + (inner.width() - close->width()) / 2,
 				(size.height()
@@ -216,6 +236,9 @@ PreviewWrap::PreviewWrap(
 	}
 
 	QWidget::setAttribute(Qt::WA_OpaquePaintEvent, false);
+	if (isRound && Platform::ScreenshotProtectionSupported()) {
+		setupPresenter();
+	}
 	createView();
 
 	{
@@ -226,11 +249,11 @@ PreviewWrap::PreviewWrap(
 					lt_user,
 					rpl::single(
 						item->history()->peer->shortName()
-					) | Ui::Text::ToRichLangValue(),
-					Ui::Text::RichLangValue)
+					) | rpl::map(tr::rich),
+					tr::rich)
 			: (isRound
 				? tr::lng_ttl_round_tooltip_in
-				: tr::lng_ttl_voice_tooltip_in)(Ui::Text::RichLangValue);
+				: tr::lng_ttl_voice_tooltip_in)(tr::rich);
 		const auto tooltip = Ui::CreateChild<Ui::ImportantTooltip>(
 			this,
 			object_ptr<Ui::PaddingWrap<Ui::FlatLabel>>(
@@ -246,7 +269,7 @@ PreviewWrap::PreviewWrap(
 		_elementInner.value(
 		) | rpl::filter([](const QRect &inner) {
 			return !inner.isEmpty();
-		}) | rpl::start_with_next([=](const QRect &inner) {
+		}) | rpl::on_next([=](const QRect &inner) {
 			tooltip->pointAt(inner, RectPart::Top, [=](QSize size) {
 				return QPoint{
 					inner.x() + (inner.width() - size.width()) / 2,
@@ -281,23 +304,27 @@ void PreviewWrap::createView() {
 	rpl::combine(
 		sizeValue(),
 		_globalViewport.value()
-	) | rpl::start_with_next([=](QSize outer, QRect globalViewport) {
+	) | rpl::on_next([=](QSize outer, QRect globalViewport) {
 		_viewport = globalViewport.isEmpty()
 			? rect()
 			: mapFromGlobal(globalViewport);
 		if (_viewport.width() < st::msgMinWidth) {
-			return;
+			_elementGeometry = QRect();
+		} else {
+			_element->resizeGetHeight(_viewport.width());
+			_elementGeometry = QRect(
+				(_viewport.width() - _element->width()) / 2,
+				(_viewport.height() - _element->height()) / 2,
+				_element->width(),
+				_element->height()
+			).translated(_viewport.topLeft());
+			_elementInner = _element->innerGeometry().translated(
+				_elementGeometry.topLeft());
 		}
-		_element->resizeGetHeight(_viewport.width());
-		_elementGeometry = QRect(
-			(_viewport.width() - _element->width()) / 2,
-			(_viewport.height() - _element->height()) / 2,
-			_element->width(),
-			_element->height()
-		).translated(_viewport.topLeft());
-		_elementInner = _element->innerGeometry().translated(
-			_elementGeometry.topLeft());
 		update();
+		if (_presenter) {
+			placePresenter();
+		}
 	}, _elementLifetime);
 }
 
@@ -310,23 +337,143 @@ PreviewWrap::~PreviewWrap() {
 	clear();
 }
 
+void PreviewWrap::repaintElement() {
+	if (_presenter) {
+		_presenter->update();
+	} else {
+		update(_elementGeometry);
+	}
+}
+
+void PreviewWrap::setupPresenter() {
+	_presenter = base::make_unique_q<Ui::RpWidget>(this);
+	const auto presenter = _presenter.get();
+	presenter->setWindowFlags(Qt::Dialog
+		| Qt::FramelessWindowHint
+		| Qt::NoDropShadowWindowHint
+		| Qt::WindowDoesNotAcceptFocus
+		| Qt::WindowTransparentForInput);
+	presenter->setAttribute(Qt::WA_ShowWithoutActivating);
+	presenter->hide();
+
+	presenter->winIdValue(
+	) | rpl::on_next([=](WId) {
+		Platform::SetWindowScreenshotProtection(presenter, true);
+	}, presenter->lifetime());
+
+#ifdef Q_OS_MACOS
+	presenter->events(
+	) | rpl::filter([](not_null<QEvent*> e) {
+		return (e->type() == QEvent::Show);
+	}) | rpl::on_next([=] {
+		Platform::AttachChildWindow(presenter, window());
+	}, presenter->lifetime());
+#endif // Q_OS_MACOS
+
+	events(
+	) | rpl::on_next([=](not_null<QEvent*> e) {
+		const auto type = e->type();
+		if (type == QEvent::Show) {
+			_shown = true;
+			placePresenter();
+		} else if (type == QEvent::Hide) {
+			_shown = false;
+			presenter->hide();
+		} else if (type == QEvent::Move) {
+			placePresenter();
+		}
+	}, presenter->lifetime());
+
+	base::install_event_filter(presenter, window(), [=](
+			not_null<QEvent*> e) {
+		const auto type = e->type();
+		if (type == QEvent::Move || type == QEvent::WindowStateChange) {
+			placePresenter();
+		}
+		return base::EventFilterResult::Continue;
+	});
+
+	presenter->paintRequest(
+	) | rpl::on_next([=] {
+		paintPresenter();
+	}, presenter->lifetime());
+}
+
+QRect PreviewWrap::presenterCrop() const {
+	return _elementGeometry.intersected(rect());
+}
+
+void PreviewWrap::placePresenter() {
+	const auto crop = presenterCrop();
+	if (!_shown
+		|| !_element
+		|| crop.isEmpty()
+		|| window()->isMinimized()) {
+		_presenter->hide();
+		return;
+	}
+	_presenter->setGeometry(mapToGlobal(crop));
+	_presenter->show();
+	_presenter->update();
+}
+
+void PreviewWrap::paintPresenter() {
+	const auto crop = presenterCrop();
+	auto p = QPainter(_presenter.get());
+	Ui::RenderWidget(
+		p,
+		parentWidget(),
+		QPoint(),
+		crop.translated(pos()),
+		QWidget::DrawWindowBackground);
+	if (_element) {
+		p.save();
+		p.translate(_elementGeometry.topLeft() - crop.topLeft());
+		paintElement(p);
+		p.restore();
+	}
+	Ui::RenderWidget(p, this, QPoint(), crop, QWidget::DrawChildren);
+}
+
+void PreviewWrap::paintElement(QPainter &p) {
+	auto context = _theme->preparePaintContext(
+		_style.get(),
+		Rect(_element->currentSize()),
+		Rect(_element->currentSize()),
+		Rect(_element->currentSize()),
+		!window()->isActiveWindow());
+	context.outbg = _element->hasOutLayout();
+	const auto media = _item->media();
+	const auto document = media ? media->document() : nullptr;
+	if (document
+		&& document->isVideoMessage()
+		&& _item->isIncomingUnreadMedia()) {
+		context.skipDrawingParts
+			= Ui::ChatPaintContext::SkipDrawingParts::Content;
+	}
+	_element->draw(p, context);
+}
+
 void PreviewWrap::paintEvent(QPaintEvent *e) {
-	if (!_element || _elementGeometry.isEmpty()) {
+	if (_presenter) {
+		if (!sharedPainter()) {
+			const auto crop = presenterCrop();
+			const auto damage = e->rect().intersected(crop);
+			if (!damage.isEmpty()) {
+				_presenter->update(damage.translated(-crop.topLeft()));
+			}
+		}
+		return;
+	} else if (!_element || _elementGeometry.isEmpty()) {
 		return;
 	}
 
-	auto p = Painter(this);
+	auto p = QPainter(this);
 	p.translate(_elementGeometry.topLeft());
 	if (!_lastFrameCache.isNull()) {
 		p.drawImage(0, 0, _lastFrameCache);
 	} else {
-		auto context = _theme->preparePaintContext(
-			_style.get(),
-			Rect(_element->currentSize()),
-			Rect(_element->currentSize()),
-			!window()->isActiveWindow());
-		context.outbg = _element->hasOutLayout();
-		_element->draw(p, context);
+		paintElement(p);
 	}
 }
 
@@ -362,6 +509,62 @@ void ShowTTLMediaLayerWidget(
 		not_null<HistoryItem*> item) {
 	const auto parent = controller->content();
 	const auto show = controller->uiShow();
+	auto stops = rpl::lifetime();
+	const auto media = item->media();
+	const auto document = media ? media->document() : nullptr;
+	const auto fullId = item->fullId();
+	if (!item->out()
+		&& document
+		&& (document->isVoiceMessage() || document->isVideoMessage())) {
+		const auto data = &item->history()->owner();
+		const auto isRound = document->isVideoMessage();
+		const auto streamable = document->supportsStreaming();
+		const auto failed = stops.make_state<bool>(false);
+		const auto failedState = [=](
+				const ::Media::Player::TrackState &state) {
+			return (state.state == ::Media::Player::State::StoppedAtError)
+				&& (state.id.audio() == document)
+				&& (state.id.contextId() == fullId);
+		};
+		if (isRound) {
+			::Media::Player::instance()->updatedNotifier(
+			) | rpl::filter(
+				failedState
+			) | rpl::on_next([=] {
+				const auto item = data->message(fullId);
+				if (!item || !item->isIncomingUnreadMedia() || *failed) {
+					return;
+				}
+				*failed = true;
+				::Media::Player::instance()->stop(AudioMsgId::Type::Voice);
+			}, stops);
+		}
+		HistoryView::TTLVoiceStops(
+			fullId
+		) | rpl::on_next([=] {
+			const auto item = data->message(fullId);
+			if (!item) {
+				return;
+			}
+			if (isRound) {
+				const auto player = ::Media::Player::instance();
+				if (failedState(player->getState(AudioMsgId::Type::Voice))) {
+					*failed = true;
+				}
+				const auto streamFailed = streamable
+					&& !document->supportsStreaming();
+				if (item->isIncomingUnreadMedia()
+					&& (*failed
+						|| streamFailed
+						|| document->inappPlaybackFailed()
+						|| Core::Quitting())) {
+					return;
+				}
+				data->markMediaRead(document);
+			}
+			item->clearMediaAsExpired();
+		}, stops);
+	}
 	auto preview = base::make_unique_q<PreviewWrap>(
 		parent,
 		item,
@@ -371,13 +574,24 @@ void ShowTTLMediaLayerWidget(
 			controller,
 			item->history()->peer));
 	preview->closeRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		show->hideLayer();
 	}, preview->lifetime());
 	auto layer = std::make_unique<Editor::LayerWidget>(
 		parent,
 		std::move(preview));
-	layer->lifetime().add([] { ::Media::Player::instance()->stop(); });
+	layer->lifetime().add(std::move(stops));
+	layer->lifetime().add([=] {
+		const auto player = ::Media::Player::instance();
+		const auto current = player->current(AudioMsgId::Type::Voice);
+		if (current.contextId() == fullId) {
+			player->stop(AudioMsgId::Type::Voice);
+		}
+	});
+	Core::App().screenshotProtection().addContentReason(
+		controller->widget(),
+		rpl::single(true),
+		layer->lifetime());
 	base::install_event_filter(layer.get(), [=](not_null<QEvent*> e) {
 		if (e->type() == QEvent::KeyPress) {
 			const auto k = static_cast<QKeyEvent*>(e.get());

@@ -12,6 +12,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtCore/QTimer>
 #include <QtCore/QMutex>
 
+struct AVFrame;
+
 namespace Ui {
 struct PreparedFileInformation;
 } // namespace Ui
@@ -41,6 +43,7 @@ struct FrameRequest {
 	RectParts corners = RectPart::AllCorners;
 	QColor colored = QColor(0, 0, 0, 0);
 	bool keepAlpha = false;
+	bool preferVideoFrame = false;
 };
 
 // Before ReaderPrivate read the first image and got the original frame size.
@@ -68,7 +71,10 @@ public:
 		Video,
 	};
 
-	Reader(const Core::FileLocation &location, const QByteArray &data, Callback &&callback);
+	Reader(
+		const Core::FileLocation &location,
+		const QByteArray &data,
+		Callback &&callback);
 	Reader(const QString &filepath, Callback &&callback);
 	Reader(const QByteArray &data, Callback &&callback);
 
@@ -79,6 +85,11 @@ public:
 		Notification notification);
 
 	void start(FrameRequest request);
+	[[nodiscard]] std::shared_ptr<const AVFrame> videoFrame() const;
+	void videoFrameDisplayed(
+		not_null<const AVFrame*> video,
+		QSize size,
+		crl::time now);
 
 	struct FrameInfo {
 		QImage image;
@@ -89,14 +100,6 @@ public:
 		auto result = frameInfo(request, now).image;
 		moveToNextFrame();
 		return result;
-	}
-	[[nodiscard]] QImage frameOriginal() const {
-		if (const auto frame = frameToShow()) {
-			auto result = frame->original;
-			result.detach();
-			return result;
-		}
-		return QImage();
 	}
 	bool moveToNextFrame() {
 		return moveToNextShow();
@@ -125,7 +128,6 @@ public:
 
 	[[nodiscard]] crl::time getPositionMs() const;
 	[[nodiscard]] crl::time getDurationMs() const;
-	void pauseResumeVideo();
 
 	void stop();
 	void error();
@@ -134,8 +136,6 @@ public:
 	~Reader();
 
 private:
-	void init(const Core::FileLocation &location, const QByteArray &data);
-
 	Callback _callback;
 	State _state = State::Reading;
 
@@ -151,11 +151,13 @@ private:
 			prepared = QImage();
 			preparedColored = QColor(0, 0, 0, 0);
 			original = QImage();
+			video.reset();
 		}
 
 		QImage prepared;
 		QColor preparedColored = QColor(0, 0, 0, 0);
 		QImage original;
+		std::shared_ptr<AVFrame> video;
 		FrameRequest request;
 		QAtomicInt displayed = 0;
 		int index = 0;
@@ -165,15 +167,17 @@ private:
 		crl::time positionMs = 0;
 	};
 	mutable Frame _frames[3];
+	void markDisplayed(not_null<Frame*> frame, crl::time now);
+	void updateRequest(not_null<Frame*> frame);
 	Frame *frameToShow(int *index = nullptr) const; // 0 means not ready
 	Frame *frameToWrite(int *index = nullptr) const; // 0 means not ready
 	Frame *frameToWriteNext(bool check, int *index = nullptr) const;
-	bool moveToNextShow() const;
+	bool moveToNextShow(const Frame *shown = nullptr) const;
 	void moveToNextWrite() const;
 
 	QAtomicInt _autoPausedGif = 0;
 	QAtomicInt _videoPauseRequest = 0;
-	int32 _threadIndex;
+	int32 _threadIndex = 0;
 
 	friend class Manager;
 
@@ -196,7 +200,7 @@ public:
 		return *this;
 	}
 	void swap(ReaderPointer &other) {
-		qSwap(_pointer, other._pointer);
+		std::swap(_pointer, other._pointer);
 	}
 	Reader *get() const {
 		return valid() ? _pointer : nullptr;

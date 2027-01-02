@@ -23,9 +23,9 @@ constexpr auto kVersion = 2;
 using namespace details;
 
 struct BuiltInDc {
-	int id;
-	const char *ip;
-	int port;
+	int id = 0;
+	const char *ip = nullptr;
+	int port = 0;
 };
 
 const BuiltInDc kBuiltInDcs[] = {
@@ -215,7 +215,7 @@ void DcOptions::processFromList(
 			continue;
 		}
 
-		auto &option = mtpOption.c_dcOption();
+		const auto &option = mtpOption.c_dcOption();
 		auto dcId = option.vid().v;
 		auto flags = option.vflags().v;
 		auto ip = std::string(
@@ -418,7 +418,7 @@ QByteArray DcOptions::serialize() const {
 		count += keysInDc.second.size();
 	}
 	struct SerializedPublicKey {
-		DcId dcId;
+		DcId dcId = 0;
 		bytes::vector n;
 		bytes::vector e;
 	};
@@ -753,9 +753,6 @@ bool DcOptions::loadFromFile(const QString &path) {
 		return false;
 	}
 	QTextStream stream(&f);
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-	stream.setCodec("UTF-8");
-#endif // Qt < 6.0.0
 	while (!stream.atEnd()) {
 		static const auto RegExp = QRegularExpression(R"(\s)");
 		auto line = stream.readLine();
@@ -818,9 +815,6 @@ bool DcOptions::writeToFile(const QString &path) const {
 		return false;
 	}
 	QTextStream stream(&f);
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-	stream.setCodec("UTF-8");
-#endif // Qt < 6.0.0
 
 	ReadLocker lock(this);
 	for (const auto &item : _data) {

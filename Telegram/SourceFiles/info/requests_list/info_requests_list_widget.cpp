@@ -9,10 +9,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "boxes/peers/edit_peer_requests_box.h"
 #include "info/info_controller.h"
+#include "lang/lang_keys.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/search_field_controller.h"
 #include "ui/ui_utility.h"
-#include "lang/lang_keys.h"
+
 #include "styles/style_info.h"
 
 namespace Info::RequestsList {
@@ -89,7 +90,7 @@ InnerWidget::InnerWidget(
 	_listController->setDelegate(static_cast<PeerListDelegate*>(this));
 
 	controller->searchFieldController()->queryValue(
-	) | rpl::start_with_next([this](QString &&query) {
+	) | rpl::on_next([this](QString &&query) {
 		peerListScrollToTop();
 		content()->searchQueryChanged(std::move(query));
 	}, lifetime());
@@ -116,7 +117,7 @@ rpl::producer<Ui::ScrollToRequest> InnerWidget::scrollToRequests() const {
 int InnerWidget::desiredHeight() const {
 	auto desired = 0;
 	desired += _list->fullRowsCount() * st::infoMembersList.item.height;
-	return qMax(height(), desired);
+	return std::max(height(), desired);
 }
 
 object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
@@ -124,7 +125,7 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 		not_null<RequestsBoxController*> controller) {
 	auto result = object_ptr<ListWidget>(parent, controller);
 	result->scrollToRequests(
-	) | rpl::start_with_next([this](Ui::ScrollToRequest request) {
+	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		auto addmin = (request.ymin < 0) ? 0 : st::infoCommonGroupsMargin.top();
 		auto addmax = (request.ymax < 0) ? 0 : st::infoCommonGroupsMargin.top();
 		_scrollToRequests.fire({
@@ -134,12 +135,12 @@ object_ptr<InnerWidget::ListWidget> InnerWidget::setupList(
 	result->moveToLeft(0, st::infoCommonGroupsMargin.top());
 
 	parent->widthValue(
-	) | rpl::start_with_next([list = result.data()](int newWidth) {
+	) | rpl::on_next([list = result.data()](int newWidth) {
 		list->resizeToWidth(newWidth);
 	}, result->lifetime());
 
 	result->heightValue(
-	) | rpl::start_with_next([parent](int listHeight) {
+	) | rpl::on_next([parent](int listHeight) {
 		auto newHeight = st::infoCommonGroupsMargin.top()
 			+ listHeight
 			+ st::infoCommonGroupsMargin.bottom();
@@ -180,7 +181,7 @@ void InnerWidget::peerListFinishSelectedRowsBunch() {
 
 void InnerWidget::peerListSetDescription(
 		object_ptr<Ui::FlatLabel> description) {
-	description.destroy();
+	_list->setDescription(std::move(description));
 }
 
 std::shared_ptr<Main::SessionShow> InnerWidget::peerListUiShow() {

@@ -7,15 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-class WindowListDelegate;
-
 namespace HistoryView {
 class ListWidget;
 } // namespace HistoryView
 
 namespace Ui {
+class ElasticScroll;
 class RpWidget;
-class ScrollArea;
 } // namespace Ui
 
 namespace Window {
@@ -24,7 +22,7 @@ class SectionWidget;
 
 void SetupSwipeBackSection(
 	not_null<Ui::RpWidget*> parent,
-	not_null<Ui::ScrollArea*> scroll,
+	not_null<Ui::ElasticScroll*> scroll,
 	not_null<HistoryView::ListWidget*> list);
 
 } // namespace Window

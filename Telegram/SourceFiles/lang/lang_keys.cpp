@@ -10,6 +10,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/const_string.h"
 #include "lang/lang_file_parser.h"
 #include "ui/integration.h"
+#include "ui/text/text_utilities.h"
 
 #include <QtCore/QLocale>
 
@@ -68,6 +69,19 @@ bool langFirstNameGoesSecond() {
 	return fullname.indexOf(kLastName) < fullname.indexOf(kFirstName);
 }
 
+QString langFullName(
+		const QString &firstName,
+		const QString &lastName) {
+	if (firstName.isEmpty()) {
+		return lastName;
+	} else if (lastName.isEmpty()) {
+		return firstName;
+	}
+	return langFirstNameGoesSecond()
+		? (lastName + u' ' + firstName)
+		: (firstName + u' ' + lastName);
+}
+
 QString langDayOfMonth(const QDate &date) {
 	auto day = date.day();
 	return langDateMaybeWithYear(date, [&](int month, int year) {
@@ -110,22 +124,19 @@ QString langDayOfMonthFull(const QDate &date) {
 	});
 }
 
-QString langMonthOfYear(int month, int year) {
-	return (month > 0 && month <= 12)
-		? tr::lng_month_year(
+QString langDayOfMonthShort(const QDate &date) {
+	auto day = date.day();
+	return langDateMaybeWithYear(date, [&](int month, int year) {
+		return QLocale().toString(
+			date,
+			QLocale::ShortFormat).replace(QChar(' '), QChar(0x00A0));
+	}, [day](int month, int year) {
+		return tr::lng_month_day(
 			tr::now,
 			lt_month,
 			MonthSmall(month)(tr::now),
-			lt_year,
-			QString::number(year))
-		: u"MONTH_ERR"_q;
-}
-
-QString langMonth(const QDate &date) {
-	return langDateMaybeWithYear(date, [](int month, int year) {
-		return langMonthOfYear(month, year);
-	}, [](int month, int year) {
-		return MonthSmall(month)(tr::now);
+			lt_day,
+			QString::number(day));
 	});
 }
 
@@ -141,15 +152,25 @@ QString langMonthOfYearFull(int month, int year) {
 }
 
 QString langMonthFull(const QDate &date) {
-	return langDateMaybeWithYear(date, [](int month, int year) {
+	const auto text = langDateMaybeWithYear(date, [](int month, int year) {
 		return langMonthOfYearFull(month, year);
 	}, [](int month, int year) {
 		return Month(month)(tr::now);
 	});
+	// The month heads a section, even where months are lowercase.
+	return Ui::Text::Capitalized(text);
 }
 
 QString langDayOfWeek(int index) {
-	return (index > 0 && index <= 7) ? Weekday(index)(tr::now) : u"DAY_ERR"_q;
+	return (index > 0 && index <= 7)
+		? Weekday(index)(tr::now)
+		: u"DAY_ERR"_q;
+}
+
+QString langDayOfWeekFull(int index) {
+	return (index > 0 && index <= 7)
+		? WeekdayFull(index)(tr::now)
+		: u"DAY_ERR"_q;
 }
 
 QString langDateTime(const QDateTime &date) {
@@ -245,6 +266,19 @@ tr::phrase<> Weekday(int index) {
 	case 7: return tr::lng_weekday7;
 	}
 	Unexpected("Index in Weekday.");
+}
+
+tr::phrase<> WeekdayFull(int index) {
+	switch (index) {
+	case 1: return tr::lng_hours_monday;
+	case 2: return tr::lng_hours_tuesday;
+	case 3: return tr::lng_hours_wednesday;
+	case 4: return tr::lng_hours_thursday;
+	case 5: return tr::lng_hours_friday;
+	case 6: return tr::lng_hours_saturday;
+	case 7: return tr::lng_hours_sunday;
+	}
+	Unexpected("Index in WeekdayFull.");
 }
 
 } // namespace Lang

@@ -24,8 +24,15 @@ public:
 	~List() = default;
 
 	void clear() {
+		_frozen = false;
+		_pendingAdjust.clear();
 		_rows.clear();
+		_hidden.clear();
 		_rowByKey.clear();
+	}
+	void forEachRow(Fn<void(not_null<Row*>)> callback) const;
+	[[nodiscard]] int fullSize() const {
+		return _rowByKey.size();
 	}
 	[[nodiscard]] int size() const {
 		return _rows.size();
@@ -52,9 +59,19 @@ public:
 	not_null<Row*> addByName(Key key);
 	bool moveToTop(Key key);
 	void adjustByDate(not_null<Row*> row);
+	void freeze();
+	void unfreeze();
 	bool updateHeight(Key key, float64 narrowRatio);
 	bool updateHeights(float64 narrowRatio);
+	void setHidden(not_null<Row*> row, bool hidden);
 	bool remove(Key key, Row *replacedBy = nullptr);
+	void sortByDate();
+	[[nodiscard]] uint64 dateOrderVersion() const {
+		return _dateOrderVersion;
+	}
+	void markDateOrderVersion(uint64 version) {
+		_dateOrderVersion = version;
+	}
 
 	using const_iterator = std::vector<not_null<Row*>>::const_iterator;
 	using iterator = const_iterator;
@@ -73,7 +90,9 @@ public:
 	[[nodiscard]] iterator findByY(int y) const;
 
 private:
+	void detach(not_null<Row*> row, Row *replacedBy);
 	void adjustByName(not_null<Row*> row);
+	[[nodiscard]] bool sortedByDate() const;
 	void rotate(
 		std::vector<not_null<Row*>>::iterator first,
 		std::vector<not_null<Row*>>::iterator middle,
@@ -81,9 +100,13 @@ private:
 
 	SortMode _sortMode = SortMode();
 	FilterId _filterId = 0;
+	uint64 _dateOrderVersion = 0;
 	float64 _narrowRatio = 0.;
+	bool _frozen = false;
 	std::vector<not_null<Row*>> _rows;
 	std::map<Key, std::unique_ptr<Row>> _rowByKey;
+	base::flat_set<not_null<Row*>> _pendingAdjust;
+	base::flat_set<not_null<Row*>> _hidden;
 
 };
 

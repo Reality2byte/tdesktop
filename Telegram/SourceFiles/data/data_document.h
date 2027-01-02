@@ -7,11 +7,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "base/flags.h"
 #include "base/binary_guard.h"
-#include "data/data_types.h"
-#include "data/data_cloud_file.h"
+#include "base/flags.h"
+#include "base/weak_ptr.h"
 #include "core/file_location.h"
+#include "data/data_cloud_file.h"
+#include "data/data_document_shapes.h"
+#include "data/data_types.h"
 
 class HistoryItem;
 class PhotoData;
@@ -26,7 +28,12 @@ namespace Core {
 enum class NameType : uchar;
 } // namespace Core
 
+namespace Core::SecretChatsSelftests {
+struct DownloadAccess;
+} // namespace Core::SecretChatsSelftests
+
 namespace Storage {
+class StreamedFileDownloader;
 namespace Cache {
 struct Key;
 } // namespace Cache
@@ -38,6 +45,7 @@ struct VideoQuality;
 
 namespace Media::Streaming {
 class Loader;
+class Reader;
 } // namespace Media::Streaming
 
 namespace Data {
@@ -99,15 +107,57 @@ struct VoiceData : public DocumentAdditionalData {
 struct VideoData : public DocumentAdditionalData {
 	QString codec;
 	std::vector<not_null<DocumentData*>> qualities;
+	QSize realVideoSize;
+	crl::time startTs = 0;
 };
 
-using RoundData = VoiceData;
+namespace Data {
+
+struct VideoMessageTrackMap {
+	QRectF primary;
+	QRectF secondary;
+};
+
+struct VideoMessageLayout {
+	bool swapped = false;
+	bool pip = false;
+};
+
+struct VideoMessagePipCorner {
+	bool left = false;
+	bool bottom = false;
+};
+
+struct VideoMessageEvent {
+	int64 pts = 0;
+	std::variant<
+		VideoMessageTrackMap,
+		VideoMessageShape,
+		VideoMessageLayout,
+		QPointF,
+		VideoMessagePipCorner> change;
+	bool instant = false;
+};
+
+[[nodiscard]] std::vector<VideoMessageEvent> VideoMessageShapeEvents(
+	const std::vector<VideoMessageShapeChange> &changes,
+	int64 ticksPerMs);
+[[nodiscard]] auto SerializeVideoMessageShapes(
+	const std::vector<VideoMessageEvent> &events)
+-> std::optional<MTPVideoMessageDisplayMetadata>;
+
+} // namespace Data
+
+struct RoundData : public VoiceData {
+	std::vector<Data::VideoMessageEvent> events;
+	bool noncircle = false;
+};
 
 namespace Serialize {
 class Document;
 } // namespace Serialize;
 
-class DocumentData final {
+class DocumentData final : public base::has_weak_ptr {
 public:
 	DocumentData(not_null<Data::Session*> owner, DocumentId id);
 	~DocumentData();
@@ -122,6 +172,9 @@ public:
 	void automaticLoadSettingsChanged();
 	void setVideoQualities(std::vector<not_null<DocumentData*>> qualities);
 	[[nodiscard]] int resolveVideoQuality() const;
+	[[nodiscard]] int resolveOriginalVideoQuality() const;
+	[[nodiscard]] Media::VideoQuality initialPlaybackVideoQuality(
+		Media::VideoQuality request) const;
 	[[nodiscard]] auto resolveQualities(HistoryItem *context) const
 		-> const std::vector<not_null<DocumentData*>> &;
 	[[nodiscard]] not_null<DocumentData*> chooseQuality(
@@ -129,14 +182,20 @@ public:
 		Media::VideoQuality request);
 
 	[[nodiscard]] bool loading() const;
+	void permitLoadFromCloud();
 	[[nodiscard]] QString loadingFilePath() const;
 	[[nodiscard]] bool displayLoading() const;
+
+	void setForbidsFileSave();
+	[[nodiscard]] bool forbidsFileSave() const;
+
 	void save(
 		Data::FileOrigin origin,
 		const QString &toFile,
 		LoadFromCloudSetting fromCloud = LoadFromCloudOrLocal,
 		bool autoLoading = false);
 	void cancel();
+	void clearLocalCache();
 	[[nodiscard]] bool cancelled() const;
 	void resetCancelled();
 	[[nodiscard]] float64 progress() const;
@@ -154,7 +213,6 @@ public:
 		bool check = false) const;
 	void setLocation(const Core::FileLocation &loc);
 
-	bool saveFromData();
 	bool saveFromDataSilent();
 	[[nodiscard]] QString filepath(bool check = false) const;
 
@@ -164,7 +222,8 @@ public:
 	[[nodiscard]] Image *getReplyPreview(
 		Data::FileOrigin origin,
 		not_null<PeerData*> context,
-		bool spoiler);
+		bool spoiler,
+		bool skipCover = false);
 	[[nodiscard]] Image *getReplyPreview(not_null<HistoryItem*> item);
 	[[nodiscard]] bool replyPreviewLoaded(bool spoiler) const;
 
@@ -182,6 +241,7 @@ public:
 	[[nodiscard]] const VideoData *video() const;
 
 	void forceIsStreamedAnimation();
+	[[nodiscard]] bool isMusicForProfile() const;
 	[[nodiscard]] bool isVoiceMessage() const;
 	[[nodiscard]] bool isVideoMessage() const;
 	[[nodiscard]] bool isSong() const;
@@ -199,7 +259,9 @@ public:
 	void recountIsImage();
 	[[nodiscard]] bool supportsStreaming() const;
 	void setNotSupportsStreaming();
-	void setDataAndCache(const QByteArray &data);
+	void setDataAndCache(
+		const QByteArray &data,
+		std::optional<uint8> tag = std::nullopt);
 	bool checkWallPaperProperties();
 	[[nodiscard]] bool isWallPaper() const;
 	[[nodiscard]] bool isPatternWallPaper() const;
@@ -219,7 +281,6 @@ public:
 
 	[[nodiscard]] bool hasVideoThumbnail() const;
 	[[nodiscard]] bool videoThumbnailLoading() const;
-	[[nodiscard]] bool videoThumbnailFailed() const;
 	void loadVideoThumbnail(Data::FileOrigin origin);
 	[[nodiscard]] const ImageLocation &videoThumbnailLocation() const;
 	[[nodiscard]] int videoThumbnailByteSize() const;
@@ -231,7 +292,9 @@ public:
 		bool isPremiumSticker);
 
 	[[nodiscard]] QByteArray inlineThumbnailBytes() const {
-		return _inlineThumbnailBytes;
+		return mediaAccessible()
+			? _inlineThumbnailBytes
+			: QByteArray();
 	}
 	[[nodiscard]] bool inlineThumbnailIsPath() const {
 		return (_flags & Flag::InlineThumbnailIsPath);
@@ -259,6 +322,15 @@ public:
 	void setStoryMedia(bool value);
 	[[nodiscard]] bool storyMedia() const;
 
+	void setIsSecretFile();
+	[[nodiscard]] bool isSecretFile() const;
+	[[nodiscard]] bool mediaAccessible() const;
+	void setSecretExpiration(TimeId destroyAt);
+	void scrubSecretData();
+	void setSecretChatId(SecretChatId chatId);
+	[[nodiscard]] SecretChatId secretChatId() const;
+	[[nodiscard]] Storage::Cache::Key secretFileCacheKey() const;
+
 	void setRemoteLocation(
 		int32 dc,
 		uint64 access,
@@ -269,6 +341,7 @@ public:
 	[[nodiscard]] bool hasWebLocation() const;
 	[[nodiscard]] bool isNull() const;
 	[[nodiscard]] MTPInputDocument mtpInput() const;
+	[[nodiscard]] int32 dcId() const;
 	[[nodiscard]] QByteArray fileReference() const;
 	void refreshFileReference(const QByteArray &value);
 
@@ -288,14 +361,24 @@ public:
 
 	[[nodiscard]] MediaKey mediaKey() const;
 	[[nodiscard]] Storage::Cache::Key cacheKey() const;
+	[[nodiscard]] LocationType locationType() const;
 	[[nodiscard]] uint8 cacheTag() const;
 
-	[[nodiscard]] bool canBeStreamed(HistoryItem *item) const;
+	[[nodiscard]] bool canBeStreamed() const;
 	[[nodiscard]] auto createStreamingLoader(
 		Data::FileOrigin origin,
 		bool forceRemoteLoader) const
 	-> std::unique_ptr<Media::Streaming::Loader>;
 	[[nodiscard]] bool useStreamingLoader() const;
+	[[nodiscard]] auto createStreamedDownloader(
+		std::shared_ptr<Media::Streaming::Reader> reader,
+		Data::FileOrigin origin,
+		std::optional<MediaKey> fileLocationKey,
+		const QString &toFile,
+		LoadToCacheSetting toCache,
+		LoadFromCloudSetting fromCloud,
+		bool autoLoading) const
+	-> std::unique_ptr<Storage::StreamedFileDownloader>;
 
 	void setInappPlaybackFailed();
 	[[nodiscard]] bool inappPlaybackFailed() const;
@@ -312,6 +395,8 @@ public:
 	std::unique_ptr<Data::UploadState> uploadingData;
 
 private:
+	friend struct Core::SecretChatsSelftests::DownloadAccess;
+
 	enum class Flag : ushort {
 		StreamingMaybeYes = 0x0001,
 		StreamingMaybeNo = 0x0002,
@@ -327,6 +412,8 @@ private:
 		UseTextColor = 0x0800,
 		StoryDocument = 0x1000,
 		SilentVideo = 0x2000,
+		FileSaveForbidden = 0x4000,
+		SecretFile = 0x8000,
 	};
 	using Flags = base::flags<Flag>;
 	friend constexpr bool is_flag_type(Flag) { return true; };
@@ -356,7 +443,6 @@ private:
 
 	friend class Serialize::Document;
 
-	[[nodiscard]] LocationType locationType() const;
 	void validateLottieSticker();
 	void setMaybeSupportsStreaming(bool supports);
 	void setLoadedInMediaCacheLocation();
@@ -394,6 +480,9 @@ private:
 	Core::FileLocation _location;
 	std::unique_ptr<DocumentAdditionalData> _additional;
 	mutable Flags _flags = kStreamingSupportedUnknown;
+	SecretChatId _secretChatId;
+	TimeId _secretDestroyAt = 0;
+	bool _secretDataScrubbed = false;
 	GoodThumbnailState _goodThumbnailState = GoodThumbnailState();
 	Core::NameType _nameType = Core::NameType();
 	std::unique_ptr<FileLoader> _loader;

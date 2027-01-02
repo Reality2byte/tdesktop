@@ -7,17 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_thread.h"
 
-#include "data/data_forum.h"
-#include "data/data_forum_topic.h"
 #include "data/data_changes.h"
 #include "data/data_channel.h"
+#include "data/data_forum.h"
+#include "data/data_forum_topic.h"
 #include "data/data_peer.h"
 #include "data/data_saved_messages.h"
 #include "data/data_saved_sublist.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "history/history_unread_things.h"
+#include "main/main_account.h"
 #include "main/main_session.h"
+#include "storage/storage_account_voice_drafts.h"
 
 namespace Data {
 
@@ -40,6 +42,16 @@ PeerId Thread::monoforumPeerId() const {
 		return sublist->sublistPeer()->id;
 	}
 	return PeerId();
+}
+
+TimeId Thread::voiceDraftDate() const {
+	if (session().supportMode() || !session().account().sessionExists()) {
+		return 0;
+	}
+	return session().local().voiceDrafts().date({
+		peer()->id,
+		DraftKey::Local(topicRootId(), monoforumPeerId()),
+	});
 }
 
 PeerData *Thread::maybeSublistPeer() const {
@@ -98,8 +110,28 @@ HistoryUnreadThings::ConstProxy Thread::unreadReactions() const {
 	};
 }
 
+HistoryUnreadThings::Proxy Thread::unreadPollVotes() {
+	return {
+		this,
+		_unreadThings,
+		HistoryUnreadThings::Type::PollVotes,
+		!!(_flags & Flag::UnreadThingsKnown),
+	};
+}
+
+HistoryUnreadThings::ConstProxy Thread::unreadPollVotes() const {
+	return {
+		_unreadThings ? &_unreadThings->pollVotes : nullptr,
+		!!(_flags & Flag::UnreadThingsKnown),
+	};
+}
+
 bool Thread::canToggleUnread(bool nowUnread) const {
 	if ((asTopic() || asForum()) && !nowUnread) {
+		return false;
+	} else if (const auto channel = asHistory() ? peer()->asChannel() : nullptr
+		; channel && channel->isCommunity() && !nowUnread) {
+		// Communities support "mark as read" but not "mark as unread".
 		return false;
 	} else if (asSublist() && owningHistory()->peer->isSelf()) {
 		return false;
@@ -125,17 +157,27 @@ const base::flat_set<MsgId> &Thread::unreadReactionsIds() const {
 	return _unreadThings->reactions.ids();
 }
 
+const base::flat_set<MsgId> &Thread::unreadPollVotesIds() const {
+	if (!_unreadThings) {
+		static const auto Result = base::flat_set<MsgId>();
+		return Result;
+	}
+	return _unreadThings->pollVotes.ids();
+}
+
 void Thread::clearNotifications() {
 	_notifications.clear();
 }
 
-void Thread::clearIncomingNotifications() {
+void Thread::clearIncomingNotifications(
+		Fn<bool(not_null<HistoryItem*>)> filter) {
 	if (!peer()->isSelf()) {
-		const auto proj = [](ItemNotification notification) {
-			return notification.item->out();
+		const auto incoming = [&](ItemNotification notification) {
+			return !notification.item->out()
+				&& (!filter || filter(notification.item));
 		};
 		_notifications.erase(
-			ranges::remove(_notifications, false, proj),
+			ranges::remove_if(_notifications, incoming),
 			end(_notifications));
 	}
 }
@@ -188,7 +230,7 @@ void Thread::setUnreadMarkFlag(bool unread) {
 	}
 }
 
-[[nodiscard]] bool Thread::hasPinnedMessages() const {
+bool Thread::hasPinnedMessages() const {
 	return (_flags & Flag::HasPinnedMessages);
 }
 
@@ -205,12 +247,31 @@ void Thread::setHasPinnedMessages(bool has) {
 		EntryUpdate::Flag::HasPinnedMessages);
 }
 
+void Thread::setPendingMessageRemoval(bool pending) {
+	if (pending) {
+		_flags |= Flag::PendingMessageRemoval;
+	} else {
+		_flags &= ~Flag::PendingMessageRemoval;
+	}
+}
+
+void Thread::setUnpinningAll(bool unpinning) {
+	if (unpinning) {
+		_flags |= Flag::UnpinningAll;
+	} else {
+		_flags &= ~Flag::UnpinningAll;
+	}
+	session().changes().entryUpdated(
+		this,
+		EntryUpdate::Flag::HasPinnedMessages);
+}
+
 void Thread::saveMeAsActiveSubsectionThread() {
-	if (const auto channel = owningHistory()->peer->asChannel()) {
-		if (channel->useSubsectionTabs()) {
-			if (const auto forum = channel->forum()) {
-				forum->saveActiveSubsectionThread(this);
-			} else if (const auto monoforum = channel->monoforum()) {
+	if (const auto peer = owningHistory()->peer; peer->useSubsectionTabs()) {
+		if (const auto forum = peer->forum()) {
+			forum->saveActiveSubsectionThread(this);
+		} else if (const auto channel = peer->asChannel()) {
+			if (const auto monoforum = channel->monoforum()) {
 				monoforum->saveActiveSubsectionThread(this);
 			}
 		}

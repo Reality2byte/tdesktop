@@ -7,15 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "info/info_section_widget.h"
 
-#include "window/window_adaptive.h"
-#include "window/window_connecting_widget.h"
-#include "window/window_session_controller.h"
-#include "main/main_session.h"
 #include "info/info_content_widget.h"
-#include "info/info_wrap_widget.h"
+#include "info/info_controller.h"
 #include "info/info_layer_widget.h"
 #include "info/info_memento.h"
-#include "info/info_controller.h"
+#include "info/info_wrap_widget.h"
+#include "main/main_session.h"
+#include "settings/sections/settings_news.h"
+#include "window/window_adaptive.h"
+#include "window/window_connecting_widget.h"
+#include "window/window_separate_id.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_layers.h"
 
 namespace Info {
@@ -34,10 +37,17 @@ SectionWidget::SectionWidget(
 	QWidget *parent,
 	not_null<Window::SessionController*> window,
 	Wrap wrap,
-	not_null<MoveMemento*> memento)
+	not_null<MoveMemento*> memento,
+	const QRect &geometry)
 : Window::SectionWidget(parent, window)
 , _content(memento->takeContent(this, wrap)) {
+	setGeometry(geometry);
 	init();
+}
+
+SectionWidget::~SectionWidget() {
+	// Keep window renders out of this subtree while its children are deleted.
+	hide();
 }
 
 void SectionWidget::init() {
@@ -48,8 +58,9 @@ void SectionWidget::init() {
 		_content->desiredHeightValue()
 	) | rpl::filter([=] {
 		return (_content != nullptr);
-	}) | rpl::start_with_next([=](QSize size, int) {
+	}) | rpl::on_next([=](QSize size, int) {
 		const auto expanding = false;
+		const auto contentTillBottom = true;
 		const auto full = !_content->scrollBottomSkip();
 		const auto additionalScroll = (full ? st::boxRadius : 0);
 		const auto height = size.height() - (full ? 0 : st::boxRadius);
@@ -57,6 +68,7 @@ void SectionWidget::init() {
 		_content->updateGeometry(
 			wrapGeometry,
 			expanding,
+			contentTillBottom,
 			additionalScroll,
 			size.height());
 	}, lifetime());
@@ -67,7 +79,7 @@ void SectionWidget::init() {
 		controller()->adaptive().oneColumnValue());
 
 	_content->contentChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_connecting->raise();
 	}, _connecting->lifetime());
 }
@@ -112,6 +124,10 @@ bool SectionWidget::showInternal(
 	return _content->showInternal(memento, params);
 }
 
+bool SectionWidget::showBackInternal() {
+	return _content->closeByBackButton();
+}
+
 std::shared_ptr<Window::SectionMemento> SectionWidget::createMemento() {
 	return _content->createMemento();
 }
@@ -119,7 +135,8 @@ std::shared_ptr<Window::SectionMemento> SectionWidget::createMemento() {
 object_ptr<Ui::LayerWidget> SectionWidget::moveContentToLayer(
 		QRect bodyGeometry) {
 	if (_content->controller()->wrap() != Wrap::Narrow
-		|| width() < LayerWidget::MinimalSupportedWidth()) {
+		|| width() < LayerWidget::MinimalSupportedWidth()
+		|| LayerForbidden(controller(), _content->controller()->section())) {
 		return nullptr;
 	}
 	return MoveMemento(
@@ -138,6 +155,14 @@ bool SectionWidget::floatPlayerHandleWheelEvent(QEvent *e) {
 
 QRect SectionWidget::floatPlayerAvailableRect() {
 	return _content->floatPlayerAvailableRect();
+}
+
+bool LayerForbidden(
+		not_null<Window::SessionController*> window,
+		const Section &section) {
+	return (window->windowId().type == Window::SeparateType::News)
+		&& (section.type() == Section::Type::Settings)
+		&& (section.settingsType() == ::Settings::NewsId());
 }
 
 } // namespace Info

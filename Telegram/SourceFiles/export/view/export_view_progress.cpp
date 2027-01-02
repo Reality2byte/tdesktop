@@ -13,8 +13,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/fade_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "lang/lang_keys.h"
-#include "styles/style_boxes.h"
 #include "styles/style_export.h"
+#include "styles/style_widgets.h"
 
 namespace Export {
 namespace View {
@@ -41,7 +41,9 @@ private:
 		base::unique_qptr<Ui::FadeWrap<Ui::FlatLabel>> info;
 
 		float64 value = 0.;
-		Ui::Animations::Simple progress;
+		float64 progressFrom = 0.;
+		crl::time progressStarted = 0;
+		crl::time progressDuration = 0;
 
 		bool hiding = true;
 		Ui::Animations::Simple opacity;
@@ -51,9 +53,16 @@ private:
 	void hideCurrentInstance();
 	void setInstanceProgress(Instance &instance, float64 progress);
 	void toggleInstance(Instance &data, bool shown);
-	void instanceOpacityCallback(QPointer<Ui::FlatLabel> label);
-	void removeOldInstance(QPointer<Ui::FlatLabel> label);
+	void instanceOpacityCallback(base::weak_qptr<Ui::FlatLabel> label);
+	void removeOldInstance(base::weak_qptr<Ui::FlatLabel> label);
 	void paintInstance(QPainter &p, const Instance &data);
+	[[nodiscard]] bool progressAnimating(
+		const Instance &data,
+		crl::time now) const;
+	[[nodiscard]] float64 shownProgress(
+		const Instance &data,
+		crl::time now) const;
+	bool progressAnimationCallback(crl::time now);
 
 	void updateControlsGeometry(int newWidth);
 	void updateInstanceGeometry(const Instance &instance, int newWidth);
@@ -61,12 +70,16 @@ private:
 	Content::Row _data;
 	Instance _current;
 	std::vector<Instance> _old;
+	Ui::Animations::Basic _progressAnimation;
 
 };
 
 ProgressWidget::Row::Row(QWidget *parent, Content::Row &&data)
 : RpWidget(parent)
-, _data(std::move(data)) {
+, _data(std::move(data))
+, _progressAnimation([=](crl::time now) {
+	return progressAnimationCallback(now);
+}) {
 	fillCurrentInstance();
 }
 
@@ -83,7 +96,7 @@ void ProgressWidget::Row::updateData(Content::Row &&data) {
 		_current.info->entity()->setText(_data.info);
 		setInstanceProgress(_current, _data.progress);
 		if (nowId != wasId) {
-			_current.progress.stop();
+			_current.progressDuration = 0;
 		}
 	}
 	updateControlsGeometry(width());
@@ -122,22 +135,23 @@ void ProgressWidget::Row::hideCurrentInstance() {
 	setInstanceProgress(_current, 1.);
 	toggleInstance(_current, false);
 	_old.push_back(std::move(_current));
+	_current.progressDuration = 0;
 }
 
 void ProgressWidget::Row::setInstanceProgress(
 		Instance &instance,
 		float64 progress) {
-	if (_current.value < progress) {
-		_current.progress.start(
-			[=] { update(); },
-			_current.value,
-			progress,
-			st::exportProgressDuration,
-			anim::sineInOut);
-	} else if (_current.value > progress) {
-		_current.progress.stop();
+	if (instance.value < progress) {
+		const auto now = crl::now();
+		instance.progressFrom = shownProgress(instance, now);
+		instance.progressStarted = now;
+		instance.progressDuration = st::exportProgressDuration
+			* anim::SlowMultiplier();
+		_progressAnimation.start();
+	} else if (instance.value > progress) {
+		instance.progressDuration = 0;
 	}
-	_current.value = progress;
+	instance.value = progress;
 }
 
 void ProgressWidget::Row::toggleInstance(Instance &instance, bool shown) {
@@ -146,7 +160,7 @@ void ProgressWidget::Row::toggleInstance(Instance &instance, bool shown) {
 	if (instance.hiding != shown) {
 		return;
 	}
-	const auto label = Ui::MakeWeak(instance.label->entity());
+	const auto label = base::make_weak(instance.label->entity());
 	instance.opacity.start(
 		[=] { instanceOpacityCallback(label); },
 		shown ? 0. : 1.,
@@ -158,10 +172,10 @@ void ProgressWidget::Row::toggleInstance(Instance &instance, bool shown) {
 }
 
 void ProgressWidget::Row::instanceOpacityCallback(
-		QPointer<Ui::FlatLabel> label) {
+		base::weak_qptr<Ui::FlatLabel> label) {
 	update();
 	const auto i = ranges::find(_old, label, [](const Instance &instance) {
-		return Ui::MakeWeak(instance.label->entity());
+		return base::make_weak(instance.label->entity());
 	});
 	if (i != end(_old) && i->hiding && !i->opacity.animating()) {
 		crl::on_main(this, [=] {
@@ -170,9 +184,10 @@ void ProgressWidget::Row::instanceOpacityCallback(
 	}
 }
 
-void ProgressWidget::Row::removeOldInstance(QPointer<Ui::FlatLabel> label) {
+void ProgressWidget::Row::removeOldInstance(
+		base::weak_qptr<Ui::FlatLabel> label) {
 	const auto i = ranges::find(_old, label, [](const Instance &instance) {
-		return Ui::MakeWeak(instance.label->entity());
+		return base::make_weak(instance.label->entity());
 	});
 	if (i != end(_old)) {
 		_old.erase(i);
@@ -207,7 +222,8 @@ void ProgressWidget::Row::paintInstance(QPainter &p, const Instance &data) {
 
 	const auto thickness = st::exportProgressWidth;
 	const auto top = height() - thickness;
-	const auto till = qRound(data.progress.value(data.value) * width());
+	const auto progress = shownProgress(data, crl::now());
+	const auto till = int(base::SafeRound(progress * width()));
 	if (till > 0) {
 		p.fillRect(0, top, till, thickness, st::exportProgressFg);
 	}
@@ -215,6 +231,40 @@ void ProgressWidget::Row::paintInstance(QPainter &p, const Instance &data) {
 		const auto left = width() - till;
 		p.fillRect(till, top, left, thickness, st::exportProgressBg);
 	}
+}
+
+bool ProgressWidget::Row::progressAnimating(
+		const Instance &data,
+		crl::time now) const {
+	return !anim::Disabled()
+		&& (now - data.progressStarted < data.progressDuration);
+}
+
+float64 ProgressWidget::Row::shownProgress(
+		const Instance &data,
+		crl::time now) const {
+	if (!progressAnimating(data, now)) {
+		return data.value;
+	}
+	const auto time = now - data.progressStarted;
+	return data.progressFrom + anim::sineInOut(
+		data.value - data.progressFrom,
+		float64(time) / data.progressDuration);
+}
+
+bool ProgressWidget::Row::progressAnimationCallback(crl::time now) {
+	update();
+	auto animating = false;
+	const auto advance = [&](Instance &instance) {
+		if (progressAnimating(instance, now)) {
+			animating = true;
+		} else {
+			instance.progressDuration = 0;
+		}
+	};
+	advance(_current);
+	ranges::for_each(_old, advance);
+	return animating;
 }
 
 void ProgressWidget::Row::updateControlsGeometry(int newWidth) {
@@ -243,7 +293,7 @@ ProgressWidget::ProgressWidget(
 , _body(this)
 , _fileShowSkipTimer([=] { _skipFile->show(anim::type::normal); }) {
 	widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		_body->resizeToWidth(width);
 		_body->moveToLeft(0, 0);
 	}, _body->lifetime());
@@ -269,7 +319,7 @@ ProgressWidget::ProgressWidget(
 
 	std::move(
 		content
-	) | rpl::start_with_next([=](Content &&content) {
+	) | rpl::on_next([=](Content &&content) {
 		updateState(std::move(content));
 	}, lifetime());
 
@@ -288,7 +338,7 @@ rpl::producer<uint64> ProgressWidget::skipFileClicks() const {
 rpl::producer<> ProgressWidget::cancelClicks() const {
 	return _cancel
 		? (_cancel->clicks() | rpl::to_empty)
-		: (rpl::never<>() | rpl::type_erased());
+		: (rpl::never<>() | rpl::type_erased);
 }
 
 rpl::producer<> ProgressWidget::doneClicks() const {
@@ -296,11 +346,10 @@ rpl::producer<> ProgressWidget::doneClicks() const {
 }
 
 void ProgressWidget::setupBottomButton(not_null<Ui::RoundButton*> button) {
-	button->setTextTransform(Ui::RoundButton::TextTransform::NoTransform);
 	button->show();
 
 	sizeValue(
-	) | rpl::start_with_next([=](QSize size) {
+	) | rpl::on_next([=](QSize size) {
 		button->move(
 			(size.width() - button->width()) / 2,
 			(size.height() - st::exportCancelBottom - button->height()));

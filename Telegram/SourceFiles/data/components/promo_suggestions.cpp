@@ -18,6 +18,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_user.h"
 #include "history/history.h"
 #include "main/main_session.h"
+#include "main/main_session_settings.h"
 
 namespace Data {
 namespace {
@@ -42,11 +43,14 @@ constexpr auto kTopPromotionMinDelay = TimeId(10);
 
 } // namespace
 
-PromoSuggestions::PromoSuggestions(not_null<Main::Session*> session)
+PromoSuggestions::PromoSuggestions(
+	not_null<Main::Session*> session,
+	Fn<void()> firstPromoLoaded)
 : _session(session)
-, _topPromotionTimer([=] { refreshTopPromotion(); }) {
+, _topPromotionTimer([=] { refreshTopPromotion(); })
+, _firstPromoLoaded(std::move(firstPromoLoaded)) {
 	Core::App().settings().proxy().connectionTypeValue(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshTopPromotion();
 	}, _lifetime);
 }
@@ -54,6 +58,11 @@ PromoSuggestions::PromoSuggestions(not_null<Main::Session*> session)
 PromoSuggestions::~PromoSuggestions() = default;
 
 void PromoSuggestions::refreshTopPromotion() {
+	if (_contactBirthdaysLastDayRequest != -1
+		&& _contactBirthdaysLastDayRequest != QDate::currentDate().day()) {
+		_refreshed.fire({});
+	}
+
 	const auto now = base::unixtime::now();
 	const auto next = (_topPromotionNextRequestTime != 0)
 		? _topPromotionNextRequestTime
@@ -67,7 +76,8 @@ void PromoSuggestions::refreshTopPromotion() {
 			return {};
 		}
 		const auto &proxy = Core::App().settings().proxy().selected();
-		if (proxy.type != MTP::ProxyData::Type::Mtproto) {
+		if (proxy.type != MTP::ProxyData::Type::Mtproto
+			&& proxy.type != MTP::ProxyData::Type::Web) {
 			return {};
 		}
 		return { proxy.host, proxy.port };
@@ -90,6 +100,11 @@ void PromoSuggestions::refreshTopPromotion() {
 
 		result.match([&](const MTPDhelp_promoDataEmpty &data) {
 			setTopPromoted(nullptr, QString(), QString());
+			if (!_pendingSuggestions.empty() || _custom) {
+				_pendingSuggestions.clear();
+				_custom = std::nullopt;
+				_refreshed.fire({});
+			}
 		}, [&](const MTPDhelp_promoData &data) {
 			_session->data().processChats(data.vchats());
 			_session->data().processUsers(data.vusers());
@@ -100,6 +115,16 @@ void PromoSuggestions::refreshTopPromotion() {
 			) | ranges::views::transform([](const auto &suggestion) {
 				return qs(suggestion);
 			}) | ranges::to_vector;
+			for (const auto &suggestion : pendingSuggestions) {
+				if (suggestion == u"SETUP_LOGIN_EMAIL_NOSKIP"_q) {
+					_setupEmailState = SetupEmailState::SetupNoSkip;
+					break;
+				}
+				if (suggestion == u"SETUP_LOGIN_EMAIL"_q) {
+					_setupEmailState = SetupEmailState::Setup;
+					break;
+				}
+			}
 			if (!ranges::equal(_pendingSuggestions, pendingSuggestions)) {
 				_pendingSuggestions = std::move(pendingSuggestions);
 				changedPendingSuggestions = true;
@@ -146,6 +171,9 @@ void PromoSuggestions::refreshTopPromotion() {
 				_refreshed.fire({});
 			}
 		});
+		if (_firstPromoLoaded) {
+			base::take(_firstPromoLoaded)();
+		}
 	}).fail([=] {
 		_topPromotionRequestId = 0;
 		const auto now = base::unixtime::now();
@@ -228,10 +256,26 @@ void PromoSuggestions::dismiss(const QString &key) {
 	)).send();
 }
 
-void PromoSuggestions::invalidate() {
-	if (_topPromotionRequestId) {
-		_session->api().request(_topPromotionRequestId).cancel();
+void PromoSuggestions::dismissSetupEmail(Fn<void()> done) {
+	auto key = QString();
+	if (_setupEmailState == SetupEmailState::SettingUp) {
+		key = u"SETUP_LOGIN_EMAIL"_q;
+	} else if (_setupEmailState == SetupEmailState::SettingUpNoSkip) {
+		key = u"SETUP_LOGIN_EMAIL_NOSKIP"_q;
+	} else {
+		return;
 	}
+	_session->api().request(MTPhelp_DismissSuggestion(
+		MTP_inputPeerEmpty(),
+		MTP_string(key)
+	)).done([=](const MTPBool &) {
+		_setupEmailState = SetupEmailState::None;
+		done();
+	}).send();
+}
+
+void PromoSuggestions::invalidate() {
+	_session->api().request(base::take(_topPromotionRequestId)).cancel();
 	_topPromotionNextRequestTime = 0;
 	_topPromotionTimer.callOnce(crl::time(200));
 }
@@ -309,6 +353,26 @@ std::optional<UserIds> PromoSuggestions::knownBirthdaysToday() const {
 QString PromoSuggestions::SugValidatePassword() {
 	static const auto key = u"VALIDATE_PASSWORD"_q;
 	return key;
+}
+
+QString PromoSuggestions::SugWalletFirstIncomingTransfer() {
+	static const auto key = u"WALLET_FIRST_INCOMING_TRANSFER"_q;
+	return key;
+}
+
+void PromoSuggestions::setSetupEmailState(SetupEmailState state) {
+	if (_setupEmailState != state) {
+		_setupEmailState = state;
+		_setupEmailStateChanges.fire_copy(state);
+	}
+}
+
+SetupEmailState PromoSuggestions::setupEmailState() const {
+	return _setupEmailState;
+}
+
+rpl::producer<SetupEmailState> PromoSuggestions::setupEmailStateValue() const {
+	return _setupEmailStateChanges.events_starting_with_copy(_setupEmailState);
 }
 
 } // namespace Data

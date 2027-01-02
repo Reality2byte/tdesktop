@@ -7,19 +7,20 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/window_connecting_widget.h"
 
-#include "ui/widgets/buttons.h"
-#include "ui/effects/radial_animation.h"
-#include "ui/painter.h"
-#include "ui/ui_utility.h"
-#include "mtproto/mtp_instance.h"
-#include "mtproto/facade.h"
-#include "main/main_account.h"
+#include "boxes/abstract_box.h"
+#include "boxes/connection_box.h"
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/update_checker.h"
-#include "boxes/connection_box.h"
-#include "boxes/abstract_box.h"
 #include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "mtproto/facade.h"
+#include "mtproto/mtp_instance.h"
+#include "ui/effects/radial_animation.h"
+#include "ui/widgets/buttons.h"
+#include "ui/painter.h"
+#include "ui/ui_utility.h"
+
 #include "styles/style_window.h"
 
 #include <QtGui/QWindow>
@@ -55,7 +56,14 @@ Progress::Progress(QWidget *parent)
 	setAttribute(Qt::WA_OpaquePaintEvent);
 	setAttribute(Qt::WA_TransparentForMouseEvents);
 	resize(st::connectingRadial.size);
-	_animation.start(st::connectingRadial.sineDuration);
+
+	shownValue() | rpl::on_next([=](bool shown) {
+		if (shown) {
+			_animation.start(st::connectingRadial.sineDuration);
+		} else {
+			_animation.stop(anim::type::instant);
+		}
+	}, lifetime());
 }
 
 void Progress::paintEvent(QPaintEvent *e) {
@@ -90,6 +98,10 @@ public:
 		QWidget *parent,
 		not_null<Main::Account*> account,
 		const Layout &layout);
+
+	QAccessible::Role accessibilityRole() override {
+		return QAccessible::Role::StatusBar;
+	}
 
 	void refreshRetryLink(bool hasRetry);
 	void setLayout(const Layout &layout);
@@ -152,7 +164,7 @@ ConnectionState::Widget::ProxyIcon::ProxyIcon(QWidget *parent) : RpWidget(parent
 			st::connectingProxyOn.height()));
 
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshCacheImages();
 	}, lifetime());
 
@@ -206,6 +218,7 @@ void ConnectionState::Widget::ProxyIcon::paintEvent(QPaintEvent *e) {
 bool ConnectionState::State::operator==(const State &other) const {
 	return (type == other.type)
 		&& (useProxy == other.useProxy)
+		&& (exposed == other.exposed)
 		&& (underCursor == other.underCursor)
 		&& (updateReady == other.updateReady)
 		&& (waitTillRetry == other.waitTillRetry);
@@ -222,7 +235,7 @@ ConnectionState::ConnectionState(
 	rpl::combine(
 		std::move(shown),
 		visibility()
-	) | rpl::start_with_next([=](bool shown, float64 visible) {
+	) | rpl::on_next([=](bool shown, float64 visible) {
 		if (!shown || visible == 0.) {
 			_widget = nullptr;
 		} else if (!_widget) {
@@ -235,7 +248,7 @@ ConnectionState::ConnectionState(
 		rpl::merge(
 			rpl::single(rpl::empty),
 			checker.ready()
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			refreshState();
 		}, _lifetime);
 	}
@@ -243,7 +256,7 @@ ConnectionState::ConnectionState(
 	rpl::combine(
 		Core::App().settings().proxy().connectionTypeValue(),
 		rpl::single(QRect()) | rpl::then(_parent->paintRequest())
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshState();
 	}, _lifetime);
 }
@@ -252,13 +265,15 @@ void ConnectionState::createWidget() {
 	_widget = base::make_unique_q<Widget>(_parent, _account, _currentLayout);
 	_widget->setVisible(!_forceHidden);
 
-	updateWidth();
+	_parent->widthValue() | rpl::on_next([=] {
+		updateWidth();
+	}, _widget->lifetime());
 
 	rpl::combine(
 		visibility(),
 		_parent->heightValue(),
 		_bottomSkip.value()
-	) | rpl::start_with_next([=](float64 visible, int height, int skip) {
+	) | rpl::on_next([=](float64 visible, int height, int skip) {
 		_widget->moveToLeft(0, anim::interpolate(
 			height - st::connectingMargin.top(),
 			height - _widget->height() - skip,
@@ -266,7 +281,7 @@ void ConnectionState::createWidget() {
 	}, _widget->lifetime());
 
 	_widget->refreshStateRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshState();
 	}, _widget->lifetime());
 }
@@ -305,7 +320,8 @@ void ConnectionState::refreshState() {
 		const auto exposed = _parent->window()->windowHandle()
 			&& _parent->window()->windowHandle()->isExposed();
 		const auto under = _widget && _widget->isOver();
-		const auto ready = (Checker().state() == Checker::State::Ready);
+		const auto ready = !Core::UpdaterDisabled()
+			&& (Checker().state() == Checker::State::Ready);
 		const auto state = _account->mtp().dcstate();
 		const auto proxy = Core::App().settings().proxy().isEnabled();
 		if (state == MTP::ConnectingState
@@ -484,7 +500,9 @@ void ConnectionState::updateWidth() {
 		st::connectingMargin
 	);
 	if (_widget) {
-		_widget->resize(desired.size());
+		const auto minimal = desired.width() - int(current);
+		const auto limit = std::max(_parent->width(), minimal);
+		_widget->resize(std::min(desired.width(), limit), desired.height());
 		_widget->update();
 	}
 	refreshProgressVisibility();
@@ -505,7 +523,7 @@ ConnectionState::Widget::Widget(
 	});
 
 	_progress->animationStepRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_refreshStateRequests.fire({});
 	}, _progress->lifetime());
 }
@@ -523,8 +541,8 @@ rpl::producer<> ConnectionState::Widget::refreshStateRequests() const {
 }
 
 void ConnectionState::Widget::paintEvent(QPaintEvent *e) {
-	Painter p(this);
-	PainterHighQualityEnabler hq(p);
+	auto p = QPainter(this);
+	auto hq = PainterHighQualityEnabler(p);
 
 	p.setPen(Qt::NoPen);
 	p.setBrush(st::windowBg);
@@ -545,14 +563,16 @@ void ConnectionState::Widget::paintEvent(QPaintEvent *e) {
 		p.setFont(st::normalFont);
 		p.setPen(st::windowSubTextFg);
 		if (available >= _currentLayout.textWidth) {
-			p.drawTextLeft(
+			Ui::DrawTextLeft(
+				p,
 				text.x(),
 				text.y(),
 				width(),
 				_currentLayout.text,
 				_currentLayout.textWidth);
 		} else {
-			p.drawTextLeft(
+			Ui::DrawTextLeft(
+				p,
 				text.x(),
 				text.y(),
 				width(),
@@ -618,6 +638,8 @@ void ConnectionState::Widget::setLayout(const Layout &layout) {
 	_currentLayout = layout;
 	_proxyIcon->setToggled(_currentLayout.proxyEnabled);
 	refreshRetryLink(_currentLayout.hasRetry);
+	updateRetryGeometry();
+	setAccessibleName(_currentLayout.text);
 }
 
 void ConnectionState::Widget::setProgressVisibility(bool visible) {

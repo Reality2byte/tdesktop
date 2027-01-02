@@ -7,7 +7,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "ui/effects/ministar_particles.h"
 #include "ui/effects/numbers_animation.h"
+#include "ui/abstract_button.h"
 #include "ui/rp_widget.h"
 
 enum lngtag_count : int;
@@ -27,15 +29,22 @@ class VerticalLayout;
 
 namespace Ui::Premium {
 
-using TextFactory = Fn<QString(int)>;
+struct BubbleText {
+	QString counter;
+	QString additional;
+};
+
+using TextFactory = Fn<BubbleText(int)>;
 
 [[nodiscard]] TextFactory ProcessTextFactory(
 	std::optional<tr::phrase<lngtag_count>> phrase);
 
+inline constexpr auto kLimitSlideDuration = crl::time(500);
+
+[[nodiscard]] float64 LimitSlideProgress(float64 delta, float64 progress);
+
 class Bubble final {
 public:
-	using EdgeProgress = float64;
-
 	Bubble(
 		const style::PremiumBubble &st,
 		Fn<void()> updateCallback,
@@ -43,23 +52,23 @@ public:
 		const style::icon *icon,
 		bool hasTail);
 
-	[[nodiscard]] static crl::time SlideNoDeflectionDuration();
-
-	[[nodiscard]] int counter() const;
+	[[nodiscard]] std::optional<int> counter() const;
 	[[nodiscard]] int height() const;
 	[[nodiscard]] int width() const;
-	[[nodiscard]] int bubbleRadius() const;
-	[[nodiscard]] int countMaxWidth(int maxPossibleCounter) const;
+	[[nodiscard]] int widthForCounter(int value) const;
 
-	void setCounter(int value);
-	void setTailEdge(EdgeProgress edge);
-	void setFlipHorizontal(bool value);
+	void setCounter(int value, crl::time duration);
+	void setTailPosition(float64 position);
 	void paintBubble(QPainter &p, const QRect &r, const QBrush &brush);
+	[[nodiscard]] QPainterPath bubblePath(const QRect &r) const;
+	void setSubtext(QString subtext);
 
 	[[nodiscard]] rpl::producer<> widthChanges() const;
 
 private:
 	[[nodiscard]] int filledWidth() const;
+	[[nodiscard]] int topTextWidth() const;
+	[[nodiscard]] int bottomTextWidth() const;
 
 	const style::PremiumBubble &_st;
 
@@ -68,13 +77,13 @@ private:
 
 	const style::icon *_icon;
 	NumbersAnimation _numberAnimation;
+	Text::String _additional;
+	Text::String _subtext;
 	const int _height;
-	const int _textTop;
 	const bool _hasTail;
 
-	int _counter = -1;
-	EdgeProgress _tailEdge = 0.;
-	bool _flipHorizontal = false;
+	std::optional<int> _counter;
+	float64 _tailPosition = 0.5;
 
 	rpl::event_stream<> _widthChanges;
 
@@ -88,12 +97,15 @@ struct BubbleRowState {
 };
 
 enum class BubbleType : uchar {
+	UpgradePrice,
+	StarRating,
+	NegativeRating,
 	NoPremium,
 	Premium,
 	Credits,
 };
 
-class BubbleWidget final : public Ui::RpWidget {
+class BubbleWidget final : public Ui::AbstractButton {
 public:
 	BubbleWidget(
 		not_null<Ui::RpWidget*> parent,
@@ -105,10 +117,16 @@ public:
 		const style::icon *icon,
 		const style::margins &outerPadding);
 
+	void setBrushOverride(std::optional<QBrush> brushOverride);
+	void setSubtext(QString subtext);
+
 protected:
 	void paintEvent(QPaintEvent *e) override;
 
 private:
+	void setupParticles(not_null<Ui::RpWidget*> parent);
+	void paintParticles();
+
 	struct GradientParams {
 		int left = 0;
 		int width = 0;
@@ -118,33 +136,41 @@ private:
 			GradientParams,
 			GradientParams) = default;
 	};
-	void animateTo(BubbleRowState state);
+	void animateTo(BubbleRowState state, bool instant);
+	void resizeToBubble(int targetWidth = 0);
+	void refreshPosition();
+	void updatePosition();
+	[[nodiscard]] float64 anchorForRatio(float64 ratio) const;
+	[[nodiscard]] QRect bubbleRect() const;
+	[[nodiscard]] QTransform bubbleTransform() const;
 
 	const style::PremiumBubble &_st;
-	BubbleRowState _animatingFrom;
-	float64 _animatingFromResultRatio = 0.;
-	float64 _animatingFromBubbleEdge = 0.;
 	rpl::variable<BubbleRowState> _state;
 	Bubble _bubble;
-	int _maxBubbleWidth = 0;
+	std::optional<QBrush> _brushOverride;
 	const BubbleType _type;
 	const style::margins _outerPadding;
 
 	Ui::Animations::Simple _appearanceAnimation;
-	QSize _spaceForDeflection;
+	QMargins _bubblePadding;
+	float64 _ratio = 0.;
+	float64 _anchor = 0.5;
+	float64 _tailPosition = 0.5;
+	float64 _rotation = 0.;
+	float64 _scale = 1.;
+	float64 _opacity = 1.;
+	float64 _positionOffset = 0.;
 
 	QLinearGradient _cachedGradient;
 	std::optional<GradientParams> _cachedGradientParams;
 
-	float64 _deflection;
-
-	bool _ignoreDeflection = false;
-	float64 _stepBeforeDeflection;
-	float64 _stepAfterDeflection;
+	RpWidget *_particlesWidget = nullptr;
+	std::optional<StarParticles> _particles;
+	Ui::Animations::Basic _particlesAnimation;
 
 };
 
-void AddBubbleRow(
+not_null<BubbleWidget*> AddBubbleRow(
 	not_null<Ui::VerticalLayout*> parent,
 	const style::PremiumBubble &st,
 	rpl::producer<> showFinishes,
@@ -155,13 +181,13 @@ void AddBubbleRow(
 	std::optional<tr::phrase<lngtag_count>> phrase,
 	const style::icon *icon);
 
-void AddBubbleRow(
+not_null<BubbleWidget*> AddBubbleRow(
 	not_null<Ui::VerticalLayout*> parent,
 	const style::PremiumBubble &st,
 	rpl::producer<> showFinishes,
 	rpl::producer<BubbleRowState> state,
 	BubbleType type,
-	Fn<QString(int)> text,
+	TextFactory text,
 	const style::icon *icon,
 	const style::margins &outerPadding);
 

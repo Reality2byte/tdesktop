@@ -7,13 +7,19 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "info/info_wrap_widget.h"
 #include "info/statistics/info_statistics_tag.h"
+#include "info/info_flexible_scroll.h"
+#include "info/info_wrap_widget.h"
+#include "ui/controls/swipe_handler.h"
 #include "ui/controls/swipe_handler_data.h"
 
 namespace Api {
 struct WhoReadList;
 } // namespace Api
+
+namespace Data {
+class SavedMessages;
+} // namespace Data
 
 namespace Dialogs::Stories {
 struct Content;
@@ -39,6 +45,14 @@ namespace Ui::Menu {
 struct MenuCallback;
 } // namespace Ui::Menu
 
+namespace ChatHelpers {
+struct FileChosen;
+} // namespace ChatHelpers
+
+namespace SendMenu {
+struct Details;
+} // namespace SendMenu
+
 namespace Info::Settings {
 struct Tag;
 } // namespace Info::Settings
@@ -46,11 +60,6 @@ struct Tag;
 namespace Info::Downloads {
 struct Tag;
 } // namespace Info::Downloads
-
-namespace Info::Stories {
-struct Tag;
-enum class Tab;
-} // namespace Info::Stories
 
 namespace Info::Statistics {
 struct Tag;
@@ -65,10 +74,23 @@ namespace Info::GlobalMedia {
 struct Tag;
 } // namespace Info::GlobalMedia
 
+namespace Info::PeerGifts {
+struct Tag;
+} // namespace Info::PeerGifts
+
+namespace Info::Stories {
+struct Tag;
+} // namespace Info::Stories
+
+namespace Info::Saved {
+struct MusicTag;
+} // namespace Info::Saved
+
 namespace Info {
 
 class ContentMemento;
 class Controller;
+struct FlexibleScrollData;
 
 class ContentWidget : public Ui::RpWidget {
 public:
@@ -94,13 +116,7 @@ public:
 	virtual void enableBackButton() {
 	}
 
-	// When resizing the widget with top edge moved up or down and we
-	// want to add this top movement to the scroll position, so inner
-	// content will not move.
-	void setGeometryWithTopMoved(
-		const QRect &newGeometry,
-		int topDelta);
-	void applyAdditionalScroll(int additionalScroll);
+	virtual void applyAdditionalScroll(int additionalScroll);
 	void applyMaxVisibleHeight(int maxVisibleHeight);
 	int scrollTillBottom(int forHeight) const;
 	[[nodiscard]] rpl::producer<int> scrollTillBottomChanges() const;
@@ -117,6 +133,10 @@ public:
 	}
 	virtual void fillTopBarMenu(const Ui::Menu::MenuCallback &addAction);
 
+	[[nodiscard]] virtual rpl::producer<> topBarMenuFilledChanges() const {
+		return rpl::never<>();
+	}
+
 	[[nodiscard]] virtual bool closeByOutsideClick() const {
 		return true;
 	}
@@ -124,14 +144,28 @@ public:
 		close();
 	}
 	virtual void checkBeforeCloseByEscape(Fn<void()> close);
+	[[nodiscard]] virtual bool searchAvailable() const {
+		return false;
+	}
+	virtual void showSearch() {
+	}
 	[[nodiscard]] virtual rpl::producer<QString> title() = 0;
 	[[nodiscard]] virtual rpl::producer<QString> subtitle() {
+		return nullptr;
+	}
+	[[nodiscard]] virtual rpl::producer<QString> titleBadge() {
 		return nullptr;
 	}
 	[[nodiscard]] virtual auto titleStories()
 		-> rpl::producer<Dialogs::Stories::Content>;
 
 	virtual void saveChanges(FnMut<void()> done);
+	[[nodiscard]] virtual SendMenu::Details sendMenuDetails() const;
+	virtual bool processChosenSticker(ChatHelpers::FileChosen &&chosen);
+	virtual bool processZoomKey(not_null<QKeyEvent*> e) {
+		return false;
+	}
+	bool processScrollKey(not_null<QKeyEvent*> e);
 
 	[[nodiscard]] int scrollBottomSkip() const;
 	[[nodiscard]] rpl::producer<int> scrollBottomSkipValue() const;
@@ -140,6 +174,10 @@ public:
 
 	void replaceSwipeHandler(Ui::Controls::SwipeHandlerArgs *incompleteArgs);
 
+	using SwipeInterceptor = Fn<Ui::Controls::SwipeHandlerFinishData(
+		Ui::Controls::SwipeHandlerInitData)>;
+	void setSwipeInterceptor(SwipeInterceptor interceptor);
+
 protected:
 	template <typename Widget>
 	Widget *setInnerWidget(object_ptr<Widget> inner) {
@@ -147,12 +185,29 @@ protected:
 			doSetInnerWidget(std::move(inner)));
 	}
 
+	template <typename Widget>
+	Widget *setupFlexibleInnerWidget(
+			object_ptr<Widget> inner,
+			FlexibleScrollData &flexibleScroll,
+			Fn<void(Ui::RpWidget*)> customSetup = nullptr) {
+		if (!inner->hasFlexibleTopBar()) {
+			return setInnerWidget(std::move(inner));
+		}
+		return static_cast<Widget*>(doSetupFlexibleInnerWidget(
+			std::move(inner),
+			flexibleScroll,
+			std::move(customSetup)));
+	}
+
 	[[nodiscard]] not_null<Controller*> controller() const {
 		return _controller;
 	}
 	[[nodiscard]] not_null<Ui::ScrollArea*> scroll() const;
 	[[nodiscard]] int maxVisibleHeight() const {
-		return _maxVisibleHeight;
+		return _maxVisibleHeight.current();
+	}
+	[[nodiscard]] rpl::producer<int> maxVisibleHeightValue() const {
+		return _maxVisibleHeight.value();
 	}
 
 	void resizeEvent(QResizeEvent *e) override;
@@ -160,17 +215,34 @@ protected:
 
 	void setScrollTopSkip(int scrollTopSkip);
 	void setScrollBottomSkip(int scrollBottomSkip);
+	void setInnerTopReserve(int reserve);
+	void setupFlexibleRegularScroll(
+		not_null<Ui::RpWidget*> inner,
+		not_null<Ui::RpWidget*> pinnedToTop,
+		bool abortSnapOnExternalScroll = false);
 	int scrollTopSave() const;
 	void scrollTopRestore(int scrollTop);
 	void scrollTo(const Ui::ScrollToRequest &request);
 	[[nodiscard]] rpl::producer<int> scrollTopValue() const;
+	[[nodiscard]] int innerTopReserve() const {
+		return _innerTopReserve.current();
+	}
 
 	void setPaintPadding(const style::margins &padding);
 
 	void setViewport(rpl::producer<not_null<QEvent*>> &&events) const;
+	void fillPeerTopBarMenu(
+		const Ui::Menu::MenuCallback &addAction,
+		Fn<void()> restartBot);
 
 private:
-	RpWidget *doSetInnerWidget(object_ptr<RpWidget> inner);
+	Ui::RpWidget *doSetInnerWidget(object_ptr<Ui::RpWidget> inner);
+	void applyScrollTopRestore();
+	Ui::RpWidget *doSetupFlexibleInnerWidget(
+		object_ptr<Ui::RpWidget> inner,
+		FlexibleScrollData &flexibleScroll,
+		Fn<void(Ui::RpWidget*)> customSetup);
+
 	void updateControlsGeometry();
 	void refreshSearchField(bool shown);
 	void setupSwipeHandler(not_null<Ui::RpWidget*> widget);
@@ -189,18 +261,19 @@ private:
 	base::unique_qptr<Ui::RpWidget> _searchWrap = nullptr;
 	QPointer<Ui::InputField> _searchField;
 	int _innerDesiredHeight = 0;
+	rpl::variable<int> _innerTopReserve = 0;
 	int _additionalScroll = 0;
 	int _addedHeight = 0;
-	int _maxVisibleHeight = 0;
+	rpl::variable<int> _maxVisibleHeight = 0;
+	std::optional<int> _scrollTopRestore;
+	bool _applyingScrollTopRestore = false;
 	bool _isStackBottom = false;
-
-	// Saving here topDelta in setGeometryWithTopMoved() to get it passed to resizeEvent().
-	int _topDelta = 0;
 
 	// To paint round edges from content.
 	style::margins _paintPadding;
 
 	Ui::Controls::SwipeBackResult _swipeBackData;
+	SwipeInterceptor _swipeInterceptor;
 	rpl::lifetime _swipeHandlerLifetime;
 
 };
@@ -212,9 +285,12 @@ public:
 		Data::ForumTopic *topic,
 		Data::SavedSublist *sublist,
 		PeerId migratedPeerId);
+	explicit ContentMemento(not_null<Data::SavedMessages*> savedMessages);
+	explicit ContentMemento(PeerGifts::Tag gifts);
 	explicit ContentMemento(Settings::Tag settings);
 	explicit ContentMemento(Downloads::Tag downloads);
 	explicit ContentMemento(Stories::Tag stories);
+	explicit ContentMemento(Saved::MusicTag music);
 	explicit ContentMemento(Statistics::Tag statistics);
 	explicit ContentMemento(BotStarRef::Tag starref);
 	explicit ContentMemento(GlobalMedia::Tag global);
@@ -226,65 +302,80 @@ public:
 		std::shared_ptr<Api::WhoReadList> whoReadIds,
 		FullMsgId contextId,
 		Data::ReactionId selected);
+	virtual ~ContentMemento() = default;
 
-	virtual object_ptr<ContentWidget> createWidget(
+	[[nodiscard]] virtual object_ptr<ContentWidget> createWidget(
 		QWidget *parent,
 		not_null<Controller*> controller,
 		const QRect &geometry) = 0;
 
-	PeerData *peer() const {
+	[[nodiscard]] PeerData *peer() const {
 		return _peer;
 	}
-	PeerId migratedPeerId() const {
+	[[nodiscard]] PeerId migratedPeerId() const {
 		return _migratedPeerId;
 	}
-	Data::ForumTopic *topic() const {
+	[[nodiscard]] Data::ForumTopic *topic() const {
 		return _topic;
 	}
-	Data::SavedSublist *sublist() const {
+	[[nodiscard]] Data::SavedSublist *sublist() const {
 		return _sublist;
 	}
-	UserData *settingsSelf() const {
+	[[nodiscard]] Data::SavedMessages *savedMessages() const {
+		return _savedMessages;
+	}
+	[[nodiscard]] UserData *settingsSelf() const {
 		return _settingsSelf;
 	}
-	PeerData *storiesPeer() const {
+	[[nodiscard]] PeerData *storiesPeer() const {
 		return _storiesPeer;
 	}
-	Stories::Tab storiesTab() const {
-		return _storiesTab;
+	[[nodiscard]] int storiesAlbumId() const {
+		return _storiesAlbumId;
 	}
-	Statistics::Tag statisticsTag() const {
+	[[nodiscard]] int storiesAddToAlbumId() const {
+		return _storiesAddToAlbumId;
+	}
+	[[nodiscard]] PeerData *musicPeer() const {
+		return _musicPeer;
+	}
+	[[nodiscard]] PeerData *giftsPeer() const {
+		return _giftsPeer;
+	}
+	[[nodiscard]] int giftsCollectionId() const {
+		return _giftsCollectionId;
+	}
+	[[nodiscard]] Statistics::Tag statisticsTag() const {
 		return _statisticsTag;
 	}
-	PeerData *starrefPeer() const {
+	[[nodiscard]] PeerData *starrefPeer() const {
 		return _starrefPeer;
 	}
-	BotStarRef::Type starrefType() const {
+	[[nodiscard]] BotStarRef::Type starrefType() const {
 		return _starrefType;
 	}
-	PollData *poll() const {
+	[[nodiscard]] PollData *poll() const {
 		return _poll;
 	}
-	FullMsgId pollContextId() const {
+	[[nodiscard]] FullMsgId pollContextId() const {
 		return _poll ? _pollReactionsContextId : FullMsgId();
 	}
-	std::shared_ptr<Api::WhoReadList> reactionsWhoReadIds() const {
+	[[nodiscard]] auto reactionsWhoReadIds() const
+	-> std::shared_ptr<Api::WhoReadList> {
 		return _reactionsWhoReadIds;
 	}
-	Data::ReactionId reactionsSelected() const {
+	[[nodiscard]] Data::ReactionId reactionsSelected() const {
 		return _reactionsSelected;
 	}
-	FullMsgId reactionsContextId() const {
+	[[nodiscard]] FullMsgId reactionsContextId() const {
 		return _reactionsWhoReadIds ? _pollReactionsContextId : FullMsgId();
 	}
-	UserData *globalMediaSelf() const {
+	[[nodiscard]] UserData *globalMediaSelf() const {
 		return _globalMediaSelf;
 	}
-	Key key() const;
+	[[nodiscard]] Key key() const;
 
-	virtual Section section() const = 0;
-
-	virtual ~ContentMemento() = default;
+	[[nodiscard]] virtual Section section() const = 0;
 
 	void setScrollTop(int scrollTop) {
 		_scrollTop = scrollTop;
@@ -295,20 +386,26 @@ public:
 	void setSearchFieldQuery(const QString &query) {
 		_searchFieldQuery = query;
 	}
-	QString searchFieldQuery() const {
+	[[nodiscard]] QString searchFieldQuery() const {
 		return _searchFieldQuery;
 	}
 	void setSearchEnabledByContent(bool enabled) {
 		_searchEnabledByContent = enabled;
 	}
-	bool searchEnabledByContent() const {
+	[[nodiscard]] bool searchEnabledByContent() const {
 		return _searchEnabledByContent;
 	}
 	void setSearchStartsFocused(bool focused) {
 		_searchStartsFocused = focused;
 	}
-	bool searchStartsFocused() const {
+	[[nodiscard]] bool searchStartsFocused() const {
 		return _searchStartsFocused;
+	}
+	void setInPlaceRefresh(bool refresh) {
+		_inPlaceRefresh = refresh;
+	}
+	[[nodiscard]] bool inPlaceRefresh() const {
+		return _inPlaceRefresh;
 	}
 
 private:
@@ -316,9 +413,14 @@ private:
 	const PeerId _migratedPeerId = 0;
 	Data::ForumTopic *_topic = nullptr;
 	Data::SavedSublist *_sublist = nullptr;
+	Data::SavedMessages * const _savedMessages = nullptr;
 	UserData * const _settingsSelf = nullptr;
 	PeerData * const _storiesPeer = nullptr;
-	Stories::Tab _storiesTab = {};
+	int _storiesAlbumId = 0;
+	int _storiesAddToAlbumId = 0;
+	PeerData * const _musicPeer = nullptr;
+	PeerData * const _giftsPeer = nullptr;
+	int _giftsCollectionId = 0;
 	Statistics::Tag _statisticsTag;
 	PeerData * const _starrefPeer = nullptr;
 	BotStarRef::Type _starrefType = {};
@@ -332,6 +434,7 @@ private:
 	QString _searchFieldQuery;
 	bool _searchEnabledByContent = false;
 	bool _searchStartsFocused = false;
+	bool _inPlaceRefresh = false;
 
 	rpl::lifetime _lifetime;
 

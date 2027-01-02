@@ -9,13 +9,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "lang/lang_keys.h"
 #include "ui/rect.h"
+#include "ui/vertical_list.h"
 #include "ui/widgets/buttons.h"
+
+#include "styles/style_boxes.h"
 #include "styles/style_layers.h"
 
 namespace Ui {
 
 void ConfirmBox(not_null<Ui::GenericBox*> box, ConfirmBoxArgs &&args) {
-	const auto weak = Ui::MakeWeak(box);
+	const auto weak = base::make_weak(box);
 	const auto lifetime = box->lifetime().make_state<rpl::lifetime>();
 
 	const auto withTitle = !v::is_null(args.title);
@@ -34,7 +37,9 @@ void ConfirmBox(not_null<Ui::GenericBox*> box, ConfirmBoxArgs &&args) {
 			object_ptr<Ui::FlatLabel>(
 				box.get(),
 				v::text::take_marked(std::move(args.text)),
-				args.labelStyle ? *args.labelStyle : st::boxLabel),
+				args.labelStyle ? *args.labelStyle : st::boxLabel,
+				st::defaultPopupMenu,
+				args.labelContext),
 			use);
 		if (args.labelFilter) {
 			label->setClickHandlerFilter(std::move(args.labelFilter));
@@ -57,11 +62,33 @@ void ConfirmBox(not_null<Ui::GenericBox*> box, ConfirmBoxArgs &&args) {
 		};
 	};
 
-	const auto &defaultButtonStyle = box->getDelegate()->style().button;
+	if (args.verticalButtons) {
+		box->setStyle(st::stackedActionsBox);
+	}
+	const auto &defaultButtonStyle = args.verticalButtons
+		? st::defaultLightButton
+		: box->getDelegate()->style().button;
+	const auto addAction = [&](rpl::producer<QString> text,
+			Fn<void()> callback,
+			const style::RoundButton &buttonStyle) -> QPointer<RoundButton> {
+		if (!args.verticalButtons) {
+			return box->addButton(
+				std::move(text),
+				std::move(callback),
+				buttonStyle);
+		}
+		const auto button = box->addRow(
+			object_ptr<RoundButton>(box, std::move(text), buttonStyle),
+			st::boxRowPadding,
+			style::al_justify);
+		button->setFullRadius(true);
+		button->setClickedCallback(std::move(callback));
+		return button;
+	};
 	const auto confirmTextPlain = v::is_null(args.confirmText)
 		|| v::is<rpl::producer<QString>>(args.confirmText)
 		|| v::is<QString>(args.confirmText);
-	const auto confirmButton = box->addButton(
+	const auto confirmButton = addAction(
 		(confirmTextPlain
 			? v::text::take_plain(
 				std::move(args.confirmText),
@@ -78,18 +105,22 @@ void ConfirmBox(not_null<Ui::GenericBox*> box, ConfirmBoxArgs &&args) {
 	}
 
 	box->events(
-	) | rpl::start_with_next([=](not_null<QEvent*> e) {
+	) | rpl::on_next([=](not_null<QEvent*> e) {
 		if ((e->type() != QEvent::KeyPress) || !confirmButton) {
 			return;
 		}
 		const auto k = static_cast<QKeyEvent*>(e.get());
-		if (k->key() == Qt::Key_Enter || k->key() == Qt::Key_Return) {
+		if (!k->isAutoRepeat()
+			&& (k->key() == Qt::Key_Enter || k->key() == Qt::Key_Return)) {
 			confirmButton->clicked(Qt::KeyboardModifiers(), Qt::LeftButton);
 		}
 	}, box->lifetime());
 
 	if (!args.inform) {
-		const auto cancelButton = box->addButton(
+		if (args.verticalButtons) {
+			Ui::AddSkip(box->verticalLayout());
+		}
+		const auto cancelButton = addAction(
 			v::text::take_plain(std::move(args.cancelText), tr::lng_cancel()),
 			crl::guard(weak, [=, c = prepareCallback(args.cancelled)]() {
 				lifetime->destroy();
@@ -98,7 +129,7 @@ void ConfirmBox(not_null<Ui::GenericBox*> box, ConfirmBoxArgs &&args) {
 			args.cancelStyle ? *args.cancelStyle : defaultButtonStyle);
 
 		box->boxClosing(
-		) | rpl::start_with_next(crl::guard(cancelButton, [=] {
+		) | rpl::on_next(crl::guard(cancelButton, [=] {
 			cancelButton->clicked(Qt::KeyboardModifiers(), Qt::LeftButton);
 		}), *lifetime);
 	}
@@ -127,12 +158,12 @@ void IconWithTitle(
 	}
 
 	icon->heightValue(
-	) | rpl::start_with_next([=](int height) {
+	) | rpl::on_next([=](int height) {
 		line->resize(line->width(), height);
 	}, icon->lifetime());
 
 	line->widthValue(
-	) | rpl::start_with_next([=](int width) {
+	) | rpl::on_next([=](int width) {
 		icon->moveToLeft(0, 0);
 		const auto skip = st::defaultBoxCheckbox.textPosition.x();
 		title->resizeToWidth(width - rect::right(icon) - skip);

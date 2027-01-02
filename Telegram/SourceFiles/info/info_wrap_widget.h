@@ -7,8 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "window/section_widget.h"
 #include "ui/effects/animations.h"
+#include "window/section_widget.h"
+
+namespace Settings {
+class SidebarSearch;
+} // namespace Settings
 
 namespace Storage {
 enum class SharedMediaType : signed char;
@@ -47,12 +51,15 @@ class MoveMemento;
 class ContentMemento;
 class ContentWidget;
 class TopBar;
+class WideSettings;
+struct MementoThreadLifetime;
 
 enum class Wrap {
 	Layer,
 	Narrow,
 	Side,
 	Search,
+	StoryAlbumEdit,
 };
 
 struct SelectedItem {
@@ -64,6 +71,14 @@ struct SelectedItem {
 	bool canForward = false;
 	bool canToggleStoryPin = false;
 	bool canUnpinStory = false;
+	bool storyInProfile = false;
+};
+
+struct SelectedStickerPacks {
+	int count = 0;
+	bool canShare = false;
+	bool canRemove = false;
+	bool sending = false;
 };
 
 struct SelectedItems {
@@ -72,14 +87,17 @@ struct SelectedItems {
 
 	Fn<Ui::StringWithNumbers(int)> title;
 	std::vector<SelectedItem> list;
+	std::optional<SelectedStickerPacks> stickerPacks;
 };
 
 enum class SelectionAction {
 	Clear,
 	Forward,
 	Delete,
+	Archive,
 	ToggleStoryPin,
-	ToggleStoryInProfile,
+	ToggleStoryToProfile,
+	ToggleStoryToArchive,
 };
 
 class WrapWidget final : public Window::SectionWidget {
@@ -88,20 +106,28 @@ public:
 		QWidget *parent,
 		not_null<Window::SessionController*> window,
 		Wrap wrap,
-		not_null<Memento*> memento);
+		not_null<Memento*> memento,
+		WideSettings *sidebarFor = nullptr);
 
-	Key key() const;
+	[[nodiscard]] Key key() const;
 	Dialogs::RowDescriptor activeChat() const override;
-	Wrap wrap() const {
+	[[nodiscard]] Wrap wrap() const {
 		return _wrap.current();
 	}
-	rpl::producer<Wrap> wrapValue() const;
+	[[nodiscard]] rpl::producer<Wrap> wrapValue() const;
 	void setWrap(Wrap wrap);
 
-	rpl::producer<> contentChanged() const;
+	[[nodiscard]] rpl::producer<bool> contentTillBottomValue() const;
+	[[nodiscard]] rpl::producer<> contentChanged() const;
 
-	not_null<Controller*> controller() {
+	[[nodiscard]] not_null<Controller*> controller() {
 		return _controller.get();
+	}
+	[[nodiscard]] ::Settings::SidebarSearch *sidebarSearch() const {
+		return _sidebarSearch;
+	}
+	[[nodiscard]] const object_ptr<ContentWidget> &content() const {
+		return _content;
 	}
 
 	bool hasTopBarShadow() const override;
@@ -109,13 +135,17 @@ public:
 		const Window::SectionSlideParams &params) override;
 
 	void forceContentRepaint();
+	void refreshContent(not_null<ContentWidget*> expected);
 
 	bool showInternal(
 		not_null<Window::SectionMemento*> memento,
 		const Window::SectionShow &params) override;
 	bool showBackFromStackInternal(const Window::SectionShow &params);
+	bool closeByBackButton();
 	void removeFromStack(const std::vector<Section> &sections);
 	std::shared_ptr<Window::SectionMemento> createMemento() override;
+	[[nodiscard]] SendMenu::Details sendMenuDetails() const override;
+	bool processChosenSticker(ChatHelpers::FileChosen &&chosen) override;
 
 	rpl::producer<int> desiredHeightValue() const override;
 
@@ -131,6 +161,7 @@ public:
 	void updateGeometry(
 		QRect newGeometry,
 		bool expanding,
+		bool contentTillBottom,
 		int additionalScroll,
 		int maxVisibleHeight);
 	[[nodiscard]] int scrollBottomSkip() const;
@@ -142,6 +173,8 @@ public:
 	[[nodiscard]] rpl::producer<> removeRequests() const override {
 		return _removeRequests.events();
 	}
+
+	[[nodiscard]] rpl::producer<SelectedItems> selectedListValue() const;
 
 	void replaceSwipeHandler(Ui::Controls::SwipeHandlerArgs *incompleteArgs);
 
@@ -160,7 +193,11 @@ protected:
 private:
 	using SlideDirection = Window::SlideDirection;
 	using SectionSlideParams = Window::SectionSlideParams;
-	struct StackItem;
+	friend class WideSettings;
+	struct StackItem {
+		std::shared_ptr<ContentMemento> section;
+	//	std::shared_ptr<ContentMemento> anotherTab;
+	};
 
 	void startInjectingActivePeerProfiles();
 	void injectActiveProfile(Dialogs::Key key);
@@ -178,19 +215,19 @@ private:
 	void showNewContent(
 		not_null<ContentMemento*> memento,
 		const Window::SectionShow &params);
+	void subscribeToThreadDestroyed();
+	void subscribeToStackThreadsDestroyed();
+	void removeThreadFromStack(not_null<Data::Thread*> thread);
 	bool returnToFirstStackFrame(
 		not_null<ContentMemento*> memento,
 		const Window::SectionShow &params);
 	void setupTop();
 	void setupTopBarMenuToggle();
 	void createTopBar();
-	void highlightTopBar();
 	void setupShortcuts();
 
 	[[nodiscard]] bool willHaveBackButton(
 		const Window::SectionShow &params) const;
-
-	not_null<RpWidget*> topWidget() const;
 
 	QRect contentGeometry() const;
 	rpl::producer<int> desiredHeightForContent() const;
@@ -206,26 +243,32 @@ private:
 		not_null<Window::SessionController*> window,
 		not_null<ContentMemento*> memento);
 
-	rpl::producer<SelectedItems> selectedListValue() const;
 	bool requireTopBarSearch() const;
 
 	void addTopBarMenuButton();
+	[[nodiscard]] bool topBarMenuHasActions() const;
 	void addProfileCallsButton();
-	void showTopBarMenu(bool check);
+	void showTopBarMenu();
 
+	WideSettings *const _sidebarFor;
+	::Settings::SidebarSearch *_sidebarSearch = nullptr;
+	QPointer<WrapWidget> _settingsSidebar;
 	const bool _isSeparatedWindow = false;
 
 	rpl::variable<Wrap> _wrap;
+	// Declared before _content, so that it outlives it: the content widgets
+	// hold the controller by a raw pointer and are destroyed first.
 	std::unique_ptr<Controller> _controller;
 	object_ptr<ContentWidget> _content = { nullptr };
+	bool _mementoTaken = false;
 	int _additionalScroll = 0;
 	int _maxVisibleHeight = 0;
 	bool _expanding = false;
 	rpl::variable<bool> _grabbingForExpanding = false;
+	rpl::variable<bool> _contentTillBottom = false;
 	object_ptr<TopBar> _topBar = { nullptr };
 	object_ptr<Ui::RpWidget> _topBarSurrogate = { nullptr };
 	Ui::Animations::Simple _topBarOverrideAnimation;
-	bool _topBarOverrideShown = false;
 
 	object_ptr<Ui::FadeShadow> _topShadow;
 	object_ptr<Ui::FadeShadow> _bottomShadow;
@@ -234,6 +277,9 @@ private:
 
 	std::vector<StackItem> _historyStack;
 	rpl::event_stream<> _removeRequests;
+	rpl::lifetime _threadDestroyedLifetime;
+	std::vector<std::unique_ptr<MementoThreadLifetime>> _mementoThreadLifetimes;
+	bool _shortcutsSetup = false;
 
 	rpl::event_stream<rpl::producer<int>> _desiredHeights;
 	rpl::event_stream<rpl::producer<bool>> _desiredShadowVisibilities;

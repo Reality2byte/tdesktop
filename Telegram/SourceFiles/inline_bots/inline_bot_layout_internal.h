@@ -14,6 +14,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/radial_animation.h"
 #include "ui/text/text.h"
 
+class QPainter;
+
 namespace Lottie {
 class SinglePlayer;
 } // namespace Lottie
@@ -74,7 +76,10 @@ public:
 		return true;
 	}
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -87,6 +92,9 @@ public:
 	void unloadHeavyPart() override;
 
 	QRect innerContentRect() const override;
+	[[nodiscard]] std::shared_ptr<const AVFrame> takeVideoFrame(
+		crl::time now,
+		QSize &scaled) const;
 
 private:
 	enum class StateFlag {
@@ -107,6 +115,7 @@ private:
 	};
 
 	void ensureDataMediaCreated(not_null<DocumentData*> document) const;
+	[[nodiscard]] Media::Clip::Reader *videoReader() const;
 	QSize countFrameSize() const;
 
 	void validateThumbnail(
@@ -121,13 +130,18 @@ private:
 	void radialAnimationCallback(crl::time now) const;
 
 	void clipCallback(Media::Clip::Notification notification);
+	void checkThumbnailLoop();
 
 	StateFlags _state;
 
 	Media::Clip::ReaderPointer _gif;
+	Media::Clip::ReaderPointer _pendingOriginal;
+	crl::time _thumbnailPosition = -1;
 	ClickHandlerPtr _delete;
 	mutable QImage _thumb;
 	mutable bool _thumbGood = false;
+	bool _inlineOverCap = false;
+	mutable bool _video = false;
 
 	mutable std::shared_ptr<Data::DocumentMedia> _dataMedia;
 
@@ -151,7 +165,10 @@ public:
 		return true;
 	}
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -193,7 +210,10 @@ public:
 	}
 	void preload() const override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -233,7 +253,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -274,7 +297,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -351,7 +377,10 @@ public:
 
 	void initDimensions() override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -361,6 +390,45 @@ private:
 	Ui::Text::String _title, _description;
 
 	void prepareThumbnail(int width, int height) const;
+
+};
+
+class Thumbnail : public ItemBase {
+public:
+	Thumbnail(not_null<Context*> context, std::shared_ptr<Result> result);
+
+	void initDimensions() override;
+
+	bool isFullLine() const override {
+		return false;
+	}
+	bool hasRightSkip() const override {
+		return true;
+	}
+
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
+	TextState getState(
+		QPoint point,
+		StateRequest request) const override;
+
+	void unloadHeavyPart() override;
+
+private:
+	QSize countFrameSize() const;
+	void prepareThumbnail(QSize size, QSize frame) const;
+	void validateThumbnail(
+		Image *image,
+		QSize size,
+		QSize frame,
+		bool good) const;
+
+	mutable QPixmap _thumb;
+	mutable bool _thumbGood = false;
+	mutable std::shared_ptr<Data::PhotoMedia> _photoMedia;
+	mutable std::shared_ptr<Data::DocumentMedia> _documentMedia;
 
 };
 
@@ -374,10 +442,15 @@ public:
 	void initDimensions() override;
 	int resizeGetHeight(int width) override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
+
+	void unloadHeavyPart() override;
 
 private:
 	ClickHandlerPtr _url, _link;
@@ -386,9 +459,15 @@ private:
 	mutable QPixmap _thumb;
 	Ui::Text::String _title, _description;
 	QString _thumbLetter, _urlText;
-	int32 _urlWidth;
+	int32 _urlWidth = 0;
 
+	[[nodiscard]] int textLeft() const;
+	[[nodiscard]] int countHeight(int textWidth) const;
 	void prepareThumbnail(int width, int height) const;
+	void prepareMediaThumbnail(int width, int height) const;
+
+	mutable std::shared_ptr<Data::PhotoMedia> _photoMedia;
+	mutable std::shared_ptr<Data::DocumentMedia> _documentMedia;
 
 };
 
@@ -398,8 +477,12 @@ public:
 
 	void setPosition(int32 position) override;
 	void initDimensions() override;
+	int resizeGetHeight(int width) override;
 
-	void paint(Painter &p, const QRect &clip, const PaintContext *context) const override;
+	void paint(
+		QPainter &p,
+		const QRect &clip,
+		const PaintContext *context) const override;
 	TextState getState(
 		QPoint point,
 		StateRequest request) const override;
@@ -410,6 +493,7 @@ private:
 	void ensureDataMediaCreated(not_null<PhotoData*> photo) const;
 	void ensureDataMediaCreated(not_null<DocumentData*> document) const;
 	void countFrameSize();
+	[[nodiscard]] int countHeight(int textWidth) const;
 
 	void prepareThumbnail(QSize size) const;
 	void validateThumbnail(Image *image, QSize size, bool good) const;
@@ -424,6 +508,7 @@ private:
 	mutable std::shared_ptr<Data::DocumentMedia> _documentMedia;
 	mutable QImage _thumb;
 	mutable bool _thumbGood = false;
+	bool _inlineOverCap = false;
 	mutable std::unique_ptr<Ui::RadialAnimation> _radial;
 	Ui::Text::String _title, _description;
 

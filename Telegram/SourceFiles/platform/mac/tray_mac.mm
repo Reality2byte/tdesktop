@@ -10,15 +10,24 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/platform/mac/base_utilities_mac.h"
 #include "core/application.h"
 #include "core/sandbox.h"
+#include "core/version.h"
+#include "platform/mac/menu_action_mac.h"
+#include "ui/dynamic_image.h"
+#include "ui/painter.h"
 #include "window/window_controller.h"
 #include "window/window_session_controller.h"
-#include "ui/painter.h"
-#include "styles/style_window.h"
 
-#include <QtWidgets/QMenu>
+#include "styles/style_window.h"
 
 #import <AppKit/NSMenu.h>
 #import <AppKit/NSStatusItem.h>
+
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 270000
+@interface NSMenuItem (TrayImageVisibility)
+- (void)setPreferredImageVisibility:(NSInteger)visibility;
+@end
+constexpr auto NSMenuItemImageVisibilityVisible = 1;
+#endif
 
 @interface CommonDelegate : NSObject<NSMenuDelegate> {
 }
@@ -82,6 +91,17 @@ namespace Platform {
 
 namespace {
 
+void ShowMenuImages(NSMenu *nativeMenu) {
+	if (@available(macOS 27.0, *)) {
+		for (NSMenuItem *item in nativeMenu.itemArray) {
+			if (item.image) {
+				[item setPreferredImageVisibility:
+					NSMenuItemImageVisibilityVisible];
+			}
+		}
+	}
+}
+
 [[nodiscard]] bool IsAnyActiveForTrayMenu() {
 	for (const NSWindow *w in [[NSApplication sharedApplication] windows]) {
 		if (w.isKeyWindow) {
@@ -115,8 +135,8 @@ void PlaceCounter(
 	img.setDevicePixelRatio(1.);
 
 	{
-		Painter p(&img);
-		PainterHighQualityEnabler hq(p);
+		auto p = QPainter(&img);
+		auto hq = PainterHighQualityEnabler(p);
 
 		const auto cnt = (count < 100)
 			? QString("%1").arg(count)
@@ -230,17 +250,21 @@ public:
 	~NativeIcon();
 
 	void updateIcon();
-	void showMenu(not_null<QMenu*> menu);
+	void setMenuProvider(Fn<NSMenu*(bool rightButton)> provider);
 	void deactivateButton();
 
-	[[nodiscard]] rpl::producer<> clicks() const;
+	[[nodiscard]] rpl::producer<> activateRequests() const;
 	[[nodiscard]] rpl::producer<> aboutToShowRequests() const;
 
 private:
+	void prepareMenuForClick(bool rightButton);
+
 	CommonDelegate *_delegate;
 	NSStatusItem *_status;
+	id _clickMonitor = nil;
+	Fn<NSMenu*(bool rightButton)> _menuProvider;
 
-	rpl::event_stream<> _clicks;
+	rpl::event_stream<> _activateRequests;
 
 	rpl::lifetime _lifetime;
 
@@ -260,13 +284,24 @@ NativeIcon::NativeIcon()
 			| NSKeyValueObservingOptionInitial
 		context:nil];
 
-	[_delegate closes] | rpl::start_with_next([=] {
+	[_delegate closes] | rpl::on_next([=] {
 		_status.menu = nil;
 	}, _lifetime);
 
-	[_delegate appearanceChanges] | rpl::start_with_next([=] {
+	[_delegate appearanceChanges] | rpl::on_next([=] {
 		updateIcon();
 	}, _lifetime);
+
+	_clickMonitor = [NSEvent
+		addLocalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown
+			| NSEventMaskRightMouseDown)
+		handler:^ NSEvent *(NSEvent *event) {
+			if (event.window == _status.button.window) {
+				prepareMenuForClick(
+					event.type == NSEventTypeRightMouseDown);
+			}
+			return event;
+		}];
 
 	const auto masks = NSEventMaskLeftMouseDown
 		| NSEventMaskLeftMouseUp
@@ -276,12 +311,11 @@ NativeIcon::NativeIcon()
 	[_status.button sendActionOn:masks];
 
 	id buttonCallback = [^{
-		const auto type = NSApp.currentEvent.type;
-
-		if ((type == NSEventTypeLeftMouseDown)
-			|| (type == NSEventTypeRightMouseDown)) {
+		if (_status.menu) {
+			return;
+		} else if (NSApp.currentEvent.type == NSEventTypeLeftMouseDown) {
 			Core::Sandbox::Instance().customEnterFromEventLoop([=] {
-				_clicks.fire({});
+				_activateRequests.fire({});
 			});
 		}
 	} copy];
@@ -296,9 +330,11 @@ NativeIcon::NativeIcon()
 }
 
 NativeIcon::~NativeIcon() {
+	[NSEvent removeMonitor:_clickMonitor];
 	[_status
 		removeObserver:_delegate
 		forKeyPath:@"button.effectiveAppearance"];
+	_status.menu = nil;
 	[NSStatusBar.systemStatusBar removeStatusItem:_status];
 
 	[_status release];
@@ -309,18 +345,31 @@ void NativeIcon::updateIcon() {
 	UpdateIcon(_status);
 }
 
-void NativeIcon::showMenu(not_null<QMenu*> menu) {
-	_status.menu = menu->toNSMenu();
-	_status.menu.delegate = _delegate;
-	[_status.button performClick:nil];
+void NativeIcon::setMenuProvider(Fn<NSMenu*(bool rightButton)> provider) {
+	_menuProvider = std::move(provider);
+}
+
+void NativeIcon::prepareMenuForClick(bool rightButton) {
+	Core::Sandbox::Instance().customEnterFromEventLoop([&] {
+		const auto menu = _menuProvider
+			? _menuProvider(rightButton)
+			: nullptr;
+		if (menu) {
+			ShowMenuImages(menu);
+			menu.delegate = _delegate;
+			_status.menu = menu;
+		} else {
+			_status.menu = nil;
+		}
+	});
 }
 
 void NativeIcon::deactivateButton() {
 	[_status.button highlight:false];
 }
 
-rpl::producer<> NativeIcon::clicks() const {
-	return _clicks.events();
+rpl::producer<> NativeIcon::activateRequests() const {
+	return _activateRequests.events();
 }
 
 rpl::producer<> NativeIcon::aboutToShowRequests() const {
@@ -335,15 +384,18 @@ void Tray::createIcon() {
 		_nativeIcon = std::make_unique<NativeIcon>();
 		// On macOS we are activating the window on click
 		// instead of showing the menu, when the window is not activated.
-		_nativeIcon->clicks(
-		) | rpl::start_with_next([=] {
-			if (IsAnyActiveForTrayMenu()) {
-				_nativeIcon->showMenu(_menu.get());
-			} else {
-				_nativeIcon->deactivateButton();
-				_showFromTrayRequests.fire({});
-			}
+		_nativeIcon->setMenuProvider([=](bool rightButton) -> NSMenu* {
+			return (_menu && (rightButton || IsAnyActiveForTrayMenu()))
+				? _menu
+				: nullptr;
+		});
+		_nativeIcon->activateRequests(
+		) | rpl::on_next([=] {
+			_nativeIcon->deactivateButton();
+			_showFromTrayRequests.fire({});
 		}, _lifetime);
+		_nativeIcon->aboutToShowRequests(
+		) | rpl::start_to_stream(_aboutToShowRequests, _lifetime);
 	}
 	updateIcon();
 }
@@ -360,28 +412,55 @@ void Tray::updateIcon() {
 
 void Tray::createMenu() {
 	if (!_menu) {
-		_menu = base::make_unique_q<QMenu>(nullptr);
+		_menu = [[NSMenu alloc] initWithTitle:@""];
 	}
 }
 
 void Tray::destroyMenu() {
-	if (_menu) {
-		_menu->clear();
-	}
 	_actionsLifetime.destroy();
+	[_menu cancelTracking];
+	[_menu removeAllItems];
 }
 
 void Tray::addAction(rpl::producer<QString> text, Fn<void()> &&callback) {
+	addAction(std::move(text), std::move(callback), nullptr, 0);
+}
+
+void Tray::addAction(
+		rpl::producer<QString> text,
+		Fn<void()> &&callback,
+		std::shared_ptr<Ui::DynamicImage> icon,
+		int size) {
 	if (!_menu) {
 		return;
 	}
 
-	const auto action = _menu->addAction(QString(), std::move(callback));
+	const auto item = AddMenuAction(_menu, @"", std::move(callback));
+	if (icon) {
+		const auto updateIcon = [=] {
+			const auto image = Q2NSImage(icon->image(size));
+			const auto font = [NSFont menuFontOfSize:0];
+			const auto side = std::ceil(font.ascender - font.descender);
+			image.size = NSMakeSize(side, side);
+			item.image = image;
+		};
+		icon->subscribeToUpdates([=] {
+			Core::Sandbox::Instance().customEnterFromEventLoop(updateIcon);
+		});
+		updateIcon();
+		_actionsLifetime.add([icon = std::move(icon)] {
+			icon->subscribeToUpdates(nullptr);
+		});
+	}
 	std::move(
 		text
-	) | rpl::start_with_next([=](const QString &text) {
-		action->setText(text);
+	) | rpl::on_next([=](const QString &text) {
+		item.title = text.toNSString();
 	}, _actionsLifetime);
+}
+
+void Tray::addSeparator() {
+	[_menu addItem:[NSMenuItem separatorItem]];
 }
 
 void Tray::showTrayMessage() const {
@@ -392,9 +471,7 @@ bool Tray::hasTrayMessageSupport() const {
 }
 
 rpl::producer<> Tray::aboutToShowRequests() const {
-	return _nativeIcon
-		? _nativeIcon->aboutToShowRequests()
-		: rpl::never<>();
+	return _aboutToShowRequests.events();
 }
 
 rpl::producer<> Tray::showFromTrayRequests() const {
@@ -417,6 +494,10 @@ rpl::lifetime &Tray::lifetime() {
 	return _lifetime;
 }
 
-Tray::~Tray() = default;
+Tray::~Tray() {
+	destroyIcon();
+	destroyMenu();
+	[_menu release];
+}
 
 } // namespace Platform

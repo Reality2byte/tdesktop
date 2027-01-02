@@ -7,9 +7,6 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "countries/countries_instance.h"
 
-#include "base/qt/qt_common_adapters.h"
-#include "base/qt/qt_string_view.h"
-
 namespace Countries {
 namespace {
 
@@ -302,7 +299,13 @@ QString CountriesInstance::validPhoneCode(QString fullCode) const {
 	return QString();
 }
 
-QString CountriesInstance::countryNameByISO2(const QString &iso) const {
+QString CountriesInstance::countryNameByISO2(
+		const QString &iso,
+		Naming naming) const {
+	if (naming == Naming::Polls
+		&& !iso.compare(u"FT"_q, Qt::CaseInsensitive)) {
+		return u"Fragment"_q;
+	}
 	const auto &listByISO2 = byISO2();
 	const auto i = listByISO2.constFind(iso);
 	return (i != listByISO2.cend()) ? (*i)->name : QString();
@@ -339,8 +342,8 @@ FormatResult CountriesInstance::format(FormatArgs args) const {
 	}
 	const auto &phoneNumber = args.phone;
 
-	const Info *bestCountryPtr = nullptr;
-	const CallingCodeInfo *bestCallingCodePtr = nullptr;
+	auto bestCountryPtr = (const Info*)nullptr;
+	auto bestCallingCodePtr = (const CallingCodeInfo*)nullptr;
 	auto bestLength = size_t(0);
 	[[maybe_unused]] auto isPrefix = false;
 	for (const auto &country : list()) {
@@ -348,11 +351,13 @@ FormatResult CountriesInstance::format(FormatArgs args) const {
 			if (phoneNumber.startsWith(callingCode.callingCode)) {
 				const auto codeSize = callingCode.callingCode.size();
 				for (const auto &prefix : callingCode.prefixes) {
-					if (prefix.startsWith(base::StringViewMid(phoneNumber, codeSize))) {
+					if (prefix.startsWith(
+							QStringView(phoneNumber).mid(codeSize))) {
 						isPrefix = true;
 					}
-					if ((codeSize + prefix.size()) > bestLength &&
-							base::StringViewMid(phoneNumber, codeSize).startsWith(prefix)) {
+					if ((codeSize + prefix.size()) > bestLength
+						&& QStringView(phoneNumber).mid(codeSize).startsWith(
+							prefix)) {
 						bestCountryPtr = &country;
 						bestCallingCodePtr = &callingCode;
 						bestLength = codeSize + prefix.size();

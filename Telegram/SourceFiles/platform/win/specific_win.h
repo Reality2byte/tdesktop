@@ -11,13 +11,21 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <windows.h>
 
-namespace Data {
-class LocationPoint;
-} // namespace Data
-
 namespace Platform {
 
+inline bool CheckAppTranslocation(const Core::Cli::Activation &) {
+	return true;
+}
+
 inline void IgnoreApplicationActivationRightNow() {
+}
+
+inline rpl::producer<bool> ApplicationHiddenValue() {
+	return rpl::single(false);
+}
+
+inline int64 ClipboardChangeCount() {
+	return 0;
 }
 
 inline bool TrayIconSupported() {
@@ -42,6 +50,12 @@ void SetWindowPriority(not_null<QWidget*> window, uint32 priority);
 
 // Activate window with windowId (if found) or the largest priority.
 void ActivateOtherProcess(uint64 processId, uint64 windowId);
+
+[[nodiscard]] bool WaitForProcessExit(uint64 processId, crl::time timeout);
+
+inline bool LocalSocketPeerAllowed(qintptr) {
+	return true;
+}
 
 inline QString ApplicationIconName() {
 	return {};
@@ -73,5 +87,3 @@ inline QByteArray psDownloadPathBookmark(const QString &path) {
 }
 inline void psDownloadPathEnableAccess() {
 }
-
-bool psLaunchMaps(const Data::LocationPoint &point);

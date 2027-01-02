@@ -12,27 +12,29 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/event_filter.h"
 #include "boxes/peers/edit_peer_invite_link.h"
 #include "boxes/peers/edit_peer_invite_links.h"
-#include "boxes/premium_preview_box.h"
 #include "boxes/peer_list_box.h"
+#include "boxes/premium_preview_box.h"
+#include "chat_helpers/compose/compose_show.h"
 #include "chat_helpers/emoji_suggestions_widget.h"
 #include "chat_helpers/message_field.h"
 #include "chat_helpers/tabbed_panel.h"
 #include "chat_helpers/tabbed_selector.h"
 #include "core/application.h"
-#include "core/ui_integration.h"
 #include "core/core_settings.h"
+#include "core/ui_integration.h"
 #include "data/stickers/data_custom_emoji.h"
 #include "data/data_document.h"
 #include "data/data_user.h"
 #include "lang/lang_keys.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
+#include "mtproto/mtproto_response.h"
 #include "settings/business/settings_recipients_helper.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/controls/emoji_button.h"
-#include "ui/text/text_utilities.h"
-#include "ui/widgets/buttons.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/buttons.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
@@ -40,6 +42,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/rect.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
+#include "window/window_undo_toast.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
@@ -56,7 +60,7 @@ constexpr auto kChangesDebounceTimeout = crl::time(1000);
 
 using ChatLinkData = Api::ChatLink;
 
-class ChatLinks final : public BusinessSection<ChatLinks> {
+class ChatLinks final : public Section<ChatLinks> {
 public:
 	ChatLinks(
 		QWidget *parent,
@@ -74,17 +78,6 @@ private:
 
 	Ui::RoundRect _bottomSkipRounding;
 
-};
-
-struct ChatLinkAction {
-	enum class Type {
-		Copy,
-		Share,
-		Rename,
-		Delete,
-	};
-	QString link;
-	Type type = Type::Copy;
 };
 
 class Row;
@@ -116,7 +109,7 @@ public:
 	QSize rightActionSize() const override;
 	QMargins rightActionMargins() const override;
 	void rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -127,7 +120,7 @@ public:
 	}
 
 	void paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -228,7 +221,7 @@ QMargins Row::rightActionMargins() const {
 }
 
 void Row::rightActionPaint(
-		Painter &p,
+		QPainter &p,
 		int x,
 		int y,
 		int outerWidth,
@@ -239,7 +232,7 @@ void Row::rightActionPaint(
 }
 
 void Row::paintStatusText(
-		Painter &p,
+		QPainter &p,
 		const style::PeerListItem &st,
 		int x,
 		int y,
@@ -289,6 +282,7 @@ private:
 	void appendRow(const ChatLinkData &data);
 	void prependRow(const ChatLinkData &data);
 	void updateRow(const ChatLinkData &data);
+	void deleteLink(const QString &link);
 	bool removeRow(const QString &link);
 
 	void showRowMenu(
@@ -388,11 +382,11 @@ void EditChatLinkBox(
 	emojiPanel->hide();
 	emojiPanel->selector()->setCurrentPeer(peer);
 	emojiPanel->selector()->emojiChosen(
-	) | rpl::start_with_next([=](ChatHelpers::EmojiChosen data) {
+	) | rpl::on_next([=](ChatHelpers::EmojiChosen data) {
 		Ui::InsertEmojiAtCursor(field->textCursor(), data.emoji);
 	}, field->lifetime());
 	emojiPanel->selector()->customEmojiChosen(
-	) | rpl::start_with_next([=](ChatHelpers::FileChosen data) {
+	) | rpl::on_next([=](ChatHelpers::FileChosen data) {
 		Data::InsertCustomEmoji(field, data.document);
 	}, field->lifetime());
 
@@ -419,7 +413,8 @@ void EditChatLinkBox(
 	const auto save = [=] {
 		auto copy = data;
 		copy.title = title->getLastText().trimmed();
-		auto textWithTags = field->getTextWithAppliedMarkdown();
+		auto textWithTags = field->getTextWithAppliedMarkdown(
+			data.message.text);
 		copy.message = TextWithEntities{
 			textWithTags.text,
 			TextUtilities::ConvertTextTagsToEntities(textWithTags.tags)
@@ -448,21 +443,21 @@ void EditChatLinkBox(
 	base::install_event_filter(emojiPanel, outer, filterCallback);
 
 	field->submits(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		title->setFocus();
 	}, field->lifetime());
 	field->cancelled(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		box->closeBox();
 	}, field->lifetime());
 
 	title->submits(
-	) | rpl::start_with_next(save, title->lifetime());
+	) | rpl::on_next(save, title->lifetime());
 
 	rpl::combine(
 		box->sizeValue(),
 		field->geometryValue()
-	) | rpl::start_with_next([=](QSize outer, QRect inner) {
+	) | rpl::on_next([=](QSize outer, QRect inner) {
 		emojiToggle->moveToLeft(
 			inner.x() + inner.width() - emojiToggle->width(),
 			inner.y() + st::settingsChatLinkEmojiTop);
@@ -480,12 +475,12 @@ void EditChatLinkBox(
 	field->setTextCursor(cursor);
 
 	const auto checkChangedTimer = lifetime.make_state<base::Timer>([=] {
-		if (field->getTextWithAppliedMarkdown() == initial) {
+		if (field->getTextWithAppliedMarkdown(initial.text) == initial) {
 			box->setCloseByOutsideClick(true);
 		}
 	});
 	field->changes(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		checkChangedTimer->callOnce(kChangesDebounceTimeout);
 		box->setCloseByOutsideClick(false);
 	}, field->lifetime());
@@ -503,15 +498,20 @@ void EditChatLink(
 		if (std::exchange(*submitting, true)) {
 			return;
 		}
-		const auto done = crl::guard(window, [=](const auto&) {
+		const auto done = crl::guard(window, [=] {
 			window->showToast(tr::lng_chat_link_saved(tr::now));
 			close();
 		});
-		session->api().chatLinks().edit(
-			data.link,
-			data.title,
-			data.message,
-			done);
+		const auto fail = crl::guard(window, [=](const MTP::Error &error) {
+			*submitting = false;
+			MTP::ShowErrorFallback(window->uiShow(), error);
+		});
+		auto &links = session->api().chatLinks();
+		if (data.link.isEmpty()) {
+			links.create(data.title, data.message, done, fail);
+		} else {
+			links.edit(data.link, data.title, data.message, done, fail);
+		}
 	};
 	window->show(Box(
 		EditChatLinkBox,
@@ -525,12 +525,12 @@ LinksController::LinksController(
 : _window(window)
 , _session(&window->session()) {
 	style::PaletteChanged(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		_icon = QImage();
 	}, _lifetime);
 
 	_session->api().chatLinks().updates(
-	) | rpl::start_with_next([=](const Api::ChatLinkUpdate &update) {
+	) | rpl::on_next([=](const Api::ChatLinkUpdate &update) {
 		if (!update.now) {
 			if (removeRow(update.was)) {
 				delegate()->peerListRefreshRows();
@@ -595,8 +595,11 @@ base::unique_qptr<Ui::PopupMenu> LinksController::createRowContextMenu(
 		st::popupMenuWithIcons);
 	result->addAction(tr::lng_group_invite_context_copy(tr::now), [=] {
 		QGuiApplication::clipboard()->setText(link);
-		delegate()->peerListUiShow()->showToast(
-			tr::lng_chat_link_copied(tr::now));
+		delegate()->peerListUiShow()->showToast({
+			.text = { tr::lng_chat_link_copied(tr::now) },
+			.iconLottie = u"toast/voip_invite"_q,
+			.iconLottieSize = st::toastLottieIconSize,
+		});
 	}, &st::menuIconCopy);
 	result->addAction(tr::lng_group_invite_context_share(tr::now), [=] {
 		delegate()->peerListUiShow()->showBox(ShareInviteLinkBox(
@@ -614,16 +617,22 @@ base::unique_qptr<Ui::PopupMenu> LinksController::createRowContextMenu(
 	result->addAction(tr::lng_group_invite_context_edit(tr::now), [=] {
 		EditChatLink(_window, _session, data);
 	}, &st::menuIconEdit);
-	result->addAction(tr::lng_group_invite_context_delete(tr::now), [=] {
+	const auto confirmDelete = [=] {
+		const auto remove = crl::guard(this, [=] { deleteLink(link); });
 		const auto sure = [=](Fn<void()> &&close) {
-			_window->session().api().chatLinks().destroy(link, close);
+			close();
+			remove();
 		};
 		_window->show(Ui::MakeConfirmBox({
 			.text = tr::lng_chat_link_delete_sure(tr::now),
 			.confirmed = sure,
 			.confirmText = tr::lng_box_delete(tr::now),
 		}));
-	}, &st::menuIconDelete);
+	};
+	result->addAction(
+		tr::lng_group_invite_context_delete(tr::now),
+		confirmDelete,
+		&st::menuIconDelete);
 	return result;
 }
 
@@ -633,6 +642,10 @@ Main::Session &LinksController::session() const {
 
 void LinksController::appendRow(const ChatLinkData &data) {
 	delegate()->peerListAppendRow(std::make_unique<Row>(this, data));
+	if (data.pendingRemoval) {
+		const auto row = delegate()->peerListFindRow(ComputeRowId(data));
+		delegate()->peerListSetRowHidden(row, true);
+	}
 	_count = _count.current() + 1;
 }
 
@@ -645,8 +658,29 @@ void LinksController::updateRow(const ChatLinkData &data) {
 	if (const auto row = delegate()->peerListFindRow(ComputeRowId(data))) {
 		const auto real = static_cast<Row*>(row);
 		real->update(data);
-		delegate()->peerListUpdateRow(row);
+		if (row->hidden() != data.pendingRemoval) {
+			delegate()->peerListSetRowHidden(row, data.pendingRemoval);
+			delegate()->peerListRefreshRows();
+		} else {
+			delegate()->peerListUpdateRow(row);
+		}
 	}
+}
+
+void LinksController::deleteLink(const QString &link) {
+	const auto links = &_session->api().chatLinks();
+	if (!links->setRemovalPending(link, true)) {
+		return;
+	}
+	auto action = Window::UndoAction{
+		.text = tr::lng_undo_chat_link_deleted(tr::now, tr::marked),
+		.commit = [=] { links->destroy(link); },
+		.undo = [=] { links->setRemovalPending(link, false); },
+	};
+	Window::ShowUndoToast(
+		_session,
+		std::move(action),
+		_window->uiShow()->toastParent());
 }
 
 bool LinksController::removeRow(const QString &link) {
@@ -698,7 +732,7 @@ void LinksController::rowPaintIcon(
 ChatLinks::ChatLinks(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller)
-: BusinessSection(parent, controller)
+: Section(parent, controller)
 , _bottomSkipRounding(st::boxRadius, st::boxDividerBg) {
 	setupContent(controller);
 }
@@ -720,7 +754,7 @@ void ChatLinks::setupContent(
 		.lottieSize = st::settingsCloudPasswordIconSize,
 		.lottieMargins = st::peerAppearanceIconPadding,
 		.showFinished = showFinishes() | rpl::take(1),
-		.about = tr::lng_chat_links_about(Ui::Text::WithEntities),
+		.about = tr::lng_chat_links_about(tr::marked),
 		.aboutMargins = st::peerAppearanceCoverLabelMargin,
 	});
 
@@ -748,25 +782,7 @@ void ChatLinks::setupContent(
 				PremiumFeature::ChatLinks);
 			return;
 		}
-		const auto submitting = std::make_shared<bool>();
-		const auto submit = [=](ChatLinkData data, Fn<void()> close) {
-			if (std::exchange(*submitting, true)) {
-				return;
-			}
-			const auto done = [=](const auto&) {
-				controller->showToast(tr::lng_chat_link_saved(tr::now));
-				close();
-			};
-			controller->session().api().chatLinks().create(
-				data.title,
-				data.message,
-				done);
-		};
-		controller->show(Box(
-			EditChatLinkBox,
-			controller,
-			ChatLinkData(),
-			crl::guard(this, submit)));
+		EditChatLink(controller, &controller->session(), ChatLinkData());
 	});
 
 	Ui::AddSkip(content);
@@ -783,11 +799,11 @@ void ChatLinks::setupContent(
 			? tr::lng_chat_links_footer_both(
 				tr::now,
 				lt_username,
-				Ui::Text::Link(links[0], "https://" + links[0]),
+				tr::link(links[0], "https://" + links[0]),
 				lt_link,
-				Ui::Text::Link(links[1], "https://" + links[1]),
-				Ui::Text::WithEntities)
-			: Ui::Text::Link(links[0], "https://" + links[0]);
+				tr::link(links[1], "https://" + links[1]),
+				tr::marked)
+			: tr::link(links[0], "https://" + links[0]);
 	};
 	auto links = !username.isEmpty()
 		? make({ username, '+' + self->phone() })
@@ -797,17 +813,22 @@ void ChatLinks::setupContent(
 		tr::lng_chat_links_footer(
 			lt_links,
 			rpl::single(std::move(links)),
-			Ui::Text::WithEntities),
+			tr::marked),
 		st::boxDividerLabel);
 	label->setClickHandlerFilter([=](ClickHandlerPtr handler, auto) {
 		QGuiApplication::clipboard()->setText(handler->url());
-		controller->showToast(tr::lng_chat_link_copied(tr::now));
+		controller->showToast({
+			.text = { tr::lng_chat_link_copied(tr::now) },
+			.iconLottie = u"toast/voip_invite"_q,
+			.iconLottieSize = st::toastLottieIconSize,
+		});
 		return false;
 	});
 	content->add(object_ptr<Ui::DividerLabel>(
 		content,
 		std::move(label),
 		st::settingsChatbotsBottomTextMargin,
+		st::defaultDividerBar,
 		RectPart::Top));
 
 	Ui::ResizeFitChild(this, content);

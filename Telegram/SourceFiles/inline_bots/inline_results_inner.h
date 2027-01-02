@@ -7,28 +7,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "ui/rp_widget.h"
-#include "ui/abstract_button.h"
-#include "ui/widgets/tooltip.h"
-#include "ui/effects/animations.h"
-#include "ui/effects/panel_animation.h"
-#include "dialogs/dialogs_key.h"
 #include "base/timer.h"
-#include "mtproto/sender.h"
+#include "dialogs/dialogs_key.h"
 #include "inline_bots/inline_bot_layout_item.h"
 #include "layout/layout_mosaic.h"
+#include "mtproto/sender.h"
+#include "ui/effects/animations.h"
+#include "ui/effects/panel_animation.h"
+#include "ui/widgets/tooltip.h"
+#include "ui/abstract_button.h"
+#include "ui/rp_widget.h"
+
+class QPainter;
 
 namespace Api {
 struct SendOptions;
 } // namespace Api
 
 namespace Ui {
-class ScrollArea;
-class IconButton;
-class LinkButton;
 class RoundButton;
 class FlatLabel;
-class RippleAnimation;
 class PopupMenu;
 class PathShiftGradient;
 } // namespace Ui
@@ -58,6 +56,7 @@ struct CacheEntry {
 	QString switchPmStartToken;
 	QByteArray switchPmUrl;
 	Results results;
+	bool gallery = false;
 };
 
 class Inner
@@ -126,7 +125,7 @@ private:
 	bool isRestrictedView();
 	void clearHeavyData();
 
-	void paintInlineItems(Painter &p, const QRect &r);
+	void paintInlineItems(QPainter &p, const QRect &r);
 
 	void refreshSwitchPmButton(const CacheEntry *entry);
 	void refreshMosaicOffset();
@@ -158,6 +157,7 @@ private:
 	crl::time _lastUpdatedAt = 0;
 	base::Timer _updateInlineItems;
 	bool _inlineWithThumb = false;
+	bool _gallery = false;
 
 	object_ptr<Ui::RoundButton> _switchPmButton = { nullptr };
 	QString _switchPmStartToken;

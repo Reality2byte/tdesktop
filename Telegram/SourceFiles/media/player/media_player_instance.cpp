@@ -7,40 +7,43 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "media/player/media_player_instance.h"
 
-#include "data/data_document.h"
-#include "data/data_session.h"
-#include "data/data_changes.h"
-#include "data/data_streaming.h"
-#include "data/data_file_click_handler.h"
 #include "base/options.h"
-#include "base/random.h"
 #include "base/power_save_blocker.h"
+#include "base/random.h"
+#include "calls/calls_instance.h"
+#include "core/application.h"
+#include "core/core_settings.h"
+#include "core/shortcuts.h"
+#include "data/data_changes.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_file_click_handler.h"
+#include "data/data_file_origin.h"
+#include "data/data_media_types.h"
+#include "data/data_session.h"
+#include "data/data_streaming.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_helpers.h"
+#include "main/main_account.h" // session->account().sessionChanges().
+#include "main/main_domain.h" // Domain::activeSessionValue.
+#include "main/main_session.h"
+#include "mainwindow.h"
 #include "media/audio/media_audio.h"
 #include "media/audio/media_audio_capture.h"
+#include "media/player/media_player_listen_tracker.h"
 #include "media/streaming/media_streaming_instance.h"
 #include "media/streaming/media_streaming_player.h"
 #include "media/view/media_view_playback_progress.h"
-#include "calls/calls_instance.h"
-#include "history/history.h"
-#include "history/history_item.h"
-#include "data/data_media_types.h"
-#include "data/data_file_origin.h"
-#include "core/shortcuts.h"
-#include "core/application.h"
-#include "core/core_settings.h"
-#include "window/window_controller.h"
-#include "mainwindow.h"
-#include "main/main_domain.h" // Domain::activeSessionValue.
-#include "main/main_session.h"
-#include "main/main_account.h" // session->account().sessionChanges().
-#include "main/main_session_settings.h"
+#include "secret_chats/secret_chats_instance.h"
 #include "storage/storage_account.h"
+#include "window/window_controller.h"
 
 namespace Media {
 namespace Player {
 namespace {
 
-Instance *SingleInstance = nullptr;
+auto SingleInstance = (Instance*)nullptr;
 
 // Preload X message ids before and after current.
 constexpr auto kIdsLimit = 32;
@@ -61,6 +64,18 @@ base::options::toggle OptionDisableAutoplayNext({
 		"Audio file / Voice Message / Video message.",
 });
 
+[[nodiscard]] float64 LookupPlaybackSpeed(const AudioMsgId &audioId) {
+	if (!audioId.changeablePlaybackSpeed()) {
+		return 1.;
+	}
+	const auto document = audioId.audio();
+	return (document
+		&& !document->isVoiceMessage()
+		&& !document->isVideoMessage())
+		? Core::App().settings().audioPlaybackSpeed()
+		: Core::App().settings().voicePlaybackSpeed();
+}
+
 } // namespace
 
 const char kOptionDisableAutoplayNext[] = "disable-autoplay-next";
@@ -73,6 +88,7 @@ struct Instance::Streamed {
 	AudioMsgId id;
 	Streaming::Instance instance;
 	View::PlaybackProgress progress;
+	QSize videoSize;
 	bool clearing = false;
 	rpl::lifetime lifetime;
 };
@@ -88,6 +104,7 @@ struct Instance::ShuffleData {
 	PeerId monoforumPeerId = 0;
 	History *migrated = nullptr;
 	bool scheduled = false;
+	bool savedMusic = false;
 	int indexInPlayedIds = 0;
 	bool allLoaded = false;
 	rpl::lifetime nextSliceLifetime;
@@ -122,10 +139,37 @@ void SaveLastPlaybackPosition(
 		: (state.length >= limit * state.frequency)
 		? (state.position / state.frequency) * crl::time(1000)
 		: TimeId(0);
-	auto &session = document->session();
+	const auto &session = document->session();
 	if (session.local().mediaLastPlaybackPosition(document->id) != time) {
 		session.local().setMediaLastPlaybackPosition(document->id, time);
 	}
+}
+
+bool IsRealPlaybackContext(not_null<const HistoryItem*> item) {
+	return item->isRegular()
+		|| (item->isScheduled() && !item->isSending() && !item->hasFailed())
+		|| item->isSavedMusicItem();
+}
+
+[[nodiscard]] std::vector<not_null<DocumentData*>> ItemPlaylistTracks(
+		not_null<HistoryItem*> item,
+		AudioMsgId::Type type) {
+	auto result = std::vector<not_null<DocumentData*>>();
+	for (const auto &document : ItemRichPageAudio(item)) {
+		if (AudioMsgId(document, FullMsgId()).type() == type) {
+			result.push_back(document);
+		}
+	}
+	return result;
+}
+
+[[nodiscard]] bool IsViewOnceRound(const AudioMsgId &audioId) {
+	const auto document = audioId.audio();
+	const auto item = document->isVideoMessage()
+		? document->owner().message(audioId.contextId())
+		: nullptr;
+	const auto media = item ? item->media() : nullptr;
+	return media && media->ttlSeconds();
 }
 
 Instance::Streamed::Streamed(
@@ -148,13 +192,13 @@ Instance::Instance()
 : _songData(AudioMsgId::Type::Song, SharedMediaType::MusicFile)
 , _voiceData(AudioMsgId::Type::Voice, SharedMediaType::RoundVoiceFile) {
 	Media::Player::Updated(
-	) | rpl::start_with_next([=](const AudioMsgId &audioId) {
+	) | rpl::on_next([=](const AudioMsgId &audioId) {
 		handleSongUpdate(audioId);
 	}, _lifetime);
 
 	repeatChanges(
 		&_songData
-	) | rpl::start_with_next([=](RepeatMode mode) {
+	) | rpl::on_next([=](RepeatMode mode) {
 		if (mode == RepeatMode::All) {
 			refreshPlaylist(&_songData);
 		}
@@ -162,7 +206,7 @@ Instance::Instance()
 
 	orderChanges(
 		&_songData
-	) | rpl::start_with_next([=](OrderMode mode) {
+	) | rpl::on_next([=](OrderMode mode) {
 		if (mode == OrderMode::Shuffle) {
 			validateShuffleData(&_songData);
 		} else {
@@ -175,7 +219,7 @@ Instance::Instance()
 		Core::App().calls().currentCallValue(),
 		Core::App().calls().currentGroupCallValue(),
 		_1 || _2
-	) | rpl::start_with_next([=](bool call) {
+	) | rpl::on_next([=](bool call) {
 		if (call) {
 			pauseOnCall(AudioMsgId::Type::Voice);
 			pauseOnCall(AudioMsgId::Type::Song);
@@ -186,9 +230,13 @@ Instance::Instance()
 	}, _lifetime);
 
 	setupShortcuts();
+
+	_listenTracker = std::make_unique<MusicListenTracker>();
 }
 
-Instance::~Instance() = default;
+Instance::~Instance() {
+	_listenTracker->finalize();
+}
 
 AudioMsgId::Type Instance::getActiveType() const {
 	if (const auto data = getData(AudioMsgId::Type::Voice)) {
@@ -228,8 +276,16 @@ void Instance::setCurrent(const AudioMsgId &audioId) {
 		const auto item = (audioId.audio() && audioId.contextId())
 			? audioId.audio()->owner().message(audioId.contextId())
 			: nullptr;
+		data->currentTracks = item
+			? ItemPlaylistTracks(item, data->type)
+			: std::vector<not_null<DocumentData*>>();
+		const auto samePending = (_pendingContextFor.audio() == audioId.audio())
+			&& (_pendingContextFor.contextId() == audioId.contextId());
+		const auto context = samePending
+			? _pendingContext
+			: std::optional<PlaylistContext>();
 		if (item) {
-			setHistory(data, item->history());
+			setHistory(data, item->history(), nullptr, item, context);
 		} else {
 			setHistory(
 				data,
@@ -244,15 +300,33 @@ void Instance::setCurrent(const AudioMsgId &audioId) {
 void Instance::setHistory(
 		not_null<Data*> data,
 		History *history,
-		Main::Session *sessionFallback) {
+		Main::Session *sessionFallback,
+		HistoryItem *item,
+		std::optional<PlaylistContext> context) {
 	if (history) {
 		data->history = history->migrateToOrMe();
-		data->topicRootId = 0;
-		data->monoforumPeerId = 0;
-		data->migrated = data->history->migrateFrom();
+		const auto peer = data->history->peer;
+		const auto sameHistory = item && (item->history() == data->history);
+		data->topicRootId = context
+			? context->topicRootId
+			: (sameHistory && peer->isForum())
+			? item->topicRootId()
+			: MsgId();
+		data->monoforumPeerId = context
+			? context->monoforumPeerId
+			: (!data->topicRootId
+				&& sameHistory
+				&& peer->amMonoforumAdmin())
+			? item->sublistPeerId()
+			: PeerId();
+		data->migrated = (data->topicRootId || data->monoforumPeerId)
+			? nullptr
+			: data->history->migrateFrom();
 		setSession(data, &history->session());
 	} else {
 		data->history = data->migrated = nullptr;
+		data->topicRootId = MsgId();
+		data->monoforumPeerId = PeerId();
 		setSession(data, sessionFallback);
 	}
 }
@@ -267,7 +341,7 @@ void Instance::setSession(not_null<Data*> data, Main::Session *session) {
 	data->session = session;
 	if (session) {
 		session->account().sessionChanges(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			setSession(data, nullptr);
 		}, data->sessionLifetime);
 
@@ -275,7 +349,7 @@ void Instance::setSession(not_null<Data*> data, Main::Session *session) {
 		) | rpl::filter([=](not_null<DocumentData*> document) {
 			// Before refactoring it was called only for audio files.
 			return document->isAudioFile();
-		}) | rpl::start_with_next([=](not_null<DocumentData*> document) {
+		}) | rpl::on_next([=](not_null<DocumentData*> document) {
 			const auto type = AudioMsgId::Type::Song;
 			emitUpdate(type, [&](const AudioMsgId &audioId) {
 				return (audioId.audio() == document);
@@ -284,8 +358,11 @@ void Instance::setSession(not_null<Data*> data, Main::Session *session) {
 
 		session->data().itemRemoved(
 		) | rpl::filter([=](not_null<const HistoryItem*> item) {
-			return (data->current.contextId() == item->fullId());
-		}) | rpl::start_with_next([=] {
+			const auto document = data->current.audio();
+			return (data->current.contextId() == item->fullId())
+				&& (IsRealPlaybackContext(item)
+					|| (document && document->isVideoMessage()));
+		}) | rpl::on_next([=] {
 			stopAndClear(data);
 		}, data->sessionLifetime);
 	} else {
@@ -387,13 +464,15 @@ void Instance::validatePlaylist(not_null<Data*> data) {
 		const auto sharedMediaViewer = (key->topicRootId
 			== SparseIdsMergedSlice::kScheduledTopicId)
 			? SharedScheduledMediaViewer
+			: (key->topicRootId == SparseIdsMergedSlice::kSavedMusicTopicId)
+			? SavedMusicMediaViewer
 			: SharedMediaMergedViewer;
 		sharedMediaViewer(
 			&data->history->session(),
 			SharedMediaMergedKey(*key, data->overview),
 			kIdsLimit,
 			kIdsLimit
-		) | rpl::start_with_next([=](SparseIdsMergedSlice &&update) {
+		) | rpl::on_next([=](SparseIdsMergedSlice &&update) {
 			data->playlistSlice = std::move(update);
 			data->playlistSliceKey = key;
 			refreshOtherPlaylist(data);
@@ -413,7 +492,7 @@ auto Instance::playlistKey(not_null<const Data*> data) const
 		return {};
 	}
 	const auto item = data->history->owner().message(contextId);
-	if (!item || (!item->isRegular() && !item->isScheduled())) {
+	if (!item || !IsRealPlaybackContext(item)) {
 		return {};
 	}
 
@@ -424,6 +503,8 @@ auto Instance::playlistKey(not_null<const Data*> data) const
 		data->history->peer->id,
 		(item->isScheduled()
 			? SparseIdsMergedSlice::kScheduledTopicId
+			: item->isSavedMusicItem()
+			? SparseIdsMergedSlice::kSavedMusicTopicId
 			: data->topicRootId),
 		data->monoforumPeerId,
 		data->migrated ? data->migrated->peer->id : 0,
@@ -448,7 +529,7 @@ void Instance::validateOtherPlaylist(not_null<Data*> data) {
 			SharedMediaMergedKey(*key, data->overview),
 			kIdsLimit,
 			kIdsLimit
-		) | rpl::start_with_next([=](SparseIdsMergedSlice &&update) {
+		) | rpl::on_next([=](SparseIdsMergedSlice &&update) {
 			data->playlistOtherSlice = std::move(update);
 			playlistUpdated(data);
 		}, data->playlistOtherLifetime);
@@ -503,11 +584,47 @@ HistoryItem *Instance::itemByIndex(not_null<Data*> data, int index) {
 	return data->history->owner().message(fullId);
 }
 
+AudioMsgId Instance::trackInItem(
+		not_null<const Data*> data,
+		int delta) const {
+	const auto &tracks = data->currentTracks;
+	const auto playing = data->current.audio();
+	const auto i = ranges::find_if(tracks, [&](
+			not_null<DocumentData*> track) {
+		return (track.get() == playing);
+	});
+	if (i == end(tracks)) {
+		return AudioMsgId();
+	}
+	const auto index = int(i - begin(tracks))
+		+ ((order(data) == OrderMode::Reverse) ? -delta : delta);
+	return (index >= 0 && index < int(tracks.size()))
+		? AudioMsgId(tracks[index], data->current.contextId())
+		: AudioMsgId();
+}
+
+bool Instance::moveInItem(not_null<Data*> data, int delta, bool autonext) {
+	const auto audioId = trackInItem(data, delta);
+	if (!audioId) {
+		return false;
+	}
+	if (autonext) {
+		_switchToNext.fire({ data->current, audioId.contextId() });
+	}
+	play(audioId, PlaylistContext{
+		data->topicRootId,
+		data->monoforumPeerId,
+	});
+	return true;
+}
+
 bool Instance::moveInPlaylist(
 		not_null<Data*> data,
 		int delta,
 		bool autonext) {
-	if (!data->playlistIndex) {
+	if (moveInItem(data, delta, autonext)) {
+		return true;
+	} else if (!data->playlistIndex) {
 		return false;
 	}
 	const auto jumpByItem = [&](not_null<HistoryItem*> item) {
@@ -516,6 +633,11 @@ bool Instance::moveInPlaylist(
 				return false;
 			}
 			if (const auto document = media->document()) {
+				if (document->isVideoMessage()
+					&& !document->supportsStreaming()
+					&& !document->createMediaView()->canBePlayed()) {
+					return false;
+				}
 				if (autonext) {
 					_switchToNext.fire({
 						data->current,
@@ -525,7 +647,12 @@ bool Instance::moveInPlaylist(
 				if (document->isAudioFile()
 					|| document->isVoiceMessage()
 					|| document->isVideoMessage()) {
-					play(AudioMsgId(document, item->fullId()));
+					play(
+						AudioMsgId(document, item->fullId()),
+						PlaylistContext{
+							data->topicRootId,
+							data->monoforumPeerId,
+						});
 				}
 				return true;
 			}
@@ -694,7 +821,9 @@ bool Instance::previousAvailable(AudioMsgId::Type type) const {
 	const auto data = getData(type);
 	Assert(data != nullptr);
 
-	if (!data->playlistIndex || !data->playlistSlice) {
+	if (trackInItem(data, -1)) {
+		return true;
+	} else if (!data->playlistIndex || !data->playlistSlice) {
 		return false;
 	} else if (repeat(data) == RepeatMode::All) {
 		return true;
@@ -711,7 +840,9 @@ bool Instance::nextAvailable(AudioMsgId::Type type) const {
 	const auto data = getData(type);
 	Assert(data != nullptr);
 
-	if (!data->playlistIndex || !data->playlistSlice) {
+	if (trackInItem(data, 1)) {
+		return true;
+	} else if (!data->playlistIndex || !data->playlistSlice) {
 		return false;
 	} else if (repeat(data) == RepeatMode::All) {
 		return true;
@@ -771,7 +902,12 @@ not_null<Instance*> instance() {
 	return SingleInstance;
 }
 
+Instance *maybeInstance() {
+	return SingleInstance;
+}
+
 void Instance::play(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		if (!data->streamed || IsStopped(getState(type).state)) {
 			play(data->current);
@@ -782,14 +918,36 @@ void Instance::play(AudioMsgId::Type type) {
 			emitUpdate(type);
 		}
 		data->resumeOnCallEnd = false;
+		data->resumeOnVoiceEnd = false;
 	}
 }
 
-void Instance::play(const AudioMsgId &audioId) {
+void Instance::play(
+		const AudioMsgId &audioId,
+		std::optional<PlaylistContext> context) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	const auto document = audioId.audio();
 	if (!document) {
 		return;
 	}
+	if (const auto item = document->owner().message(audioId.contextId())
+		; item && item->history()->peer->isSecretChat()) {
+		const auto guard = base::make_weak(&_secretPlayGuard);
+		const auto requested = [=] {
+			return guard && maybeInstance() == this;
+		};
+		const auto resume = [=] {
+			const auto media = item->media();
+			if (media && media->document() == document) {
+				play(audioId, context);
+			}
+		};
+		if (!SecretChats::OpenTimedMedia(item, resume, requested)) {
+			return;
+		}
+	}
+	_pendingContext = context;
+	_pendingContextFor = audioId;
 	if (document->isAudioFile()
 		|| document->isVoiceMessage()
 		|| document->isVideoMessage()) {
@@ -799,21 +957,27 @@ void Instance::play(const AudioMsgId &audioId) {
 		if (!shared) {
 			return;
 		}
+		if (audioId.type() == AudioMsgId::Type::Voice) {
+			pauseSongForVoice();
+		}
 		playStreamed(audioId, std::move(shared));
 	}
-	if (document->isVoiceMessage() || document->isVideoMessage()) {
+	if (document->isVoiceMessage()
+		|| (document->isVideoMessage() && !IsViewOnceRound(audioId))) {
 		document->owner().markMediaRead(document);
 	}
 	_playerStartedPlay.fire_copy({audioId.type()});
 }
 
-void Instance::playPause(const AudioMsgId &audioId) {
+void Instance::playPause(
+		const AudioMsgId &audioId,
+		std::optional<PlaylistContext> context) {
 	const auto now = current(audioId.type());
 	if (now.audio() == audioId.audio()
 		&& now.contextId() == audioId.contextId()) {
 		playPause(audioId.type());
 	} else {
-		play(audioId);
+		play(audioId, context);
 	}
 }
 
@@ -832,7 +996,7 @@ void Instance::playStreamed(
 	data->streamed->instance.lockPlayer();
 
 	data->streamed->instance.player().updates(
-	) | rpl::start_with_next_error([=](Streaming::Update &&update) {
+	) | rpl::on_next_error([=](Streaming::Update &&update) {
 		handleStreamingUpdate(data, std::move(update));
 	}, [=](Streaming::Error &&error) {
 		handleStreamingError(data, std::move(error));
@@ -851,9 +1015,7 @@ Streaming::PlaybackOptions Instance::streamingOptions(
 	result.mode = (document && document->isVideoMessage())
 		? Streaming::Mode::Both
 		: Streaming::Mode::Audio;
-	result.speed = audioId.changeablePlaybackSpeed()
-		? Core::App().settings().voicePlaybackSpeed()
-		: 1.;
+	result.speed = LookupPlaybackSpeed(audioId);
 	result.audioId = audioId;
 	if (position >= 0) {
 		result.position = position;
@@ -868,6 +1030,7 @@ Streaming::PlaybackOptions Instance::streamingOptions(
 }
 
 void Instance::pause(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		if (data->streamed) {
 			if (data->streamed->instance.active()) {
@@ -879,12 +1042,20 @@ void Instance::pause(AudioMsgId::Type type) {
 }
 
 void Instance::stop(AudioMsgId::Type type, bool asFinished) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		if (data->streamed) {
 			clearStreamed(data);
 		}
+		if (type == AudioMsgId::Type::Song) {
+			_listenTracker->finalize();
+		}
 		data->resumeOnCallEnd = false;
+		data->resumeOnVoiceEnd = false;
 		_playerStopped.fire_copy({type});
+		if (type == AudioMsgId::Type::Voice) {
+			resumeSongAfterVoice();
+		}
 	}
 	if (asFinished) {
 		_tracksFinished.fire_copy(type);
@@ -892,9 +1063,44 @@ void Instance::stop(AudioMsgId::Type type, bool asFinished) {
 }
 
 void Instance::stopAndClear(not_null<Data*> data) {
+	getData(AudioMsgId::Type::Song)->resumeOnVoiceEnd = false;
 	stop(data->type);
 	*data = Data(data->type, data->overview);
 	_tracksFinished.fire_copy(data->type);
+}
+
+bool Instance::usesDocument(not_null<const DocumentData*> document) const {
+	for (const auto type : {
+			AudioMsgId::Type::Song,
+			AudioMsgId::Type::Voice }) {
+		const auto data = getData(type);
+		if (data->current.audio() == document.get()
+			|| data->seeking.audio() == document.get()
+			|| (data->streamed
+				&& data->streamed->id.audio() == document.get())) {
+			return true;
+		}
+		for (const auto &track : data->currentTracks) {
+			if (track.get() == document.get()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void Instance::stopForDocument(not_null<DocumentData*> document) {
+	for (const auto type : {
+			AudioMsgId::Type::Song,
+			AudioMsgId::Type::Voice }) {
+		const auto data = getData(type);
+		if (data->current.audio() == document.get()
+			|| data->seeking.audio() == document.get()
+			|| (data->streamed
+				&& data->streamed->id.audio() == document.get())) {
+			stopAndClear(data);
+		}
+	}
 }
 
 void Instance::validateShuffleData(not_null<Data*> data) {
@@ -908,14 +1114,20 @@ void Instance::validateShuffleData(not_null<Data*> data) {
 	const auto key = playlistKey(data);
 	const auto scheduled = key
 		&& (key->topicRootId == SparseIdsMergedSlice::kScheduledTopicId);
+	const auto savedMusic = key
+		&& (key->topicRootId == SparseIdsMergedSlice::kSavedMusicTopicId);
 	if (raw->history != data->history
 		|| raw->topicRootId != data->topicRootId
 		|| raw->monoforumPeerId != data->monoforumPeerId
 		|| raw->migrated != data->migrated
-		|| raw->scheduled != scheduled) {
+		|| raw->scheduled != scheduled
+		|| raw->savedMusic != savedMusic) {
 		raw->history = data->history;
+		raw->topicRootId = data->topicRootId;
+		raw->monoforumPeerId = data->monoforumPeerId;
 		raw->migrated = data->migrated;
 		raw->scheduled = scheduled;
+		raw->savedMusic = savedMusic;
 		raw->nextSliceLifetime.destroy();
 		raw->allLoaded = false;
 		raw->playlist.clear();
@@ -962,7 +1174,10 @@ void Instance::validateShuffleData(not_null<Data*> data) {
 	const auto last = raw->playlist.empty()
 		? MsgId(ServerMaxMsgId - 1)
 		: raw->playlist.back();
-	SharedMediaMergedViewer(
+	const auto sharedMediaViewer = raw->savedMusic
+		? SavedMusicMediaViewer
+		: SharedMediaMergedViewer;
+	sharedMediaViewer(
 		&raw->history->session(),
 		SharedMediaMergedKey(
 			SliceKey(
@@ -974,7 +1189,7 @@ void Instance::validateShuffleData(not_null<Data*> data) {
 			data->overview),
 		kIdsLimit,
 		kIdsLimit
-	) | rpl::start_with_next([=](SparseIdsMergedSlice &&update) {
+	) | rpl::on_next([=](SparseIdsMergedSlice &&update) {
 		raw->nextSliceLifetime.destroy();
 
 		const auto size = update.size();
@@ -1014,7 +1229,7 @@ void Instance::setupShuffleData(not_null<Data*> data) {
 			: MsgId(0);
 	}) | rpl::filter(
 		rpl::mappers::_1 != MsgId(0)
-	) | rpl::start_with_next([=](MsgId id) {
+	) | rpl::on_next([=](MsgId id) {
 		const auto i = ranges::find(raw->playlist, id);
 		if (i != end(raw->playlist)) {
 			raw->playlist.erase(i);
@@ -1035,6 +1250,7 @@ void Instance::setupShuffleData(not_null<Data*> data) {
 }
 
 void Instance::playPause(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		if (!data->streamed) {
 			play(data->current);
@@ -1050,10 +1266,12 @@ void Instance::playPause(AudioMsgId::Type type) {
 			emitUpdate(type);
 		}
 		data->resumeOnCallEnd = false;
+		data->resumeOnVoiceEnd = false;
 	}
 }
 
 void Instance::pauseOnCall(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	const auto state = getState(type);
 	if (!state.id
 		|| IsStopped(state.state)
@@ -1076,7 +1294,35 @@ void Instance::resumeOnCall(AudioMsgId::Type type) {
 	}
 }
 
+void Instance::pauseSongForVoice() {
+	const auto state = getState(AudioMsgId::Type::Song);
+	if (!state.id
+		|| IsStopped(state.state)
+		|| IsPaused(state.state)
+		|| state.state == State::Pausing) {
+		return;
+	}
+	pause(AudioMsgId::Type::Song);
+	if (const auto data = getData(AudioMsgId::Type::Song)) {
+		data->resumeOnVoiceEnd = true;
+	}
+}
+
+void Instance::resumeSongAfterVoice(bool force) {
+	const auto data = getData(AudioMsgId::Type::Song);
+	if (!data->resumeOnVoiceEnd && !force) {
+		return;
+	}
+	data->resumeOnVoiceEnd = false;
+	if (Core::App().calls().currentCall()
+		|| Core::App().calls().currentGroupCall()) {
+		return;
+	}
+	play(AudioMsgId::Type::Song);
+}
+
 bool Instance::next(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		return moveInPlaylist(data, 1, false);
 	}
@@ -1084,6 +1330,7 @@ bool Instance::next(AudioMsgId::Type type) {
 }
 
 bool Instance::previous(AudioMsgId::Type type) {
+	invalidate_weak_ptrs(&_secretPlayGuard);
 	if (const auto data = getData(type)) {
 		return moveInPlaylist(data, -1, false);
 	}
@@ -1120,20 +1367,60 @@ void Instance::startSeeking(AudioMsgId::Type type) {
 	_seekingChanges.fire({ .seeking = Seeking::Start, .type = type });
 }
 
-void Instance::finishSeeking(AudioMsgId::Type type, float64 progress) {
+crl::time Instance::streamedDuration(not_null<Streamed*> streamed) const {
+	const auto known = [](crl::time duration) {
+		return ((duration > 0)
+			&& (duration != kTimeUnknown)
+			&& (duration != kDurationUnavailable))
+			? duration
+			: crl::time(0);
+	};
+	const auto &info = streamed->instance.info();
+	const auto streams = std::max(
+		known(info.audio.state.duration),
+		known(info.video.state.duration));
+	if (streams > 0) {
+		return streams;
+	}
+	// Information is reset while a seek is being applied.
+	const auto document = streamed->id.audio();
+	return document ? known(document->duration()) : crl::time(0);
+}
+
+void Instance::seekStreamed(
+		not_null<Data*> data,
+		float64 progress,
+		bool keepPaused,
+		std::optional<crl::time> position) {
+	const auto streamed = data->streamed.get();
+	if (!streamed) {
+		return;
+	}
+	const auto duration = streamedDuration(streamed);
+	if (duration <= 0) {
+		return;
+	}
+	const auto target = position.value_or(crl::time(base::SafeRound(
+		std::clamp(progress, 0., 1.) * duration)));
+	streamed->instance.play(streamingOptions(streamed->id, target));
+	if (keepPaused && streamed->instance.active()) {
+		streamed->instance.pause();
+	}
+	emitUpdate(data->type);
+}
+
+void Instance::updateSeeking(AudioMsgId::Type type, float64 progress) {
 	if (const auto data = getData(type)) {
-		if (const auto streamed = data->streamed.get()) {
-			const auto &info = streamed->instance.info();
-			const auto duration = info.audio.state.duration;
-			if (duration != kTimeUnknown) {
-				const auto position = crl::time(base::SafeRound(
-					std::clamp(progress, 0., 1.) * duration));
-				streamed->instance.play(streamingOptions(
-					streamed->id,
-					position));
-				emitUpdate(type);
-			}
-		}
+		seekStreamed(data, progress, true);
+	}
+}
+
+void Instance::finishSeeking(
+		AudioMsgId::Type type,
+		float64 progress,
+		std::optional<crl::time> position) {
+	if (const auto data = getData(type)) {
+		seekStreamed(data, progress, false, position);
 	}
 	cancelSeeking(type);
 	_seekingChanges.fire({ .seeking = Seeking::Finish, .type = type });
@@ -1147,14 +1434,24 @@ void Instance::cancelSeeking(AudioMsgId::Type type) {
 	_seekingChanges.fire({ .seeking = Seeking::Cancel, .type = type });
 }
 
-void Instance::updateVoicePlaybackSpeed() {
+void Instance::updatePlaybackSpeed() {
 	if (const auto data = getData(getActiveType())) {
 		if (!data->current.changeablePlaybackSpeed()) {
 			return;
 		}
 		if (const auto streamed = data->streamed.get()) {
-			streamed->instance.setSpeed(
-				Core::App().settings().voicePlaybackSpeed());
+			streamed->instance.setSpeed(LookupPlaybackSpeed(data->current));
+		}
+	}
+}
+
+void Instance::setPlaybackSpeed(float64 speed) {
+	if (const auto data = getData(getActiveType())) {
+		if (!data->current.changeablePlaybackSpeed()) {
+			return;
+		}
+		if (const auto streamed = data->streamed.get()) {
+			streamed->instance.setSpeed(speed);
 		}
 	}
 }
@@ -1198,20 +1495,37 @@ TrackState Instance::getState(AudioMsgId::Type type) const {
 	return TrackState();
 }
 
-Streaming::Instance *Instance::roundVideoStreamed(HistoryItem *item) const {
-	if (!item) {
-		return nullptr;
-	} else if (const auto data = getData(AudioMsgId::Type::Voice)) {
+bool Instance::isPlaying(AudioMsgId::Type type) const {
+	if (const auto data = getData(type)) {
 		if (const auto streamed = data->streamed.get()) {
-			if (streamed->id.contextId() == item->fullId()) {
-				const auto player = &streamed->instance.player();
-				if (player->ready() && !player->videoSize().isEmpty()) {
-					return &streamed->instance;
-				}
-			}
+			const auto &player = streamed->instance.player();
+			return player.playing() && !player.buffering();
 		}
 	}
-	return nullptr;
+	return false;
+}
+
+bool Instance::roundVideoActive(not_null<HistoryItem*> item) const {
+	const auto &streamed = _voiceData.streamed;
+	return streamed
+		&& !streamed->clearing
+		&& !streamed->videoSize.isEmpty()
+		&& streamed->id.contextId() == item->fullId()
+		&& (&streamed->id.audio()->session() == &item->history()->session());
+}
+
+Streaming::Instance *Instance::roundVideoStreamed(HistoryItem *item) const {
+	if (!item || !roundVideoActive(item)) {
+		return nullptr;
+	}
+	const auto instance = &_voiceData.streamed->instance;
+	return (instance->ready() && !instance->player().videoSize().isEmpty())
+		? instance
+		: nullptr;
+}
+
+rpl::producer<float64> Instance::roundVideoProgress() const {
+	return _roundVideoProgress.events();
 }
 
 Streaming::Instance *Instance::roundVideoPreview(
@@ -1250,6 +1564,19 @@ void Instance::emitUpdate(AudioMsgId::Type type, CheckCallback check) {
 			}
 		}
 		updatePowerSaveBlocker(data, state);
+		const auto activelyPlayingRound = (type == AudioMsgId::Type::Voice)
+			&& !IsPausedOrPausing(state.state)
+			&& !IsStoppedOrStopping(state.state)
+			&& data->current.audio()
+			&& data->current.audio()->isVideoMessage();
+		if (_roundPlaying != activelyPlayingRound) {
+			_roundPlaying = activelyPlayingRound;
+			requestRoundVideoRepaint();
+			Core::App().floatPlayerToggleGifsPaused(activelyPlayingRound);
+		}
+		if (type == AudioMsgId::Type::Song) {
+			_listenTracker->update(state);
+		}
 
 		auto finished = false;
 		_updatedNotifier.fire_copy({state});
@@ -1265,13 +1592,16 @@ void Instance::emitUpdate(AudioMsgId::Type type, CheckCallback check) {
 		data->isPlaying = !IsStopped(state.state);
 		if (finished) {
 			_tracksFinished.fire_copy(type);
+			if (type == AudioMsgId::Type::Voice) {
+				resumeSongAfterVoice();
+			}
 		}
 	}
 }
 
 void Instance::setupShortcuts() {
 	Shortcuts::Requests(
-	) | rpl::start_with_next([=](not_null<Shortcuts::Request*> request) {
+	) | rpl::on_next([=](not_null<Shortcuts::Request*> request) {
 		using Command = Shortcuts::Command;
 		request->check(Command::MediaPlay) && request->handle([=] {
 			playPause();
@@ -1301,10 +1631,11 @@ void Instance::setupShortcuts() {
 }
 
 void Instance::stopAndClose() {
+	_listenTracker->finalize();
 	_closePlayerRequests.fire({});
 
-	stop(AudioMsgId::Type::Voice);
 	stop(AudioMsgId::Type::Song);
+	stop(AudioMsgId::Type::Voice);
 
 	Shortcuts::ToggleMediaShortcuts(false);
 }
@@ -1316,25 +1647,40 @@ void Instance::handleStreamingUpdate(
 
 	v::match(update.data, [&](const Information &update) {
 		if (!update.video.size.isEmpty()) {
+			const auto once = IsViewOnceRound(data->streamed->id);
 			data->streamed->progress.setValueChangedCallback([=](
-					float64,
+					float64 value,
 					float64) {
-				requestRoundVideoRepaint();
+				if (once) {
+					requestRoundVideoRepaint();
+				} else {
+					_roundVideoProgress.fire_copy(std::min(value, 1.));
+				}
 			});
-			_roundPlaying = true;
-			Core::App().floatPlayerToggleGifsPaused(true);
-			requestRoundVideoResize();
+			// Applying a seek restarts the player without a size change.
+			if (data->streamed->videoSize != update.video.size) {
+				data->streamed->videoSize = update.video.size;
+				requestRoundVideoResize();
+			} else {
+				requestRoundVideoRepaint();
+			}
 		}
 		emitUpdate(data->type);
 	}, [&](PreloadedVideo) {
 		//emitUpdate(data->type, [](AudioMsgId) { return true; });
 	}, [&](UpdateVideo) {
+		requestRoundVideoRepaint();
+		if (IsViewOnceRound(data->streamed->id)) {
+			const auto document = data->streamed->id.audio();
+			document->owner().markMediaRead(document);
+		}
 		emitUpdate(data->type);
 	}, [&](PreloadedAudio) {
 		//emitUpdate(data->type, [](AudioMsgId) { return true; });
 	}, [&](UpdateAudio) {
 		emitUpdate(data->type);
-	}, [](WaitingForData) {
+	}, [&](WaitingForData) {
+		emitUpdate(data->type);
 	}, [](SpeedEstimate) {
 	}, [](MutedByOther) {
 	}, [&](Finished) {
@@ -1373,7 +1719,8 @@ void Instance::handleStreamingError(
 
 	const auto document = data->streamed->id.audio();
 	const auto contextId = data->streamed->id.contextId();
-	if (error == Streaming::Error::NotStreamable) {
+	if (error == Streaming::Error::NotStreamable
+		&& !document->isVideoMessage()) {
 		DocumentSaveClickHandler::SaveAndTrack(
 			contextId,
 			document);
@@ -1383,9 +1730,14 @@ void Instance::handleStreamingError(
 			document,
 			DocumentSaveClickHandler::Mode::ToFile);
 	}
+	const auto resumeSong = (data->type == AudioMsgId::Type::Voice)
+		&& getData(AudioMsgId::Type::Song)->resumeOnVoiceEnd;
 	emitUpdate(data->type);
 	if (data->streamed && data->streamed->instance.player().failed()) {
 		clearStreamed(data);
+	}
+	if (resumeSong && !data->streamed) {
+		resumeSongAfterVoice(true);
 	}
 }
 

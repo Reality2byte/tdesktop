@@ -12,14 +12,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "base/platform/linux/base_linux_xdp_utilities.h"
 #include "core/sandbox.h"
 #include "core/application.h"
-#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
-#include "core/core_settings.h"
-#endif
+#include "main/main_domain.h"
 #include "base/random.h"
+#include "base/qt_connection.h"
 
 #include <QtCore/QAbstractEventDispatcher>
 
 #include <gio/gio.hpp>
+#include <logind/logind.hpp>
 #include <xdpinhibit/xdpinhibit.hpp>
 
 #ifdef __GLIBC__
@@ -103,20 +103,6 @@ Application::Application()
 		});
 	});
 	actionMap.add_action(quitAction);
-
-	const auto notificationIdVariantType = GLib::VariantType::new_("a{sv}");
-
-	auto notificationActivateAction = Gio::SimpleAction::new_(
-		"notification-activate",
-		notificationIdVariantType);
-
-	actionMap.add_action(notificationActivateAction);
-
-	auto notificationMarkAsReadAction = Gio::SimpleAction::new_(
-		"notification-mark-as-read",
-		notificationIdVariantType);
-
-	actionMap.add_action(notificationMarkAsReadAction);
 }
 
 gi::ref_ptr<Application> MakeApplication() {
@@ -140,28 +126,22 @@ private:
 		return _inhibitProxy;
 	}
 
+	void initSystemSleep();
 	void initInhibit();
 
 	const gi::ref_ptr<Application> _application;
 	XdpInhibit::InhibitProxy _inhibitProxy;
-#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
-	base::Platform::XDP::SettingWatcher _darkModeWatcher;
-#endif // Qt < 6.5.0
+	Logind::ManagerProxy _logindProxy;
+#ifdef __GLIBC__
+	base::qt_connection _memoryTrim;
+	crl::time _memoryTrimmed = 0;
+#endif // __GLIBC__
+	rpl::lifetime _lifetime;
+
 };
 
 LinuxIntegration::LinuxIntegration()
-: _application(MakeApplication())
-#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
-, _darkModeWatcher(
-	"org.freedesktop.appearance",
-	"color-scheme",
-	[](GLib::Variant value) {
-		Core::Sandbox::Instance().customEnterFromEventLoop([&] {
-			Core::App().settings().setSystemDarkMode(value.get_uint32() == 1);
-		});
-})
-#endif // Qt < 6.5.0
-{
+: _application(MakeApplication()) {
 	LOG(("Icon theme: %1").arg(QIcon::themeName()));
 	LOG(("Fallback icon theme: %1").arg(QIcon::fallbackThemeName()));
 
@@ -172,15 +152,37 @@ LinuxIntegration::LinuxIntegration()
 	}
 
 #ifdef __GLIBC__
-	mallopt(M_ARENA_MAX, 1);
-	QObject::connect(
+	_memoryTrim = QObject::connect(
 		QCoreApplication::eventDispatcher(),
 		&QAbstractEventDispatcher::aboutToBlock,
-		[] { malloc_trim(0); });
+		[=] {
+			if (crl::now() - _memoryTrimmed >= 10000) {
+				malloc_trim(0);
+				_memoryTrimmed = crl::now();
+			}
+		});
 #endif // __GLIBC__
 }
 
 void LinuxIntegration::init() {
+	initSystemSleep();
+
+	Core::App().domain().activeChanges(
+	) | rpl::take(1) | rpl::on_next([=] {
+		const auto weak = base::make_weak(this);
+		auto monitor = Gio::NetworkMonitor::get_default();
+		const auto id = monitor.signal_network_changed().connect([=](
+				Gio::NetworkMonitor,
+				gboolean) {
+			crl::on_main(weak, [=] {
+				requestConnectionCheck();
+			});
+		});
+		_lifetime.add([=]() mutable {
+			monitor.disconnect(id);
+		});
+	}, _lifetime);
+
 	XdpInhibit::InhibitProxy::new_for_bus(
 		Gio::BusType::SESSION_,
 		Gio::DBusProxyFlags::NONE_,
@@ -192,6 +194,47 @@ void LinuxIntegration::init() {
 				nullptr);
 
 			initInhibit();
+		}));
+}
+
+void LinuxIntegration::initSystemSleep() {
+	const auto info = Logind::Manager::interface_info();
+	const auto annotations = gi::wrap_to<gi::Collection<
+		gi::ZTSpan,
+		GDBusAnnotationInfo*,
+		gi::transfer_none_t>>(
+			info.gobj_()->annotations,
+			gi::transfer_none);
+	const auto service = Gio::DBusAnnotationInfo::lookup(
+		annotations,
+		"org.telegram.DBus.Service");
+	const auto objectPath = Gio::DBusAnnotationInfo::lookup(
+		annotations,
+		"org.telegram.DBus.ObjectPath");
+	if (!service || !objectPath) {
+		return;
+	}
+
+	Logind::ManagerProxy::new_for_bus(
+		Gio::BusType::SYSTEM_,
+		Gio::DBusProxyFlags::DO_NOT_AUTO_START_
+			| Gio::DBusProxyFlags::DO_NOT_LOAD_PROPERTIES_,
+		service,
+		objectPath,
+		crl::guard(this, [=](GObject::Object, Gio::AsyncResult res) {
+			_logindProxy = Logind::ManagerProxy::new_for_bus_finish(
+				res,
+				nullptr);
+			if (!_logindProxy) {
+				return;
+			}
+			Logind::Manager(_logindProxy).signal_prepare_for_sleep().connect(
+				crl::guard(this, [=](Logind::Manager, gboolean start) {
+					Core::App().notifySystemSleep();
+					if (!start) {
+						requestConnectionCheck();
+					}
+				}));
 		}));
 }
 

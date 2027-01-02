@@ -8,10 +8,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/channel_statistics/boosts/giveaway/boost_badge.h"
 
 #include "ui/effects/radial_animation.h"
+#include "ui/widgets/labels.h"
 #include "ui/painter.h"
 #include "ui/rect.h"
 #include "ui/rp_widget.h"
-#include "ui/widgets/labels.h"
+
 #include "styles/style_giveaway.h"
 #include "styles/style_statistics.h"
 #include "styles/style_widgets.h"
@@ -32,7 +33,7 @@ not_null<Ui::RpWidget*> InfiniteRadialAnimationWidget(
 		, _st(st ? st : &st::startGiveawayButtonLoading)
 		, _animation([=] { update(); }, *_st) {
 			resize(size, size);
-			shownValue() | rpl::start_with_next([=](bool v) {
+			shownValue() | rpl::on_next([=](bool v) {
 				return v
 					? _animation.start()
 					: _animation.stop(anim::type::instant);
@@ -61,7 +62,7 @@ void AddChildToWidgetCenter(
 		not_null<Ui::RpWidget*> parent,
 		not_null<Ui::RpWidget*> child) {
 	parent->sizeValue(
-	) | rpl::start_with_next([=](const QSize &s) {
+	) | rpl::on_next([=](const QSize &s) {
 		const auto size = child->size();
 		child->moveToLeft(
 			(s.width() - size.width()) / 2,
@@ -92,7 +93,7 @@ QImage CreateBadge(
 	result.fill(Qt::transparent);
 	result.setDevicePixelRatio(style::DevicePixelRatio());
 	{
-		auto p = Painter(&result);
+		auto p = QPainter(&result);
 
 		p.setPen(Qt::NoPen);
 		p.setBrush(bg);
@@ -135,18 +136,18 @@ void AddLabelWithBadgeToButton(
 		st::startGiveawayButtonLabelSimple);
 	std::move(
 		text
-	) | rpl::start_with_next([=](const QString &s) {
+	) | rpl::on_next([=](const QString &s) {
 		label->setText(s);
 	}, label->lifetime());
 	const auto count = Ui::CreateChild<Ui::RpWidget>(parent.get());
 	count->paintRequest(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		auto p = QPainter(count);
 		p.drawImage(0, 0, state->badge);
 	}, count->lifetime());
 	std::move(
 		number
-	) | rpl::start_with_next([=](int c) {
+	) | rpl::on_next([=](int c) {
 		state->badge = Info::Statistics::CreateBadge(
 			st::startGiveawayButtonTextStyle,
 			QString::number(c),
@@ -163,7 +164,7 @@ void AddLabelWithBadgeToButton(
 
 	std::move(
 		shown
-	) | rpl::start_with_next([=](bool shown) {
+	) | rpl::on_next([=](bool shown) {
 		count->setVisible(shown);
 		label->setVisible(shown);
 	}, count->lifetime());
@@ -172,7 +173,7 @@ void AddLabelWithBadgeToButton(
 		parent->sizeValue(),
 		label->sizeValue(),
 		count->sizeValue()
-	) | rpl::start_with_next([=](
+	) | rpl::on_next([=](
 			const QSize &s,
 			const QSize &s1,
 			const QSize &s2) {

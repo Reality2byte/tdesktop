@@ -18,12 +18,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "info/info_controller.h"
 #include "info/info_memento.h"
 #include "main/main_session.h"
-#include "lang/lang_keys.h"
 #include "ui/widgets/box_content_divider.h"
 #include "ui/widgets/buttons.h"
 #include "ui/wrap/slide_wrap.h"
 #include "ui/wrap/vertical_layout.h"
 #include "ui/ui_utility.h"
+
 #include "styles/style_info.h"
 
 namespace Info::Saved {
@@ -61,7 +61,7 @@ SublistsWidget::SublistsWidget(
 	_list->showSavedSublists();
 	_list->setNarrowRatio(0.);
 
-	_list->chosenRow() | rpl::start_with_next([=](Dialogs::ChosenRow row) {
+	_list->chosenRow() | rpl::on_next([=](Dialogs::ChosenRow row) {
 		if (const auto sublist = row.key.sublist()) {
 			using namespace Window;
 			using namespace HistoryView;
@@ -77,7 +77,7 @@ SublistsWidget::SublistsWidget(
 	}, _list->lifetime());
 
 	const auto saved = &controller->session().data().savedMessages();
-	_list->heightValue() | rpl::start_with_next([=] {
+	_list->heightValue() | rpl::on_next([=] {
 		if (!saved->supported()) {
 			crl::on_main(controller, [=] {
 				controller->showSection(
@@ -113,7 +113,7 @@ void SublistsWidget::setupOtherTypes() {
 			controller(),
 			peer,
 			MsgId(), // topicRootId
-			PeerId(), // monoforumPeerId
+			nullptr, // sublist
 			nullptr, // migrated
 			buttonType,
 			tracker);
@@ -128,6 +128,7 @@ void SublistsWidget::setupOtherTypes() {
 	addMediaButton(Type::File, st::infoIconMediaFile);
 	addMediaButton(Type::MusicFile, st::infoIconMediaAudio);
 	addMediaButton(Type::Link, st::infoIconMediaLink);
+	addMediaButton(Type::Poll, st::infoIconMediaPoll);
 	addMediaButton(Type::RoundVoiceFile, st::infoIconMediaVoice);
 	addMediaButton(Type::GIF, st::infoIconMediaGif);
 

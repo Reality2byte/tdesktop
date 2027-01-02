@@ -9,6 +9,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "ui/rp_widget.h"
 
+class QPainter;
+
 namespace Ui {
 class BoxContent;
 } // namespace Ui;
@@ -26,8 +28,8 @@ public:
 	};
 	struct Context {
 		struct {
-			QPointer<Ui::BoxContent> box;
-			QPointer<ColorEditor> editor;
+			base::weak_qptr<Ui::BoxContent> box;
+			base::weak_qptr<ColorEditor> editor;
 		} colorEditor;
 		QString name;
 		QString possibleCopyOf;
@@ -118,7 +120,7 @@ private:
 	Row *findRow(const QString &name);
 	int findRowIndex(const Row *row);
 	void updateRow(const Row &row);
-	void paintRow(Painter &p, int index, const Row &row);
+	void paintRow(QPainter &p, int index, const Row &row);
 
 	void updateSelected(QPoint localPosition);
 	void setSelected(int selected);

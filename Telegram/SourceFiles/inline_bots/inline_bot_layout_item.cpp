@@ -8,17 +8,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "inline_bots/inline_bot_layout_item.h"
 
 #include "base/never_freed_pointer.h"
-#include "data/data_photo.h"
-#include "data/data_document.h"
-#include "data/data_peer.h"
-#include "data/data_file_origin.h"
-#include "data/data_document_media.h"
 #include "core/click_handler_types.h"
-#include "inline_bots/inline_bot_result.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_file_origin.h"
+#include "data/data_peer.h"
+#include "data/data_photo.h"
 #include "inline_bots/inline_bot_layout_internal.h"
+#include "inline_bots/inline_bot_result.h"
 #include "storage/localstorage.h"
-#include "mainwidget.h"
-#include "ui/image/image.h"
 #include "ui/empty_userpic.h"
 
 namespace InlineBots {
@@ -93,8 +91,43 @@ void ItemBase::layoutChanged() {
 std::unique_ptr<ItemBase> ItemBase::createLayout(
 		not_null<Context*> context,
 		std::shared_ptr<Result> result,
-		bool forceThumb) {
+		bool forceThumb,
+		std::optional<bool> gallery) {
 	using Type = Result::Type;
+
+	if (gallery.has_value()) {
+		if (!*gallery) {
+			// Force list mode: render gallery types as Article.
+			switch (result->_type) {
+			case Type::Photo:
+			case Type::Sticker:
+			case Type::Gif:
+				return std::make_unique<internal::Article>(
+					context,
+					std::move(result),
+					forceThumb);
+			default:
+				break;
+			}
+		} else {
+			// Force gallery mode: render list types as Thumbnail.
+			switch (result->_type) {
+			case Type::Article:
+			case Type::Geo:
+			case Type::Venue:
+			case Type::Video:
+			case Type::Audio:
+			case Type::File:
+			case Type::Contact:
+			case Type::Game:
+				return std::make_unique<internal::Thumbnail>(
+					context,
+					std::move(result));
+			default:
+				break;
+			}
+		}
+	}
 
 	switch (result->_type) {
 	case Type::Photo:
@@ -117,6 +150,14 @@ std::unique_ptr<ItemBase> ItemBase::createLayout(
 			context,
 			std::move(result),
 			forceThumb);
+	case Type::Widget: {
+		// The list-wide hint misses thumbnails first seen on later pages.
+		const auto withThumb = forceThumb || result->hasThumbDisplay();
+		return std::make_unique<internal::Article>(
+			context,
+			std::move(result),
+			withThumb);
+	}
 	case Type::Game:
 		return std::make_unique<internal::Game>(context, std::move(result));
 	case Type::Contact:
@@ -201,7 +242,7 @@ ClickHandlerPtr ItemBase::getResultPreviewHandler() const {
 			_result->_content_url,
 			false);
 	} else if (const auto document = _result->_document
-		; document && document->createMediaView()->canBePlayed(nullptr)) {
+		; document && document->createMediaView()->canBePlayed()) {
 		return std::make_shared<OpenFileClickHandler>();
 	} else if (_result->_photo) {
 		return std::make_shared<OpenFileClickHandler>();

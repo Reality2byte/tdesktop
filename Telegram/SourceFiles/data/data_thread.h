@@ -8,8 +8,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/flags.h"
-#include "dialogs/dialogs_entry.h"
 #include "dialogs/ui/dialogs_message_view.h"
+#include "dialogs/dialogs_entry.h"
 #include "ui/text/text.h"
 
 #include <deque>
@@ -43,11 +43,12 @@ class PeerNotifySettings;
 enum class ItemNotificationType {
 	Message,
 	Reaction,
+	PollVote,
 };
 
 struct ItemNotification {
 	not_null<HistoryItem*> item;
-	UserData *reactionSender = nullptr;
+	UserData *reactionOrVoteSender = nullptr;
 	ItemNotificationType type = ItemNotificationType::Message;
 
 	friend inline auto operator<=>(
@@ -69,6 +70,7 @@ public:
 	[[nodiscard]] MsgId topicRootId() const;
 	[[nodiscard]] PeerId monoforumPeerId() const;
 	[[nodiscard]] PeerData *maybeSublistPeer() const;
+	[[nodiscard]] TimeId voiceDraftDate() const;
 	[[nodiscard]] not_null<PeerData*> peer() const;
 	[[nodiscard]] PeerNotifySettings &notify();
 	[[nodiscard]] const PeerNotifySettings &notify() const;
@@ -78,13 +80,17 @@ public:
 	[[nodiscard]] HistoryUnreadThings::ConstProxy unreadMentions() const;
 	[[nodiscard]] HistoryUnreadThings::Proxy unreadReactions();
 	[[nodiscard]] HistoryUnreadThings::ConstProxy unreadReactions() const;
+	[[nodiscard]] HistoryUnreadThings::Proxy unreadPollVotes();
+	[[nodiscard]] HistoryUnreadThings::ConstProxy unreadPollVotes() const;
 	virtual void hasUnreadMentionChanged(bool has) = 0;
 	virtual void hasUnreadReactionChanged(bool has) = 0;
+	virtual void hasUnreadPollVoteChanged(bool has) = 0;
 	bool canToggleUnread(bool nowUnread) const;
 
 	void removeNotification(not_null<HistoryItem*> item);
 	void clearNotifications();
-	void clearIncomingNotifications();
+	void clearIncomingNotifications(
+		Fn<bool(not_null<HistoryItem*>)> filter = nullptr);
 	[[nodiscard]] auto currentNotification() const
 		-> std::optional<ItemNotification>;
 	bool hasNotification() const;
@@ -106,6 +112,7 @@ public:
 
 	[[nodiscard]] const base::flat_set<MsgId> &unreadMentionsIds() const;
 	[[nodiscard]] const base::flat_set<MsgId> &unreadReactionsIds() const;
+	[[nodiscard]] const base::flat_set<MsgId> &unreadPollVotesIds() const;
 
 	[[nodiscard]] Ui::Text::String &cloudDraftTextCache() {
 		return _cloudDraftTextCache;
@@ -119,6 +126,14 @@ public:
 
 	[[nodiscard]] bool hasPinnedMessages() const;
 	void setHasPinnedMessages(bool has);
+	void setPendingMessageRemoval(bool pending);
+	[[nodiscard]] bool hasPendingMessageRemoval() const {
+		return _flags & Flag::PendingMessageRemoval;
+	}
+	void setUnpinningAll(bool unpinning);
+	[[nodiscard]] bool unpinningAll() const {
+		return _flags & Flag::UnpinningAll;
+	}
 
 	void saveMeAsActiveSubsectionThread();
 
@@ -131,6 +146,8 @@ private:
 		Muted = (1 << 1),
 		UnreadThingsKnown = (1 << 2),
 		HasPinnedMessages = (1 << 3),
+		UnpinningAll = (1 << 4),
+		PendingMessageRemoval = (1 << 5),
 	};
 	friend inline constexpr bool is_flag_type(Flag) { return true; }
 

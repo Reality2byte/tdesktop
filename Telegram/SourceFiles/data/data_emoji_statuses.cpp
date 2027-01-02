@@ -7,18 +7,18 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "data/data_emoji_statuses.h"
 
-#include "main/main_session.h"
+#include "apiwrap.h"
+#include "base/call_delayed.h"
+#include "base/timer_rpl.h"
+#include "base/unixtime.h"
+#include "data/stickers/data_stickers.h"
 #include "data/data_channel.h"
-#include "data/data_user.h"
+#include "data/data_document.h"
 #include "data/data_session.h"
 #include "data/data_star_gift.h"
-#include "data/data_document.h"
+#include "data/data_user.h"
 #include "data/data_wall_paper.h"
-#include "data/stickers/data_stickers.h"
-#include "base/unixtime.h"
-#include "base/timer_rpl.h"
-#include "base/call_delayed.h"
-#include "apiwrap.h"
+#include "main/main_session.h"
 #include "ui/controls/tabbed_search.h"
 
 namespace Data {
@@ -53,7 +53,7 @@ EmojiStatuses::EmojiStatuses(not_null<Session*> owner)
 
 	base::timer_each(
 		kRefreshDefaultListEach
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		refreshDefault();
 		refreshChannelDefault();
 	}, _lifetime);
@@ -145,10 +145,6 @@ rpl::producer<> EmojiStatuses::defaultUpdates() const {
 	return _defaultUpdated.events();
 }
 
-rpl::producer<> EmojiStatuses::channelDefaultUpdates() const {
-	return _channelDefaultUpdated.events();
-}
-
 rpl::producer<> EmojiStatuses::collectiblesUpdates() const {
 	return _collectiblesUpdated.events();
 }
@@ -175,6 +171,11 @@ void EmojiStatuses::registerAutomaticClear(
 			}
 		}
 	}
+}
+
+TimeId EmojiStatuses::automaticClearAt(not_null<PeerData*> peer) const {
+	const auto i = _clearing.find(peer);
+	return (i != end(_clearing)) ? i->second : TimeId();
 }
 
 auto EmojiStatuses::emojiGroupsValue() const -> rpl::producer<Groups> {
@@ -472,7 +473,6 @@ void EmojiStatuses::updateChannelDefault(
 		const MTPDaccount_emojiStatuses &data) {
 	_channelDefaultHash = data.vhash().v;
 	_channelDefault = parse(data);
-	_channelDefaultUpdated.fire({});
 }
 
 void EmojiStatuses::updateChannelColored(
@@ -534,7 +534,7 @@ void EmojiStatuses::set(
 	if (peer->isSelf()) {
 		send(MTPaccount_UpdateEmojiStatus(status));
 	} else if (const auto channel = peer->asChannel()) {
-		send(MTPchannels_UpdateEmojiStatus(channel->inputChannel, status));
+		send(MTPchannels_UpdateEmojiStatus(channel->inputChannel(), status));
 	}
 }
 

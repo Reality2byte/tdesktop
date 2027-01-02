@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "base/object_ptr.h"
+#include "ui/wrap/vertical_blocks.h"
 
 namespace Ui {
 class RpWidget;
@@ -28,23 +29,11 @@ namespace Info::Profile {
 extern const char kOptionShowPeerIdBelowAbout[];
 extern const char kOptionShowChannelJoinedBelowAbout[];
 
-class Cover;
 struct Origin;
 
-object_ptr<Ui::RpWidget> SetupDetails(
+void AddActionsBlocks(
+	Ui::VerticalBlocks blocks,
 	not_null<Controller*> controller,
-	not_null<Ui::RpWidget*> parent,
-	not_null<PeerData*> peer,
-	Origin origin);
-
-object_ptr<Ui::RpWidget> SetupDetails(
-	not_null<Controller*> controller,
-	not_null<Ui::RpWidget*> parent,
-	not_null<Data::ForumTopic*> topic);
-
-object_ptr<Ui::RpWidget> SetupActions(
-	not_null<Controller*> controller,
-	not_null<Ui::RpWidget*> parent,
 	not_null<PeerData*> peer);
 
 object_ptr<Ui::RpWidget> SetupChannelMembersAndManage(
@@ -52,14 +41,8 @@ object_ptr<Ui::RpWidget> SetupChannelMembersAndManage(
 	not_null<Ui::RpWidget*> parent,
 	not_null<PeerData*> peer);
 
-Cover *AddCover(
-	not_null<Ui::VerticalLayout*> container,
-	not_null<Controller*> controller,
-	not_null<PeerData*> peer,
-	Data::ForumTopic *topic,
-	Data::SavedSublist *sublist);
-void AddDetails(
-	not_null<Ui::VerticalLayout*> container,
+void AddDetailsBlocks(
+	Ui::VerticalBlocks blocks,
 	not_null<Controller*> controller,
 	not_null<PeerData*> peer,
 	Data::ForumTopic *topic,

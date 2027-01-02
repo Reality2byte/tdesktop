@@ -7,13 +7,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/serialize_peer.h"
 
-#include "storage/serialize_common.h"
-#include "main/main_session.h"
 #include "data/data_channel.h"
 #include "data/data_chat.h"
-#include "data/data_user.h"
 #include "data/data_session.h"
-#include "ui/image/image.h"
+#include "data/data_user.h"
+#include "main/main_session.h"
+#include "storage/serialize_common.h"
 #include "ui/text/format_values.h" // Ui::FormatPhone
 
 namespace Serialize {
@@ -21,7 +20,7 @@ namespace {
 
 constexpr auto kModernImageLocationTag = std::numeric_limits<qint32>::min();
 constexpr auto kVersionTag = uint64(0x77FF'FFFF'FFFF'FFFFULL);
-constexpr auto kVersion = 2;
+constexpr auto kVersion = 3;
 
 } // namespace
 
@@ -53,33 +52,6 @@ std::optional<StorageImageLocation> readLegacyStorageImageLocationOrTag(
 				MTP_bytes(fileReference))),
 		width,
 		height);
-}
-
-int storageImageLocationSize(const StorageImageLocation &location) {
-	// Modern image location tag + (size + content) of the serialization.
-	return sizeof(qint32) * 2 + location.serializeSize();
-}
-
-void writeStorageImageLocation(
-		QDataStream &stream,
-		const StorageImageLocation &location) {
-	stream << kModernImageLocationTag << location.serialize();
-}
-
-std::optional<StorageImageLocation> readStorageImageLocation(
-		int streamAppVersion,
-		QDataStream &stream) {
-	const auto legacy = readLegacyStorageImageLocationOrTag(
-		streamAppVersion,
-		stream);
-	if (legacy) {
-		return legacy;
-	}
-	auto serialized = QByteArray();
-	stream >> serialized;
-	return (stream.status() == QDataStream::Ok)
-		? StorageImageLocation::FromSerialized(serialized)
-		: std::nullopt;
 }
 
 int imageLocationSize(const ImageLocation &location) {
@@ -130,7 +102,8 @@ uint32 peerSize(not_null<PeerData*> peer) {
 			+ stringSize(botInlinePlaceholder)
 			+ sizeof(quint32) // lastseen
 			+ sizeof(qint32) // contact
-			+ sizeof(qint32); // botInfoVersion
+			+ sizeof(qint32) // botInfoVersion
+			+ sizeof(qint32); // supportsGuestChat
 	} else if (const auto chat = peer->asChat()) {
 		result += stringSize(chat->name())
 			+ sizeof(qint32) // count
@@ -174,7 +147,10 @@ void writePeer(QDataStream &stream, not_null<PeerData*> peer) {
 			<< botInlinePlaceholder
 			<< quint32(user->lastseen().serialize())
 			<< qint32(user->isContact() ? 1 : 0)
-			<< qint32(user->isBot() ? user->botInfo->version : -1);
+			<< qint32(user->isBot() ? user->botInfo->version : -1)
+			<< qint32(user->isBot()
+				&& user->botInfo
+				&& user->botInfo->supportsGuestChat);
 	} else if (const auto chat = peer->asChat()) {
 		auto field1 = qint32(uint32(chat->creator.bare & 0xFFFFFFFFULL));
 		auto field2 = qint32(uint32(chat->creator.bare >> 32) << 8);
@@ -190,10 +166,10 @@ void writePeer(QDataStream &stream, not_null<PeerData*> peer) {
 	} else if (const auto channel = peer->asChannel()) {
 		stream
 			<< channel->name()
-			<< quint64(channel->access)
+			<< quint64(channel->accessHash())
 			<< qint32(channel->date)
 			<< qint32(0) // legacy - version
-			<< qint32(0)
+			<< qint32(channel->inNews() ? 1 : 0)
 			<< quint32(channel->flags())
 			<< channel->inviteLink();
 	}
@@ -202,7 +178,8 @@ void writePeer(QDataStream &stream, not_null<PeerData*> peer) {
 PeerData *readPeer(
 		not_null<Main::Session*> session,
 		int streamAppVersion,
-		QDataStream &stream) {
+		QDataStream &stream,
+		bool *skippedSecret) {
 	quint64 peerIdSerialized = 0, versionTag = 0, photoId = 0;
 	qint32 version = 0, photoHasVideo = 0;
 	stream >> peerIdSerialized >> versionTag;
@@ -225,6 +202,13 @@ PeerData *readPeer(
 		stream >> photoHasVideo;
 	}
 
+	if (peerIsSecretChat(peerId)) {
+		if (skippedSecret) {
+			*skippedSecret = true;
+		}
+		return nullptr;
+	}
+
 	const auto selfId = session->userPeerId();
 	const auto loaded = (peerId == selfId)
 		? session->user().get()
@@ -237,7 +221,7 @@ PeerData *readPeer(
 	if (const auto user = result->asUser()) {
 		QString first, last, phone, username, inlinePlaceholder;
 		quint64 access;
-		qint32 flags = 0, contact, botInfoVersion;
+		qint32 flags = 0, contact, botInfoVersion, supportsGuestChat = 0;
 		quint32 lastseen;
 		stream >> first >> last >> phone >> username >> access;
 		if (streamAppVersion >= 9012) {
@@ -247,6 +231,9 @@ PeerData *readPeer(
 			stream >> inlinePlaceholder;
 		}
 		stream >> lastseen >> contact >> botInfoVersion;
+		if (version > 2) {
+			stream >> supportsGuestChat;
+		}
 
 		userpicAccessHash = access;
 
@@ -261,7 +248,12 @@ PeerData *readPeer(
 			user->setPhone(phone);
 			user->setName(first, last, pname, username);
 			if (streamAppVersion >= 2008007) {
-				user->setFlags(UserDataFlags::from_raw(flags));
+				auto restored = UserDataFlags::from_raw(flags);
+				if (restored & UserDataFlag::HasStarsPerMessage) {
+					// The price itself is not saved.
+					restored &= ~UserDataFlag::MessageMoneyRestrictionsKnown;
+				}
+				user->setFlags(restored);
 			} else {
 				using Saved = MTPDuser::Flag;
 				using Flag = UserDataFlag;
@@ -295,16 +287,11 @@ PeerData *readPeer(
 				: Data::LastseenStatus::FromLegacy(lastseen));
 			user->setIsContact(contact == 1);
 			user->setBotInfoVersion(botInfoVersion);
+			if (user->isBot() && user->botInfo) {
+				user->botInfo->supportsGuestChat = (supportsGuestChat == 1);
+			}
 			if (!inlinePlaceholder.isEmpty() && user->isBot()) {
 				user->botInfo->inlinePlaceholder = inlinePlaceholder;
-			}
-
-			if (user->id == selfId) {
-				user->input = MTP_inputPeerSelf();
-				user->inputUser = MTP_inputUserSelf();
-			} else {
-				user->input = MTP_inputPeerUser(MTP_long(peerToUser(user->id).bare), MTP_long(user->accessHash()));
-				user->inputUser = MTP_inputUser(MTP_long(peerToUser(user->id).bare), MTP_long(user->accessHash()));
 			}
 		}
 	} else if (const auto chat = result->asChat()) {
@@ -373,8 +360,6 @@ PeerData *readPeer(
 
 			chat->creator = creator;
 			chat->setInviteLink(inviteLink);
-
-			chat->input = MTP_inputPeerChat(MTP_long(peerToChat(chat->id).bare));
 		}
 	} else if (const auto channel = result->asChannel()) {
 		QString name, inviteLink;
@@ -394,11 +379,14 @@ PeerData *readPeer(
 
 		if (apply) {
 			channel->setName(name, QString());
-			channel->access = access;
+			channel->setAccessHash(access);
 			channel->date = date;
 
 			if (streamAppVersion >= 2008007) {
-				channel->setFlags(ChannelDataFlags::from_raw(flags));
+				// Always zero in modern streams before News reused it.
+				const auto inNews = (oldForbidden == 1);
+				channel->setFlags(ChannelDataFlags::from_raw(flags)
+					| (inNews ? ChannelDataFlag::InNews : ChannelDataFlag()));
 			} else {
 				using Saved = MTPDchannel::Flag;
 				using Flag = ChannelDataFlag;
@@ -440,9 +428,6 @@ PeerData *readPeer(
 			}
 
 			channel->setInviteLink(inviteLink);
-
-			channel->input = MTP_inputPeerChannel(MTP_long(peerToChannel(channel->id).bare), MTP_long(access));
-			channel->inputChannel = MTP_inputChannel(MTP_long(peerToChannel(channel->id).bare), MTP_long(access));
 		}
 	}
 	if (apply) {

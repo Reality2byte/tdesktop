@@ -11,6 +11,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_thread.h"
 #include "dialogs/ui/dialogs_message_view.h"
 
+class QPainter;
 class PeerData;
 class History;
 
@@ -32,6 +33,8 @@ public:
 	~SavedSublist();
 
 	[[nodiscard]] bool inMonoforum() const;
+	[[nodiscard]] bool isFeeRemoved() const;
+	void toggleFeeRemoved(bool feeRemoved);
 
 	void apply(const SublistReadTillUpdate &update);
 	void apply(const MessageUpdate &update);
@@ -47,11 +50,9 @@ public:
 	[[nodiscard]] not_null<History*> owningHistory() override;
 	[[nodiscard]] ChannelData *parentChat() const;
 	[[nodiscard]] not_null<PeerData*> sublistPeer() const;
-	[[nodiscard]] bool isHiddenAuthor() const;
 	[[nodiscard]] rpl::producer<> destroyed() const;
 
-	void growLastKnownServerMessageId(MsgId id);
-	void applyMaybeLast(not_null<HistoryItem*> item, bool added = false);
+	void applyMaybeLast(not_null<HistoryItem*> item);
 	void applyItemAdded(not_null<HistoryItem*> item);
 	void applyItemRemoved(MsgId id);
 
@@ -71,6 +72,7 @@ public:
 		not_null<HistoryItem*> topItem);
 	void readTillEnd();
 	void requestChatListMessage();
+	void setRestorePinnedWhenNonEmpty(bool restore);
 
 	TimeId adjustedChatListTimeId() const override;
 
@@ -88,6 +90,7 @@ public:
 
 	void hasUnreadMentionChanged(bool has) override;
 	void hasUnreadReactionChanged(bool has) override;
+	void hasUnreadPollVoteChanged(bool has) override;
 
 	[[nodiscard]] HistoryItem *lastMessage() const;
 	[[nodiscard]] HistoryItem *lastServerMessage() const;
@@ -112,7 +115,7 @@ public:
 
 	void chatListPreloadData() override;
 	void paintUserpic(
-		Painter &p,
+		QPainter &p,
 		Ui::PeerUserpicView &view,
 		const Dialogs::Ui::PaintContext &context) const override;
 
@@ -125,6 +128,7 @@ private:
 	enum class Flag : uchar {
 		ResolveChatListMessage = (1 << 0),
 		InMonoforum = (1 << 1),
+		FeeRemoved = (1 << 2),
 	};
 	friend inline constexpr bool is_flag_type(Flag) { return true; }
 	using Flags = base::flags<Flag>;
@@ -140,6 +144,7 @@ private:
 	void setChatListMessage(HistoryItem *item);
 	void allowChatListMessageResolve();
 	void resolveChatListMessageGroup();
+	void growLastKnownServerMessageId(MsgId id);
 
 	void changeUnreadCountByMessage(MsgId id, int delta);
 	void setUnreadCount(std::optional<int> count);
@@ -151,8 +156,6 @@ private:
 	[[nodiscard]] bool buildFromData(not_null<Viewer*> viewer);
 	[[nodiscard]] bool applyUpdate(const MessageUpdate &update);
 	void appendClientSideMessages(MessagesSlice &slice);
-	[[nodiscard]] std::optional<int> computeUnreadCountLocally(
-		MsgId afterId) const;
 	bool processMessagesIsEmpty(const MTPmessages_Messages &result);
 	void loadAround(MsgId id);
 	void loadBefore();
@@ -170,6 +173,7 @@ private:
 	rpl::event_stream<> _listChanges;
 	rpl::event_stream<> _instantChanges;
 	std::optional<MsgId> _loadingAround;
+	std::optional<MsgId> _loadingAroundRetry;
 	rpl::variable<std::optional<int>> _unreadCount;
 	MsgId _inboxReadTillId = 0;
 	MsgId _outboxReadTillId = 0;
@@ -186,7 +190,7 @@ private:
 	mtpRequestId _readRequestId = 0;
 	MsgId _sentReadTill = 0;
 
-	mtpRequestId _reloadUnreadCountRequestId = 0;
+	bool _restorePinnedWhenNonEmpty = false;
 
 	rpl::lifetime _lifetime;
 

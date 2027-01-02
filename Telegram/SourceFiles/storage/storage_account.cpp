@@ -7,37 +7,56 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "storage/storage_account.h"
 
-#include "storage/localstorage.h"
-#include "storage/storage_domain.h"
-#include "storage/storage_encryption.h"
-#include "storage/storage_clear_legacy.h"
-#include "storage/cache/storage_cache_types.h"
-#include "storage/details/storage_file_utilities.h"
-#include "storage/details/storage_settings_scheme.h"
-#include "storage/serialize_common.h"
-#include "storage/serialize_peer.h"
-#include "storage/serialize_document.h"
-#include "main/main_account.h"
-#include "main/main_domain.h"
-#include "main/main_session.h"
-#include "mtproto/mtproto_config.h"
-#include "mtproto/mtproto_dc_options.h"
-#include "mtproto/mtp_instance.h"
-#include "lang/lang_keys.h"
-#include "history/history.h"
+#include "base/bytes.h"
+#include "base/openssl_help.h"
 #include "core/application.h"
 #include "core/core_settings.h"
 #include "core/file_location.h"
+#include "core/version.h"
+#include "data/components/recent_inline_bots.h"
+#include "data/components/recent_money_recipients.h"
 #include "data/components/recent_peers.h"
 #include "data/components/top_peers.h"
 #include "data/stickers/data_stickers.h"
-#include "data/data_session.h"
 #include "data/data_document.h"
-#include "data/data_user.h"
 #include "data/data_drafts.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
 #include "export/export_settings.h"
+#include "history/history.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "mtproto/mtp_instance.h"
+#include "mtproto/mtproto_config.h"
+#include "secret_chats/secret_chats_encryption.h"
+#include "secret_chats/secret_chats_search.h"
+#include "secret_chats/secret_chats_store.h"
+#include "settings/settings_recent_searches.h"
+#include "settings.h"
+#include "storage/cache/storage_cache_types.h"
+#include "storage/details/storage_file_utilities.h"
+#include "storage/details/storage_secret_chat_file.h"
+#include "storage/details/storage_secret_chat_keystore.h"
+#include "storage/details/storage_secret_chat_master.h"
+#include "storage/details/storage_secret_chat_records.h"
+#include "storage/details/storage_settings_scheme.h"
+#include "storage/localstorage.h"
+#include "storage/serialize_common.h"
+#include "storage/serialize_document.h"
+#include "storage/serialize_draft_replies.h"
+#include "storage/serialize_peer.h"
+#include "storage/storage_account_voice_drafts.h"
+#include "storage/storage_clear_legacy.h"
+#include "storage/storage_domain.h"
+#include "storage/storage_encryption.h"
+#include "storage/storage_secret_chat_context.h"
+#include "test/test_session_end.h"
 #include "webview/webview_interface.h"
 #include "window/themes/window_theme.h"
+
+#include <QtCore/QTemporaryDir>
 
 namespace Storage {
 namespace {
@@ -49,10 +68,7 @@ constexpr auto kDelayedWriteTimeout = crl::time(1000);
 constexpr auto kWriteSearchSuggestionsDelay = 5 * crl::time(1000);
 constexpr auto kMaxSavedPlaybackPositions = 256;
 
-constexpr auto kStickersVersionTag = quint32(-1);
 constexpr auto kStickersSerializeVersion = 4;
-constexpr auto kMaxSavedStickerSetsCount = 1000;
-constexpr auto kDefaultStickerInstallDate = TimeId(1);
 
 constexpr auto kSinglePeerTypeUserOld = qint32(1);
 constexpr auto kSinglePeerTypeChatOld = qint32(2);
@@ -68,6 +84,7 @@ constexpr auto kMultiDraftTag = quint64(0xFFFF'FFFF'FFFF'FF03ULL);
 constexpr auto kMultiDraftCursorsTag = quint64(0xFFFF'FFFF'FFFF'FF04ULL);
 constexpr auto kRichDraftsTag = quint64(0xFFFF'FFFF'FFFF'FF05ULL);
 constexpr auto kDraftsTag2 = quint64(0xFFFF'FFFF'FFFF'FF06ULL);
+constexpr auto kWalletEngineFormatVersion = quint32(1);
 
 enum { // Local Storage Keys
 	lskUserMap = 0x00,
@@ -100,7 +117,15 @@ enum { // Local Storage Keys
 	lskInlineBotsDownloads = 0x1b, // no data
 	lskMediaLastPlaybackPositions = 0x1c, // no data
 	lskBotStorages = 0x1d, // data: PeerId botId
+	lskPrefs = 0x1e, // no data
+	lskWalletKey = 0x1f,
+	lskWalletEngineKey = 0x20, // no data, legacy single-file storage
+	lskWalletEngineStorages = 0x21, // data: QString key
 };
+
+[[nodiscard]] QString SecretChatMediaCacheFolder() {
+	return u"scmedia_"_q;
+}
 
 auto EmptyMessageDraftSources()
 -> const base::flat_map<Data::DraftKey, MessageDraftSource> & {
@@ -137,7 +162,7 @@ auto EmptyMessageDraftSources()
 }
 
 [[nodiscard]] std::pair<quint64, quint64> SerializeSuggest(
-		SuggestPostOptions options) {
+		SuggestOptions options) {
 	return {
 		((quint64(options.exists) << 63)
 			| (quint64(quint32(options.date)))),
@@ -147,7 +172,7 @@ auto EmptyMessageDraftSources()
 	};
 }
 
-[[nodiscard]] SuggestPostOptions DeserializeSuggest(
+[[nodiscard]] SuggestOptions DeserializeSuggest(
 		std::pair<quint64, quint64> suggest) {
 	const auto exists = (suggest.first >> 63) ? 1 : 0;
 	const auto date = TimeId(uint32(suggest.first & 0xFFFF'FFFFULL));
@@ -177,15 +202,22 @@ Account::Account(not_null<Main::Account*> owner, const QString &dataName)
 , _cacheTotalTimeLimit(Database::Settings().totalTimeLimit)
 , _cacheBigFileTotalTimeLimit(Database::Settings().totalTimeLimit)
 , _writeMapTimer([=] { writeMap(); })
+, _writePrefsTimer([=] { writePrefs(); })
 , _writeLocationsTimer([=] { writeLocations(); })
 , _writeSearchSuggestionsTimer([=] { writeSearchSuggestions(); }) {
 }
 
 Account::~Account() {
+	_secretContext.reset();
 	Expects(!_writeSearchSuggestionsTimer.isActive());
 
-	if (_localKey && _mapChanged) {
-		writeMap();
+	if (_localKey) {
+		if (_prefsChanged) {
+			writePrefs();
+		}
+		if (_mapChanged) {
+			writeMap();
+		}
 	}
 }
 
@@ -224,18 +256,50 @@ void Account::startAdded(MTP::AuthKeyPtr localKey) {
 	clearLegacyFiles();
 }
 
+void Account::replaceLocalKey(MTP::AuthKeyPtr localKey) {
+	Expects(localKey != nullptr);
+
+	resetSecretChatState(false);
+	_localKey = std::move(localKey);
+	_mapChanged = true;
+	writeMap();
+	writeMtpData();
+	writeMtpConfig();
+}
+
 void Account::clearLegacyFiles() {
+	if (_secretChatsIndexUnreadable) {
+		LOG(("SecretChats Error: skipping account file cleanup, "
+			"secret chat index unreadable."));
+		return;
+	}
 	const auto weak = base::make_weak(_owner);
-	ClearLegacyFiles(_basePath, [weak, this](
-			FnMut<void(base::flat_set<QString>&&)> then) {
+	ClearLegacyFiles(
+		_basePath,
+		[weak, this](FnMut<void(base::flat_set<QString>&&)> then) {
 		crl::on_main(weak, [this, then = std::move(then)]() mutable {
-			then(collectGoodNames());
+			const auto base = _basePath;
+			auto keep = collectGoodNames();
+			crl::async([
+				base,
+				keep = std::move(keep),
+				then = std::move(then)
+			]() mutable {
+				const auto files = QDir(base).entryList(
+					{ u"secret-chats.db*"_q, u"scmedia_*"_q },
+					QDir::AllEntries | QDir::Hidden | QDir::System);
+				for (const auto &name : files) {
+					keep.emplace(name);
+				}
+				then(std::move(keep));
+			});
 		});
 	});
 }
 
 base::flat_set<QString> Account::collectGoodNames() const {
 	const auto keys = {
+		_prefsKey,
 		_locationsKey,
 		_settingsKey,
 		_installedStickersKey,
@@ -260,12 +324,28 @@ base::flat_set<QString> Account::collectGoodNames() const {
 		_roundPlaceholderKey,
 		_inlineBotsDownloadsKey,
 		_mediaLastPlaybackPositionsKey,
+		_giftMarketAttributesKey,
 	};
 	auto result = base::flat_set<QString>{
 		"map0",
 		"map1",
 		"maps",
 		"configs",
+		"secret-chats.db",
+		"secret-chats.db.lock",
+		"secret-chats.db.lock.rmlock",
+		"secret-chats.db-journal",
+		"secret-chats.db.anchor",
+		"secret-chats.db.anchor-journal",
+		"scmk",
+		"scmkt",
+		"scmkg",
+		"scmkgt",
+		"scmkb",
+		"scmkbt",
+		"scmkc",
+		"scmkct",
+		"keysecret_scmk",
 	};
 	const auto push = [&](FileKey key) {
 		if (!key) {
@@ -286,6 +366,17 @@ base::flat_set<QString> Account::collectGoodNames() const {
 	}
 	for (const auto &[key, value] : _botStoragesMap) {
 		push(value);
+	}
+	for (const auto &[key, value] : _walletEngineStoragesMap) {
+		push(value);
+	}
+	for (const auto &[key, value] : _secretChatsMap) {
+		if (value.mediaCache) {
+			result.emplace(
+				SecretChatMediaCacheFolder()
+					+ ToFilePart(
+					value.mediaCache));
+		}
 	}
 	for (const auto &value : keys) {
 		push(value);
@@ -342,7 +433,7 @@ Account::ReadMapResult Account::readMapWith(
 	base::flat_map<PeerId, bool> draftsNotReadMap;
 	base::flat_map<PeerId, FileKey> botStoragesMap;
 	base::flat_map<PeerId, bool> botStoragesNotReadMap;
-	quint64 locationsKey = 0, reportSpamStatusesKey = 0, trustedPeersKey = 0;
+	quint64 prefsKey = 0, locationsKey = 0, reportSpamStatusesKey = 0, trustedPeersKey = 0;
 	quint64 recentStickersKeyOld = 0;
 	quint64 installedStickersKey = 0, featuredStickersKey = 0, recentStickersKey = 0, favedStickersKey = 0, archivedStickersKey = 0;
 	quint64 installedMasksKey = 0, recentMasksKey = 0, archivedMasksKey = 0;
@@ -353,7 +444,10 @@ Account::ReadMapResult Account::readMapWith(
 	quint64 searchSuggestionsKey = 0;
 	quint64 roundPlaceholderKey = 0;
 	quint64 inlineBotsDownloadsKey = 0;
-	quint64 mediaLastPlaybackPositionsKey = 0;
+	auto mediaLastPlaybackPositionsKey = quint64(0);
+	auto walletLegacyKey = quint64(0);
+	auto walletEngineLegacyKey = quint64(0);
+	base::flat_map<QString, FileKey> walletEngineStoragesMap;
 	QByteArray webviewStorageTokenBots, webviewStorageTokenOther;
 	while (!map.stream.atEnd()) {
 		quint32 keyType;
@@ -397,6 +491,9 @@ Account::ReadMapResult Account::readMapWith(
 				map.stream >> key >> first >> second >> size;
 				// Just ignore the key, it will be removed as a leaked one.
 			}
+		} break;
+		case lskPrefs: {
+			map.stream >> prefsKey;
 		} break;
 		case lskLocations: {
 			map.stream >> locationsKey;
@@ -472,6 +569,25 @@ Account::ReadMapResult Account::readMapWith(
 		case lskMediaLastPlaybackPositions: {
 			map.stream >> mediaLastPlaybackPositionsKey;
 		} break;
+		case lskWalletKey: {
+			map.stream >> walletLegacyKey;
+		} break;
+		case lskWalletEngineKey: {
+			map.stream >> walletEngineLegacyKey;
+		} break;
+		case lskWalletEngineStorages: {
+			quint32 count = 0;
+			map.stream >> count;
+			for (auto i = quint32(0); i != count; ++i) {
+				FileKey key = 0;
+				QString entryKey;
+				map.stream >> key >> entryKey;
+				if (!CheckStreamStatus(map.stream)) {
+					return ReadMapResult::Failed;
+				}
+				walletEngineStoragesMap.emplace(entryKey, key);
+			}
+		} break;
 		case lskWebviewTokens: {
 			map.stream
 				>> webviewStorageTokenBots
@@ -506,6 +622,7 @@ Account::ReadMapResult Account::readMapWith(
 	_botStoragesMap = botStoragesMap;
 	_botStoragesNotReadMap = botStoragesNotReadMap;
 
+	_prefsKey = prefsKey;
 	_locationsKey = locationsKey;
 	_trustedPeersKey = trustedPeersKey;
 	_recentStickersKeyOld = recentStickersKeyOld;
@@ -530,6 +647,7 @@ Account::ReadMapResult Account::readMapWith(
 	_roundPlaceholderKey = roundPlaceholderKey;
 	_inlineBotsDownloadsKey = inlineBotsDownloadsKey;
 	_mediaLastPlaybackPositionsKey = mediaLastPlaybackPositionsKey;
+	_walletEngineStoragesMap = walletEngineStoragesMap;
 	_oldMapVersion = mapData.version;
 	_webviewStorageIdBots.token = webviewStorageTokenBots;
 	_webviewStorageIdOther.token = webviewStorageTokenOther;
@@ -539,7 +657,20 @@ Account::ReadMapResult Account::readMapWith(
 	} else {
 		_mapChanged = false;
 	}
+	if (walletLegacyKey) {
+		ClearKey(walletLegacyKey, _basePath);
+		writeMapDelayed();
+	}
+	if (walletEngineLegacyKey) {
+		ClearKey(walletEngineLegacyKey, _basePath);
+		writeMapDelayed();
+	}
 
+	if (_prefsKey) {
+		readPrefs();
+		_giftMarketAttributesKey = readPref<QByteArray>(
+			kGiftMarketAttributesKeyPref).toULongLong();
+	}
 	if (_locationsKey) {
 		readLocations();
 	}
@@ -620,6 +751,7 @@ void Account::writeMap() {
 	if (!self.isEmpty()) mapSize += sizeof(quint32) + Serialize::bytearraySize(self);
 	if (!_draftsMap.empty()) mapSize += sizeof(quint32) * 2 + _draftsMap.size() * sizeof(quint64) * 2;
 	if (!_draftCursorsMap.empty()) mapSize += sizeof(quint32) * 2 + _draftCursorsMap.size() * sizeof(quint64) * 2;
+	if (_prefsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (_locationsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (_trustedPeersKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (_recentStickersKeyOld) mapSize += sizeof(quint32) + sizeof(quint64);
@@ -648,6 +780,12 @@ void Account::writeMap() {
 	if (_inlineBotsDownloadsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (_mediaLastPlaybackPositionsKey) mapSize += sizeof(quint32) + sizeof(quint64);
 	if (!_botStoragesMap.empty()) mapSize += sizeof(quint32) * 2 + _botStoragesMap.size() * sizeof(quint64) * 2;
+	if (!_walletEngineStoragesMap.empty()) {
+		mapSize += sizeof(quint32) * 2;
+		for (const auto &[key, value] : _walletEngineStoragesMap) {
+			mapSize += sizeof(quint64) + Serialize::stringSize(key);
+		}
+	}
 
 	EncryptedDescriptor mapData(mapSize);
 	if (!self.isEmpty()) {
@@ -664,6 +802,9 @@ void Account::writeMap() {
 		for (const auto &[key, value] : _draftCursorsMap) {
 			mapData.stream << quint64(value) << SerializePeerId(key);
 		}
+	}
+	if (_prefsKey) {
+		mapData.stream << quint32(lskPrefs) << quint64(_prefsKey);
 	}
 	if (_locationsKey) {
 		mapData.stream << quint32(lskLocations) << quint64(_locationsKey);
@@ -730,6 +871,14 @@ void Account::writeMap() {
 		mapData.stream << quint32(lskMediaLastPlaybackPositions);
 		mapData.stream << quint64(_mediaLastPlaybackPositionsKey);
 	}
+	if (!_walletEngineStoragesMap.empty()) {
+		mapData.stream
+			<< quint32(lskWalletEngineStorages)
+			<< quint32(_walletEngineStoragesMap.size());
+		for (const auto &[key, value] : _walletEngineStoragesMap) {
+			mapData.stream << quint64(value) << key;
+		}
+	}
 	if (!_botStoragesMap.empty()) {
 		mapData.stream << quint32(lskBotStorages) << quint32(_botStoragesMap.size());
 		for (const auto &[key, value] : _botStoragesMap) {
@@ -741,16 +890,39 @@ void Account::writeMap() {
 	_mapChanged = false;
 }
 
-void Account::reset() {
+void Account::reset(FnMut<void()> done) {
+	_readingFeatured = 0;
+	_preloadedStickerSets.clear();
 	_writeSearchSuggestionsTimer.cancel();
 
+	_voiceDrafts = nullptr;
+	ScheduleRemoveFolder(VoiceDrafts::Path(_basePath));
+
 	auto names = collectGoodNames();
+	const auto secret = [](const auto &name) {
+		return name.startsWith(u"secret-chats.db"_q)
+			|| name.startsWith(u"scmedia_"_q)
+			|| name.startsWith(u"scmk"_q)
+			|| name.startsWith(u"keysecret_scmk"_q);
+	};
+	for (auto i = names.begin(); i != names.end();) {
+		i = secret(*i) ? names.erase(i) : std::next(i);
+	}
+	resetSecretChatState(!std::exchange(_secretLogoutScheduled, false));
 	_draftsMap.clear();
 	_draftCursorsMap.clear();
 	_draftsNotReadMap.clear();
 	_botStoragesMap.clear();
 	_botStoragesNotReadMap.clear();
-	_locationsKey = _trustedPeersKey = 0;
+	_prefsKey = _locationsKey = _trustedPeersKey = 0;
+	_trustedPeers.clear();
+	_trustedPayPerMessage.clear();
+	_prefs.clear();
+	_prefsChanged = false;
+	_writePrefsTimer.cancel();
+	_trustedPeers.clear();
+	_trustedPayPerMessage.clear();
+	_trustedPeersRead = false;
 	_recentStickersKeyOld = 0;
 	_installedStickersKey = 0;
 	_featuredStickersKey = 0;
@@ -768,8 +940,11 @@ void Account::reset() {
 	_settingsKey = _recentHashtagsAndBotsKey = _exportSettingsKey = 0;
 	_searchSuggestionsKey = 0;
 	_roundPlaceholderKey = 0;
+	_roundPlaceholder = QImage();
 	_inlineBotsDownloadsKey = 0;
 	_mediaLastPlaybackPositionsKey = 0;
+	_giftMarketAttributesKey = 0;
+	_walletEngineStoragesMap.clear();
 	_oldMapVersion = 0;
 	_fileLocations.clear();
 	_fileLocationPairs.clear();
@@ -781,6 +956,8 @@ void Account::reset() {
 	_cacheBigFileTotalSizeLimit = Database::Settings().totalSizeLimit;
 	_cacheBigFileTotalTimeLimit = Database::Settings().totalTimeLimit;
 	_mediaLastPlaybackPosition.clear();
+	_recentSentHashtags.clear();
+	_recentSearchHashtags.clear();
 
 	const auto wvbots = _webviewStorageIdBots.path;
 	const auto wvother = _webviewStorageIdOther.path;
@@ -820,7 +997,13 @@ void Account::reset() {
 		QDir(temp).removeRecursively();
 	});
 
-	Local::sync();
+	details::SyncAsync([
+		done = std::move(done),
+		release = SecretChatContext::HoldExit()
+	]() mutable {
+		done();
+		release();
+	});
 }
 
 void Account::writeLocations() {
@@ -1016,7 +1199,7 @@ void Account::writeSessionSettings(Main::SessionSettings *stored) {
 		const auto &stickers = _owner->session().data().stickers();
 		recentStickers.reserve(stickers.getRecentPack().size());
 		for (const auto &pair : std::as_const(stickers.getRecentPack())) {
-			recentStickers.push_back(qMakePair(pair.first->id, pair.second));
+			recentStickers.push_back({ pair.first->id, pair.second });
 		}
 	}
 
@@ -1126,6 +1309,9 @@ std::unique_ptr<Main::SessionSettings> Account::applyReadContext(
 void Account::writeMtpData() {
 	Expects(_localKey != nullptr);
 
+	if (Test::KeepAuthorizationAfterSessionEnd(_owner)) {
+		return;
+	}
 	const auto serialized = _owner->serializeMtpAuthorization();
 	const auto size = sizeof(quint32) + Serialize::bytearraySize(serialized);
 
@@ -1199,7 +1385,9 @@ void EnumerateDrafts(
 		const base::flat_map<Data::DraftKey, MessageDraftSource> &sources,
 		Callback &&callback) {
 	for (const auto &[key, draft] : map) {
-		if (key.isCloud() || sources.contains(key)) {
+		if (draft->hasRichMessage()) {
+			continue;
+		} else if (key.isCloud() || sources.contains(key)) {
 			continue;
 		} else if (key.isLocal()
 			&& (!supportMode || key.topicRootId())) {
@@ -1208,7 +1396,8 @@ void EnumerateDrafts(
 					key.topicRootId(),
 					key.monoforumPeerId()));
 			const auto cloud = (i != end(map)) ? i->second.get() : nullptr;
-			if (Data::DraftsAreEqual(draft.get(), cloud)) {
+			if ((!cloud || !cloud->saveRequestId)
+				&& Data::DraftsAreEqual(draft.get(), cloud)) {
 				continue;
 			}
 		}
@@ -1224,6 +1413,7 @@ void EnumerateDrafts(
 		const auto draft = source.draft();
 		const auto cursor = source.cursor();
 		if (draft.reply.messageId
+			|| draft.suggest.exists
 			|| !draft.textWithTags.text.isEmpty()
 			|| cursor != MessageCursor()) {
 			callback(
@@ -1259,6 +1449,17 @@ void Account::unregisterDraftSource(
 	}
 }
 
+const void *Account::draftSourceOwner(
+		not_null<History*> history,
+		Data::DraftKey key) const {
+	const auto i = _draftSources.find(history);
+	if (i == _draftSources.end()) {
+		return nullptr;
+	}
+	const auto j = i->second.find(key);
+	return (j != i->second.end()) ? j->second.owner : nullptr;
+}
+
 void Account::writeDrafts(not_null<History*> history) {
 	const auto peerId = history->peer->id;
 	const auto &map = history->draftsMap();
@@ -1274,28 +1475,17 @@ void Account::writeDrafts(not_null<History*> history) {
 		sources,
 		[&](auto&&...) { ++count; });
 	if (!count) {
-		auto i = _draftsMap.find(peerId);
-		if (i != _draftsMap.cend()) {
-			ClearKey(i->second, _basePath);
-			_draftsMap.erase(i);
-			writeMapDelayed();
+		if (clearDraftFile(peerId, DraftPart::Text)) {
+			_draftsNotReadMap.remove(peerId);
 		}
-
-		_draftsNotReadMap.remove(peerId);
 		return;
-	}
-
-	auto i = _draftsMap.find(peerId);
-	if (i == _draftsMap.cend()) {
-		i = _draftsMap.emplace(peerId, GenerateKey(_basePath)).first;
-		writeMapQueued();
 	}
 
 	auto size = int(sizeof(quint64) * 2 + sizeof(quint32));
 	const auto sizeCallback = [&](
 			auto&&, // key
 			const FullReplyTo &reply,
-			SuggestPostOptions suggest,
+			SuggestOptions suggest,
 			const TextWithTags &text,
 			const Data::WebPageDraft &webpage,
 			auto&&) { // cursor
@@ -1323,10 +1513,11 @@ void Account::writeDrafts(not_null<History*> history) {
 		<< SerializePeerId(peerId)
 		<< quint32(count);
 
+	auto replies = std::vector<std::pair<Data::DraftKey, FullReplyTo>>();
 	const auto writeCallback = [&](
 			const Data::DraftKey &key,
 			const FullReplyTo &reply,
-			SuggestPostOptions suggest,
+			SuggestOptions suggest,
 			const TextWithTags &text,
 			const Data::WebPageDraft &webpage,
 			auto&&) { // cursor
@@ -1345,6 +1536,12 @@ void Account::writeDrafts(not_null<History*> history) {
 			<< qint32(webpage.invert ? 1 : 0)
 			<< qint32(webpage.manual ? 1 : 0)
 			<< qint32(webpage.removed ? 1 : 0);
+		if (!IsClientMsgId(reply.messageId.msg)
+			&& (!reply.quote.empty()
+				|| reply.todoItemId
+				|| !reply.pollOption.isEmpty())) {
+			replies.emplace_back(key, reply);
+		}
 	};
 	EnumerateDrafts(
 		map,
@@ -1352,10 +1549,14 @@ void Account::writeDrafts(not_null<History*> history) {
 		sources,
 		writeCallback);
 
-	FileWriteDescriptor file(i->second, _basePath);
-	file.writeEncrypted(data, _localKey);
+	Serialize::writeDraftReplies(data.stream, &history->session(), replies);
 
-	_draftsNotReadMap.remove(peerId);
+	if (writeDraftFile(peerId, DraftPart::Text, data)) {
+		_draftsNotReadMap.remove(peerId);
+	} else {
+		_draftsNotReadMap.emplace(peerId, true);
+		writeMapDelayed();
+	}
 }
 
 void Account::writeDraftCursors(not_null<History*> history) {
@@ -1376,12 +1577,6 @@ void Account::writeDraftCursors(not_null<History*> history) {
 		clearDraftCursors(peerId);
 		return;
 	}
-	auto i = _draftCursorsMap.find(peerId);
-	if (i == _draftCursorsMap.cend()) {
-		i = _draftCursorsMap.emplace(peerId, GenerateKey(_basePath)).first;
-		writeMapQueued();
-	}
-
 	auto size = int(sizeof(quint64) * 2
 		+ sizeof(quint32)
 		+ (sizeof(qint64) + sizeof(qint32) * 3) * count);
@@ -1411,28 +1606,19 @@ void Account::writeDraftCursors(not_null<History*> history) {
 		sources,
 		writeCallback);
 
-	FileWriteDescriptor file(i->second, _basePath);
-	file.writeEncrypted(data, _localKey);
-}
-
-void Account::clearDraftCursors(PeerId peerId) {
-	const auto i = _draftCursorsMap.find(peerId);
-	if (i != _draftCursorsMap.cend()) {
-		ClearKey(i->second, _basePath);
-		_draftCursorsMap.erase(i);
+	if (!writeDraftFile(peerId, DraftPart::Cursor, data)) {
+		_draftsNotReadMap.emplace(peerId, true);
 		writeMapDelayed();
 	}
 }
 
-void Account::readDraftCursors(PeerId peerId, Data::HistoryDrafts &map) {
-	const auto j = _draftCursorsMap.find(peerId);
-	if (j == _draftCursorsMap.cend()) {
-		return;
-	}
+void Account::clearDraftCursors(PeerId peerId) {
+	(void)clearDraftFile(peerId, DraftPart::Cursor);
+}
 
+void Account::readDraftCursors(PeerId peerId, Data::HistoryDrafts &map) {
 	FileReadDescriptor draft;
-	if (!ReadEncryptedFile(draft, j->second, _basePath, _localKey)) {
-		clearDraftCursors(peerId);
+	if (!readDraftFile(peerId, DraftPart::Cursor, draft)) {
 		return;
 	}
 	quint64 tag = 0;
@@ -1519,26 +1705,24 @@ void Account::readDraftsWithCursors(not_null<History*> history) {
 
 	PeerId peerId = history->peer->id;
 	if (!_draftsNotReadMap.remove(peerId)) {
-		clearDraftCursors(peerId);
+		if (!peerIsSecretChat(peerId)) {
+			clearDraftCursors(peerId);
+		}
 		return;
 	}
 
-	const auto j = _draftsMap.find(peerId);
-	if (j == _draftsMap.cend()) {
-		clearDraftCursors(peerId);
-		return;
-	}
 	FileReadDescriptor draft;
-	if (!ReadEncryptedFile(draft, j->second, _basePath, _localKey)) {
-		ClearKey(j->second, _basePath);
-		_draftsMap.erase(j);
-		clearDraftCursors(peerId);
+	if (!readDraftFile(peerId, DraftPart::Text, draft)) {
+		if (!peerIsSecretChat(peerId)) {
+			clearDraftCursors(peerId);
+		}
 		return;
 	}
 
 	quint64 tag = 0;
 	draft.stream >> tag;
 	if (tag != kRichDraftsTag
+		&& tag != kDraftsTag2
 		&& tag != kMultiDraftTag
 		&& tag != kMultiDraftTagOld) {
 		readDraftsWithCursorsLegacy(history, draft, tag);
@@ -1549,8 +1733,7 @@ void Account::readDraftsWithCursors(not_null<History*> history) {
 	draft.stream >> draftPeerSerialized >> count;
 	const auto draftPeer = DeserializePeerId(draftPeerSerialized);
 	if (!count || count > 1000 || draftPeer != peerId) {
-		ClearKey(j->second, _basePath);
-		_draftsMap.erase(j);
+		(void)clearDraftFile(peerId, DraftPart::Text);
 		clearDraftCursors(peerId);
 		return;
 	}
@@ -1639,11 +1822,11 @@ void Account::readDraftsWithCursors(not_null<History*> history) {
 		}
 	}
 	if (draft.stream.status() != QDataStream::Ok) {
-		ClearKey(j->second, _basePath);
-		_draftsMap.erase(j);
+		(void)clearDraftFile(peerId, DraftPart::Text);
 		clearDraftCursors(peerId);
 		return;
 	}
+	Serialize::readDraftReplies(draft.stream, &history->session(), map);
 	readDraftCursors(peerId, map);
 	history->setDraftsMap(std::move(map));
 }
@@ -1700,7 +1883,7 @@ void Account::readDraftsWithCursorsLegacy(
 			std::make_unique<Data::Draft>(
 				msgData,
 				FullReplyTo{ FullMsgId(peerId, MsgId(msgReplyTo)) },
-				SuggestPostOptions(),
+				SuggestOptions(),
 				MessageCursor(),
 				Data::WebPageDraft{
 					.removed = (msgPreviewCancelled == 1),
@@ -1712,7 +1895,7 @@ void Account::readDraftsWithCursorsLegacy(
 			std::make_unique<Data::Draft>(
 				editData,
 				FullReplyTo{ FullMsgId(peerId, editMsgId) },
-				SuggestPostOptions(),
+				SuggestOptions(),
 				MessageCursor(),
 				Data::WebPageDraft{
 					.removed = (editPreviewCancelled == 1),
@@ -1723,11 +1906,18 @@ void Account::readDraftsWithCursorsLegacy(
 }
 
 bool Account::hasDraftCursors(PeerId peer) {
-	return _draftCursorsMap.contains(peer);
-}
-
-bool Account::hasDraft(PeerId peer) {
-	return _draftsMap.contains(peer);
+	if (!peerIsSecretChat(peer)) {
+		return _draftCursorsMap.contains(peer);
+	}
+	if (const auto i = _draftCursorsMap.find(peer);
+			i != _draftCursorsMap.end() && i->second == FileKey(0)) {
+		return false;
+	}
+	const auto id = peerToSecretChat(peer);
+	const auto i = _secretChatsMap.find(id);
+	return !_secretChatsIndexUnreadable
+		&& i != _secretChatsMap.end()
+		&& !i->second.cursor.isEmpty();
 }
 
 void Account::writeFileLocation(MediaKey location, const Core::FileLocation &local) {
@@ -1923,6 +2113,10 @@ void Account::writeStickerSets(
 		const Data::StickersSetsOrder &order) {
 	using SetFlag = Data::StickersSetFlag;
 
+	if (_readingFeatured == stickersKey) {
+		_readingFeatured = 0;
+	}
+	_preloadedStickerSets.remove(stickersKey);
 	const auto &sets = _owner->session().data().stickers().sets();
 	if (sets.empty()) {
 		if (stickersKey) {
@@ -2017,274 +2211,6 @@ void Account::writeStickerSets(
 
 	FileWriteDescriptor file(stickersKey, _basePath);
 	file.writeEncrypted(data, _localKey);
-}
-
-void Account::readStickerSets(
-		FileKey &stickersKey,
-		Data::StickersSetsOrder *outOrder,
-		Data::StickersSetFlags readingFlags) {
-	using SetFlag = Data::StickersSetFlag;
-
-	FileReadDescriptor stickers;
-	if (!ReadEncryptedFile(stickers, stickersKey, _basePath, _localKey)) {
-		ClearKey(stickersKey, _basePath);
-		stickersKey = 0;
-		writeMapDelayed();
-		return;
-	}
-
-	const auto failed = [&] {
-		ClearKey(stickersKey, _basePath);
-		stickersKey = 0;
-	};
-
-	auto &sets = _owner->session().data().stickers().setsRef();
-	if (outOrder) outOrder->clear();
-
-	quint32 versionTag = 0;
-	qint32 version = 0;
-	stickers.stream >> versionTag >> version;
-	if (versionTag != kStickersVersionTag || version < 2) {
-		// Old data, without sticker set thumbnails.
-		return failed();
-	}
-	qint32 count = 0;
-	stickers.stream >> count;
-	if (!CheckStreamStatus(stickers.stream)
-		|| (count < 0)
-		|| (count > kMaxSavedStickerSetsCount)) {
-		return failed();
-	}
-	for (auto i = 0; i != count; ++i) {
-		quint64 setId = 0, setAccessHash = 0, setHash = 0;
-		quint64 setThumbnailDocumentId = 0;
-		QString setTitle, setShortName;
-		qint32 scnt = 0;
-		qint32 setInstallDate = 0;
-		Data::StickersSetFlags setFlags = 0;
-		qint32 setFlagsValue = 0;
-		qint32 setThumbnailType = qint32(StickerType::Webp);
-		ImageLocation setThumbnail;
-
-		stickers.stream
-			>> setId
-			>> setAccessHash
-			>> setHash
-			>> setTitle
-			>> setShortName
-			>> scnt
-			>> setFlagsValue
-			>> setInstallDate;
-		if (version > 2) {
-			stickers.stream >> setThumbnailDocumentId;
-			if (version > 3) {
-				stickers.stream >> setThumbnailType;
-			}
-		}
-
-		constexpr auto kLegacyFlagWebm = (1 << 8);
-		if ((version < 4) && (setFlagsValue & kLegacyFlagWebm)) {
-			setThumbnailType = qint32(StickerType::Webm);
-		}
-		const auto thumbnail = Serialize::readImageLocation(
-			stickers.version,
-			stickers.stream);
-		if (!thumbnail || !CheckStreamStatus(stickers.stream)) {
-			return failed();
-		} else if (thumbnail->valid() && thumbnail->isLegacy()) {
-			// No thumb_version information in legacy location.
-			return failed();
-		} else {
-			setThumbnail = *thumbnail;
-		}
-
-		setFlags = Data::StickersSetFlags::from_raw(setFlagsValue);
-		if (setId == Data::Stickers::DefaultSetId) {
-			setTitle = tr::lng_stickers_default_set(tr::now);
-			setFlags |= SetFlag::Official | SetFlag::Special;
-		} else if (setId == Data::Stickers::CustomSetId) {
-			setTitle = u"Custom stickers"_q;
-			setFlags |= SetFlag::Special;
-		} else if ((setId == Data::Stickers::CloudRecentSetId)
-				|| (setId == Data::Stickers::CloudRecentAttachedSetId)) {
-			setTitle = tr::lng_recent_stickers(tr::now);
-			setFlags |= SetFlag::Special;
-		} else if (setId == Data::Stickers::FavedSetId) {
-			setTitle = Lang::Hard::FavedSetTitle();
-			setFlags |= SetFlag::Special;
-		} else if (!setId) {
-			continue;
-		}
-
-		auto it = sets.find(setId);
-		auto settingSet = (it == sets.cend());
-		if (settingSet) {
-			// We will set this flags from order lists when reading those stickers.
-			setFlags &= ~(SetFlag::Installed | SetFlag::Featured);
-			it = sets.emplace(setId, std::make_unique<Data::StickersSet>(
-				&_owner->session().data(),
-				setId,
-				setAccessHash,
-				setHash,
-				setTitle,
-				setShortName,
-				0,
-				setFlags,
-				setInstallDate)).first;
-			it->second->thumbnailDocumentId = setThumbnailDocumentId;
-		}
-		const auto set = it->second.get();
-		const auto inputSet = set->identifier();
-		const auto fillStickers = set->stickers.isEmpty();
-
-		if (scnt < 0) { // disabled not loaded set
-			if (!set->count || fillStickers) {
-				set->count = -scnt;
-			}
-			continue;
-		}
-
-		if (fillStickers) {
-			set->stickers.reserve(scnt);
-			set->count = 0;
-		}
-
-		Serialize::Document::StickerSetInfo info(
-			setId,
-			setAccessHash,
-			setShortName);
-		base::flat_set<DocumentId> read;
-		for (int32 j = 0; j < scnt; ++j) {
-			auto document = Serialize::Document::readStickerFromStream(
-				&_owner->session(),
-				stickers.version,
-				stickers.stream, info);
-			if (!CheckStreamStatus(stickers.stream)) {
-				return failed();
-			} else if (!document
-				|| !document->sticker()
-				|| read.contains(document->id)) {
-				continue;
-			}
-			read.emplace(document->id);
-			if (fillStickers) {
-				set->stickers.push_back(document);
-				if (!(set->flags & SetFlag::Special)) {
-					if (!document->sticker()->set.id) {
-						document->sticker()->set = inputSet;
-					}
-				}
-				++set->count;
-			}
-		}
-
-		qint32 datesCount = 0;
-		stickers.stream >> datesCount;
-		if (datesCount > 0) {
-			if (datesCount != scnt) {
-				return failed();
-			}
-			const auto fillDates
-				= ((set->id == Data::Stickers::CloudRecentSetId)
-					|| (set->id == Data::Stickers::CloudRecentAttachedSetId))
-				&& (set->stickers.size() == datesCount);
-			if (fillDates) {
-				set->dates.clear();
-				set->dates.reserve(datesCount);
-			}
-			for (auto i = 0; i != datesCount; ++i) {
-				qint32 date = 0;
-				stickers.stream >> date;
-				if (fillDates) {
-					set->dates.push_back(TimeId(date));
-				}
-			}
-		}
-
-		qint32 emojiCount = 0;
-		stickers.stream >> emojiCount;
-		if (!CheckStreamStatus(stickers.stream) || emojiCount < 0) {
-			return failed();
-		}
-		for (int32 j = 0; j < emojiCount; ++j) {
-			QString emojiString;
-			qint32 stickersCount;
-			stickers.stream >> emojiString >> stickersCount;
-			Data::StickersPack pack;
-			pack.reserve(stickersCount);
-			for (int32 k = 0; k < stickersCount; ++k) {
-				quint64 id;
-				stickers.stream >> id;
-				const auto doc = _owner->session().data().document(id);
-				if (!doc->sticker()) continue;
-
-				pack.push_back(doc);
-			}
-			if (fillStickers) {
-				if (auto emoji = Ui::Emoji::Find(emojiString)) {
-					emoji = emoji->original();
-					set->emoji[emoji] = std::move(pack);
-				}
-			}
-		}
-
-		if (settingSet) {
-			if (version < 4
-				&& setThumbnailType == qint32(StickerType::Webp)
-				&& !set->stickers.empty()
-				&& set->stickers.front()->sticker()) {
-				const auto first = set->stickers.front();
-				setThumbnailType = qint32(first->sticker()->type);
-			}
-			const auto thumbType = [&] {
-				switch (setThumbnailType) {
-				case qint32(StickerType::Webp): return StickerType::Webp;
-				case qint32(StickerType::Tgs): return StickerType::Tgs;
-				case qint32(StickerType::Webm): return StickerType::Webm;
-				}
-				return StickerType::Webp;
-			}();
-			set->setThumbnail(
-				ImageWithLocation{ .location = setThumbnail }, thumbType);
-		}
-	}
-
-	// Read orders of installed and featured stickers.
-	if (outOrder) {
-		auto outOrderCount = quint32();
-		stickers.stream >> outOrderCount;
-		if (!CheckStreamStatus(stickers.stream) || outOrderCount > 1000) {
-			return failed();
-		}
-		outOrder->reserve(outOrderCount);
-		for (auto i = 0; i != outOrderCount; ++i) {
-			auto value = uint64();
-			stickers.stream >> value;
-			if (!CheckStreamStatus(stickers.stream)) {
-				outOrder->clear();
-				return failed();
-			}
-			outOrder->push_back(value);
-		}
-	}
-	if (!CheckStreamStatus(stickers.stream)) {
-		return failed();
-	}
-
-	// Set flags that we dropped above from the order.
-	if (readingFlags && outOrder) {
-		for (const auto setId : std::as_const(*outOrder)) {
-			auto it = sets.find(setId);
-			if (it != sets.cend()) {
-				const auto set = it->second.get();
-				set->flags |= readingFlags;
-				if ((readingFlags == SetFlag::Installed)
-					&& !set->installDate) {
-					set->installDate = kDefaultStickerInstallDate;
-				}
-			}
-		}
-	}
 }
 
 void Account::writeInstalledStickers() {
@@ -2538,10 +2464,10 @@ void Account::importOldRecentStickers() {
 			custom->stickers.push_back(doc);
 			++custom->count;
 		}
-		if (qAbs(value) > 1
+		if (std::abs(value) > 1
 			&& (recent.size()
 				< _owner->session().serverConfig().stickersRecentLimit)) {
-			recent.push_back(qMakePair(doc, qAbs(value)));
+			recent.push_back({ doc, ushort(std::abs(value)) });
 		}
 	}
 	if (def->stickers.isEmpty()) {
@@ -2562,56 +2488,39 @@ void Account::importOldRecentStickers() {
 }
 
 void Account::readInstalledStickers() {
+	DEBUG_LOG(("Init: Read installed sticker sets."));
+
 	if (!_installedStickersKey) {
 		return importOldRecentStickers();
 	}
 
-	_owner->session().data().stickers().setsRef().clear();
 	readStickerSets(
 		_installedStickersKey,
 		&_owner->session().data().stickers().setsOrderRef(),
 		Data::StickersSetFlag::Installed);
 }
 
-void Account::readFeaturedStickers() {
-	readStickerSets(
-		_featuredStickersKey,
-		&_owner->session().data().stickers().featuredSetsOrderRef(),
-		Data::StickersSetFlag::Featured);
-
-	const auto &sets = _owner->session().data().stickers().sets();
-	const auto &order = _owner->session().data().stickers().featuredSetsOrder();
-	int unreadCount = 0;
-	for (const auto setId : order) {
-		auto it = sets.find(setId);
-		if (it != sets.cend()
-			&& (it->second->flags & Data::StickersSetFlag::Unread)) {
-			++unreadCount;
-		}
-	}
-	_owner->session().data().stickers().setFeaturedSetsUnreadCount(unreadCount);
-}
-
-void Account::readFeaturedCustomEmoji() {
-	readStickerSets(
-		_featuredCustomEmojiKey,
-		&_owner->session().data().stickers().featuredEmojiSetsOrderRef(),
-		Data::StickersSetFlag::Featured);
-}
-
 void Account::readRecentStickers() {
+	DEBUG_LOG(("Init: Read recent stickers."));
+
 	readStickerSets(_recentStickersKey);
 }
 
 void Account::readRecentMasks() {
+	DEBUG_LOG(("Init: Read recent masks."));
+
 	readStickerSets(_recentMasksKey);
 }
 
 void Account::readFavedStickers() {
+	DEBUG_LOG(("Init: Read faved masks."));
+
 	readStickerSets(_favedStickersKey);
 }
 
 void Account::readArchivedStickers() {
+	DEBUG_LOG(("Init: Read archived stickers."));
+
 	// TODO: refactor to support for multiple accounts.
 	static bool archivedStickersRead = false;
 	if (!archivedStickersRead) {
@@ -2623,6 +2532,8 @@ void Account::readArchivedStickers() {
 }
 
 void Account::readArchivedMasks() {
+	DEBUG_LOG(("Init: Read archived masks."));
+
 	// TODO: refactor to support for multiple accounts.
 	static bool archivedMasksRead = false;
 	if (!archivedMasksRead) {
@@ -2634,6 +2545,8 @@ void Account::readArchivedMasks() {
 }
 
 void Account::readInstalledMasks() {
+	DEBUG_LOG(("Init: Read installed masks."));
+
 	readStickerSets(
 		_installedMasksKey,
 		&_owner->session().data().stickers().maskSetsOrderRef(),
@@ -2641,6 +2554,8 @@ void Account::readInstalledMasks() {
 }
 
 void Account::readInstalledCustomEmoji() {
+	DEBUG_LOG(("Init: Read installed emoji sets."));
+
 	readStickerSets(
 		_installedCustomEmojiKey,
 		&_owner->session().data().stickers().emojiSetsOrderRef(),
@@ -2648,6 +2563,7 @@ void Account::readInstalledCustomEmoji() {
 }
 
 void Account::writeSavedGifs() {
+	_preloadedStickerSets.remove(_savedGifsKey);
 	const auto &saved = _owner->session().data().stickers().savedGifs();
 	if (saved.isEmpty()) {
 		if (_savedGifsKey) {
@@ -2676,26 +2592,29 @@ void Account::writeSavedGifs() {
 }
 
 void Account::readSavedGifs() {
-	if (!_savedGifsKey) return;
+	DEBUG_LOG(("Init: Read saved GIFs."));
 
-	FileReadDescriptor gifs;
-	if (!ReadEncryptedFile(gifs, _savedGifsKey, _basePath, _localKey)) {
-		ClearKey(_savedGifsKey, _basePath);
-		_savedGifsKey = 0;
-		writeMapDelayed();
+	const auto file = _preloadedStickerSets.take(
+		_savedGifsKey).value_or(nullptr);
+	if (!file) {
 		return;
 	}
-
+	auto &gifs = *file;
 	auto &saved = _owner->session().data().stickers().savedGifsRef();
 	const auto failed = [&] {
 		ClearKey(_savedGifsKey, _basePath);
 		_savedGifsKey = 0;
+		writeMapDelayed();
 		saved.clear();
 	};
 	saved.clear();
 
-	quint32 cnt;
+	auto cnt = quint32();
 	gifs.stream >> cnt;
+	if (!CheckStreamStatus(gifs.stream)
+		|| cnt > gifs.buffer.bytesAvailable() / qint64(sizeof(quint64))) {
+		return failed();
+	}
 	saved.reserve(cnt);
 	OrderedSet<DocumentId> read;
 	for (uint32 i = 0; i < cnt; ++i) {
@@ -2717,14 +2636,11 @@ void Account::readSavedGifs() {
 }
 
 void Account::writeRecentHashtagsAndBots() {
-	const auto &write = cRecentWriteHashtags();
-	const auto &search = cRecentSearchHashtags();
-	const auto &bots = cRecentInlineBots();
+	const auto &bots = _owner->session().recentInlineBots().list();
+	const auto &write = _recentSentHashtags;
+	const auto &search = _recentSearchHashtags;
 
-	if (write.isEmpty() && search.isEmpty() && bots.isEmpty()) {
-		readRecentHashtagsAndBots();
-	}
-	if (write.isEmpty() && search.isEmpty() && bots.isEmpty()) {
+	if (write.isEmpty() && search.isEmpty() && bots.empty()) {
 		if (_recentHashtagsAndBotsKey) {
 			ClearKey(_recentHashtagsAndBotsKey, _basePath);
 			_recentHashtagsAndBotsKey = 0;
@@ -2736,7 +2652,7 @@ void Account::writeRecentHashtagsAndBots() {
 		_recentHashtagsAndBotsKey = GenerateKey(_basePath);
 		writeMapQueued();
 	}
-	quint32 size = sizeof(quint32) * 3, writeCnt = 0, searchCnt = 0, botsCnt = cRecentInlineBots().size();
+	quint32 size = sizeof(quint32) * 3, writeCnt = 0, searchCnt = 0, botsCnt = bots.size();
 	for (auto i = write.cbegin(), e = write.cend(); i != e; ++i) {
 		if (!i->first.isEmpty()) {
 			size += Serialize::stringSize(i->first) + sizeof(quint16);
@@ -2790,23 +2706,23 @@ void Account::readRecentHashtagsAndBots() {
 	quint16 count;
 
 	RecentHashtagPack write, search;
-	RecentInlineBots bots;
+	std::vector<not_null<UserData*>> bots;
 	if (writeCount) {
 		write.reserve(writeCount);
 		for (uint32 i = 0; i < writeCount; ++i) {
 			hashtags.stream >> tag >> count;
-			write.push_back(qMakePair(tag.trimmed(), count));
+			write.push_back({ tag.trimmed(), count });
 		}
 	}
 	if (searchCount) {
 		search.reserve(searchCount);
 		for (uint32 i = 0; i < searchCount; ++i) {
 			hashtags.stream >> tag >> count;
-			search.push_back(qMakePair(tag.trimmed(), count));
+			search.push_back({ tag.trimmed(), count });
 		}
 	}
-	cSetRecentWriteHashtags(write);
-	cSetRecentSearchHashtags(search);
+	_recentSentHashtags = std::move(write);
+	_recentSearchHashtags = std::move(search);
 
 	if (!hashtags.stream.atEnd()) {
 		hashtags.stream >> botsCount;
@@ -2823,20 +2739,22 @@ void Account::readRecentHashtagsAndBots() {
 					&& peer->asUser()->isBot()
 					&& !peer->asUser()->botInfo->inlinePlaceholder.isEmpty()
 					&& !peer->asUser()->username().isEmpty()) {
-					bots.push_back(peer->asUser());
+					const auto user = peer->asUser();
+					if (ranges::find(bots, not_null{ user }) == end(bots)) {
+						bots.push_back(user);
+					}
 				}
 			}
 		}
-		cSetRecentInlineBots(bots);
+		_owner->session().recentInlineBots().applyLocal(std::move(bots));
 	}
 }
 
-std::optional<RecentHashtagPack> Account::saveRecentHashtags(
-		Fn<RecentHashtagPack()> getPack,
+void Account::saveRecentHashtags(
+		RecentHashtagPack &recent,
 		const QString &text) {
 	auto found = false;
 	auto m = QRegularExpressionMatch();
-	auto recent = getPack();
 	for (auto i = 0, next = 0
 		; (m = TextUtilities::RegExpHashtag(false).match(text, i)).hasMatch()
 		; i = next) {
@@ -2854,36 +2772,53 @@ std::optional<RecentHashtagPack> Account::saveRecentHashtags(
 		if (TextUtilities::RegExpHashtagExclude().match(tag).hasMatch()) {
 			continue;
 		}
-		if (!found
-			&& cRecentWriteHashtags().isEmpty()
-			&& cRecentSearchHashtags().isEmpty()) {
+		if (!found) {
 			readRecentHashtagsAndBots();
-			recent = getPack();
+			found = true;
 		}
-		found = true;
 		Local::incrementRecentHashtag(recent, tag);
 	}
-	return found ? base::make_optional(recent) : std::nullopt;
+	if (found) {
+		writeRecentHashtagsAndBots();
+	}
+}
+
+void Account::removeRecentHashtag(
+		RecentHashtagPack &recent,
+		const QString &tag) {
+	readRecentHashtagsAndBots();
+	const auto removed = recent.removeIf([&](const auto &entry) {
+		return entry.first == tag;
+	});
+	if (removed) {
+		writeRecentHashtagsAndBots();
+	}
 }
 
 void Account::saveRecentSentHashtags(const QString &text) {
-	const auto result = saveRecentHashtags(
-		[] { return cRecentWriteHashtags(); },
-		text);
-	if (result) {
-		cSetRecentWriteHashtags(*result);
-		writeRecentHashtagsAndBots();
-	}
+	saveRecentHashtags(_recentSentHashtags, text);
 }
 
 void Account::saveRecentSearchHashtags(const QString &text) {
-	const auto result = saveRecentHashtags(
-		[] { return cRecentSearchHashtags(); },
-		text);
-	if (result) {
-		cSetRecentSearchHashtags(*result);
-		writeRecentHashtagsAndBots();
-	}
+	saveRecentHashtags(_recentSearchHashtags, text);
+}
+
+const RecentHashtagPack &Account::recentSentHashtags() {
+	readRecentHashtagsAndBots();
+	return _recentSentHashtags;
+}
+
+const RecentHashtagPack &Account::recentSearchHashtags() {
+	readRecentHashtagsAndBots();
+	return _recentSearchHashtags;
+}
+
+void Account::removeRecentSentHashtag(const QString &tag) {
+	removeRecentHashtag(_recentSentHashtags, tag);
+}
+
+void Account::removeRecentSearchHashtag(const QString &tag) {
+	removeRecentHashtag(_recentSearchHashtags, tag);
 }
 
 void Account::writeExportSettings(const Export::Settings &settings) {
@@ -2895,6 +2830,7 @@ void Account::writeExportSettings(const Export::Settings &settings) {
 		&& settings.path == check.path
 		&& settings.format == check.format
 		&& settings.availableAt == check.availableAt
+		&& !settings.hasDateLimits()
 		&& !settings.onlySinglePeer()) {
 		if (_exportSettingsKey) {
 			ClearKey(_exportSettingsKey, _basePath);
@@ -2919,7 +2855,7 @@ void Account::writeExportSettings(const Export::Settings &settings) {
 		<< quint32(settings.format)
 		<< settings.path
 		<< quint32(settings.availableAt);
-	settings.singlePeer.match([&](const MTPDinputPeerUser & user) {
+	settings.singlePeer.match([&](const MTPDinputPeerUser &user) {
 		data.stream
 			<< kSinglePeerTypeUser
 			<< quint64(user.vuser_id().v)
@@ -2942,18 +2878,26 @@ void Account::writeExportSettings(const Export::Settings &settings) {
 	});
 	data.stream << qint32(settings.singlePeerFrom);
 	data.stream << qint32(settings.singlePeerTill);
+	if (settings.onlySingleTopic()) {
+		data.stream << qint32(settings.singleTopicRootId);
+		data.stream << settings.singleTopicTitle;
+	}
 
 	FileWriteDescriptor file(_exportSettingsKey, _basePath);
 	file.writeEncrypted(data, _localKey);
 }
 
 Export::Settings Account::readExportSettings() {
+	if (!_exportSettingsKey) {
+		return {};
+	}
+
 	FileReadDescriptor file;
 	if (!ReadEncryptedFile(file, _exportSettingsKey, _basePath, _localKey)) {
 		ClearKey(_exportSettingsKey, _basePath);
 		_exportSettingsKey = 0;
 		writeMapDelayed();
-		return Export::Settings();
+		return {};
 	}
 
 	quint32 types = 0, fullChats = 0;
@@ -3034,6 +2978,12 @@ Export::Settings Account::readExportSettings() {
 	}();
 	result.singlePeerFrom = singlePeerFrom;
 	result.singlePeerTill = singlePeerTill;
+	if (!file.stream.atEnd()) {
+		file.stream >> result.singleTopicRootId;
+	}
+	if (!file.stream.atEnd()) {
+		file.stream >> result.singleTopicTitle;
+	}
 	return (file.stream.status() == QDataStream::Ok && result.validate())
 		? result
 		: Export::Settings();
@@ -3149,7 +3099,17 @@ void Account::writeSearchSuggestions() {
 
 	const auto top = _owner->session().topPeers().serialize();
 	const auto recent = _owner->session().recentPeers().serialize();
-	if (top.isEmpty() && recent.isEmpty()) {
+	const auto settingsSearches
+		= _owner->session().recentSettingsSearches().serialize();
+	const auto guestChatBots
+		= _owner->session().topGuestChatBots().serialize();
+	const auto moneyRecipients
+		= _owner->session().recentMoneyRecipients().serialize();
+	if (top.isEmpty()
+		&& recent.isEmpty()
+		&& settingsSearches.isEmpty()
+		&& guestChatBots.isEmpty()
+		&& moneyRecipients.isEmpty()) {
 		if (_searchSuggestionsKey) {
 			ClearKey(_searchSuggestionsKey, _basePath);
 			_searchSuggestionsKey = 0;
@@ -3162,9 +3122,17 @@ void Account::writeSearchSuggestions() {
 		writeMapQueued();
 	}
 	quint32 size = Serialize::bytearraySize(top)
-		+ Serialize::bytearraySize(recent);
+		+ Serialize::bytearraySize(recent)
+		+ Serialize::bytearraySize(settingsSearches)
+		+ Serialize::bytearraySize(guestChatBots)
+		+ Serialize::bytearraySize(moneyRecipients);
 	EncryptedDescriptor data(size);
-	data.stream << top << recent;
+	data.stream
+		<< top
+		<< recent
+		<< settingsSearches
+		<< guestChatBots
+		<< moneyRecipients;
 
 	FileWriteDescriptor file(_searchSuggestionsKey, _basePath);
 	file.writeEncrypted(data, _localKey);
@@ -3191,10 +3159,26 @@ void Account::readSearchSuggestions() {
 
 	auto top = QByteArray();
 	auto recent = QByteArray();
+	auto settingsSearches = QByteArray();
+	auto guestChatBots = QByteArray();
+	auto moneyRecipients = QByteArray();
 	suggestions.stream >> top >> recent;
+	if (!suggestions.stream.atEnd()) {
+		suggestions.stream >> settingsSearches;
+	}
+	if (!suggestions.stream.atEnd()) {
+		suggestions.stream >> guestChatBots;
+	}
+	if (!suggestions.stream.atEnd()) {
+		suggestions.stream >> moneyRecipients;
+	}
 	if (CheckStreamStatus(suggestions.stream)) {
 		_owner->session().topPeers().applyLocal(top);
 		_owner->session().recentPeers().applyLocal(recent);
+		_owner->session().recentSettingsSearches().applyLocal(
+			settingsSearches);
+		_owner->session().topGuestChatBots().applyLocal(guestChatBots);
+		_owner->session().recentMoneyRecipients().applyLocal(moneyRecipients);
 	} else {
 		DEBUG_LOG(("Suggestions: Could not read content."));
 	}
@@ -3296,22 +3280,11 @@ void Account::readTrustedPeers() {
 	}
 	qint32 payPerMessageCount = 0;
 	trusted.stream >> payPerMessageCount;
-	const auto owner = _owner->sessionExists()
-		? &_owner->session().data()
-		: nullptr;
 	for (int i = 0; i < payPerMessageCount; ++i) {
 		auto value = quint64();
 		auto stars = qint32();
 		trusted.stream >> value >> stars;
-		const auto peerId = DeserializePeerId(value);
-		const auto peer = owner ? owner->peerLoaded(peerId) : nullptr;
-		const auto now = peer ? peer->starsPerMessage() : stars;
-		if (now > 0 && now <= stars) {
-			_trustedPayPerMessage.emplace(peerId, stars);
-		}
-	}
-	if (_trustedPayPerMessage.size() != payPerMessageCount) {
-		writeTrustedPeers();
+		_trustedPayPerMessage.emplace(DeserializePeerId(value), stars);
 	}
 }
 
@@ -3406,18 +3379,9 @@ bool Account::isPeerTrustedPayForMessage(
 		&& (i->second >= starsPerMessage);
 }
 
-bool Account::peerTrustedPayForMessageRead() const {
-	return _trustedPeersRead;
-}
-
-bool Account::hasPeerTrustedPayForMessageEntry(PeerId peerId) const {
-	return _trustedPayPerMessage.contains(peerId);
-}
-
 void Account::clearPeerTrustedPayForMessage(PeerId peerId) {
-	const auto i = _trustedPayPerMessage.find(peerId);
-	if (i != end(_trustedPayPerMessage)) {
-		_trustedPayPerMessage.erase(i);
+	readTrustedPeers();
+	if (_trustedPayPerMessage.remove(peerId)) {
 		writeTrustedPeers();
 	}
 }
@@ -3611,6 +3575,115 @@ QByteArray Account::readBotStorage(PeerId botId) {
 	return result;
 }
 
+WalletEngineValue Account::readWalletEngineValue(const QString &key) {
+	const auto i = _walletEngineStoragesMap.find(key);
+	if (i == _walletEngineStoragesMap.cend()) {
+		return { .state = WalletEngineValue::State::Absent };
+	}
+	// A record that exists but cannot be read (or was written by a newer
+	// format) is reported as Broken and kept on disk untouched: the wallet
+	// engine send journal must never see file corruption as "nothing
+	// pending", which would silently abandon an interrupted transfer.
+	FileReadDescriptor file;
+	if (!ReadEncryptedFile(file, i->second, _basePath, _localKey)) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	quint32 formatVersion = 0;
+	file.stream >> formatVersion;
+	if (!CheckStreamStatus(file.stream)
+		|| formatVersion > kWalletEngineFormatVersion) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	auto bytes = QByteArray();
+	file.stream >> bytes;
+	if (!CheckStreamStatus(file.stream)) {
+		return { .state = WalletEngineValue::State::Broken };
+	}
+	return { .state = WalletEngineValue::State::Read, .bytes = bytes };
+}
+
+bool Account::writeWalletEngineValue(
+		const QString &key,
+		const QByteArray &bytes) {
+	auto i = _walletEngineStoragesMap.find(key);
+	const auto created = (i == _walletEngineStoragesMap.cend());
+	if (created) {
+		i = _walletEngineStoragesMap.emplace(
+			key,
+			GenerateKey(_basePath)).first;
+	}
+	const auto size = quint32(sizeof(quint32))
+		+ quint32(Serialize::bytearraySize(bytes));
+	EncryptedDescriptor data(size);
+	data.stream << quint32(kWalletEngineFormatVersion) << bytes;
+	// The sync record write reports failure: finish() returns false when
+	// both the QSaveFile commit and the plain fallback fail to persist
+	// the bytes, the platform host surfaces that as kUnavailable, and so
+	// the journal compare-exchange never claims a record durable that
+	// never reached disk. A failed first write of a key also rolls the
+	// freshly created map key back, so the record stays truthfully
+	// absent and retryable. On success a brand new file key reaches the
+	// on-disk map only after the record file is committed (the scope
+	// below closes, and its sync flag blocks on QSaveFile's atomic
+	// rename), and the map is flushed before returning; a crash between
+	// the two leaves an orphaned record file and a truthful "absent",
+	// never a map key pointing at a missing record. The map write itself
+	// stays fire-and-forget behind Sync(): a failed map write is still
+	// only logged, the record file then stands orphaned and reads Absent
+	// after restart, and the engine's resolve_pending() reconciliation
+	// is the backstop, as it also is for the power-loss window (an
+	// abrupt power loss can still roll back a committed rename, no
+	// directory fsync). The Sync() call drains every queued storage
+	// write, not only the map -- accepted, this runs a few times per
+	// wallet lifetime.
+	auto written = false;
+	{
+		FileWriteDescriptor file(i->second, _basePath, true);
+		file.writeEncrypted(data, _localKey);
+		written = file.finish();
+	}
+	if (!written) {
+		if (created) {
+			_walletEngineStoragesMap.erase(i);
+		}
+		return false;
+	}
+	if (created) {
+		_mapChanged = true;
+		writeMap();
+		Sync();
+	}
+	return true;
+}
+
+bool Account::removeWalletEngineValue(const QString &key) {
+	const auto i = _walletEngineStoragesMap.find(key);
+	if (i == _walletEngineStoragesMap.cend()) {
+		return false;
+	}
+	const auto fileKey = i->second;
+	_walletEngineStoragesMap.erase(i);
+	// Drop the key from the on-disk map before deleting the file, so that
+	// a crash between the two leaves an orphaned file, not a key pointing
+	// at nothing that the next read would report as a broken record.
+	_mapChanged = true;
+	writeMap();
+	Sync();
+	ClearKey(fileKey, _basePath);
+	return true;
+}
+
+std::vector<QString> Account::walletEngineStorageKeys(
+		const QString &prefix) const {
+	auto result = std::vector<QString>();
+	for (const auto &[key, fileKey] : _walletEngineStoragesMap) {
+		if (key.startsWith(prefix)) {
+			result.push_back(key);
+		}
+	}
+	return result;
+}
+
 bool Account::encrypt(
 		const void *src,
 		void *dst,
@@ -3647,6 +3720,166 @@ Webview::StorageId TonSiteStorageId() {
 		Core::App().saveSettingsDelayed();
 	}
 	return result;
+}
+
+void Account::clearPref(std::string_view key) {
+	const auto i = _prefs.find(QByteArray(key.data(), key.size()));
+	if (i == end(_prefs)) {
+		return;
+	}
+	_prefs.erase(i);
+	writePrefsDelayed();
+}
+
+void Account::writePrefGeneric(
+		std::string_view key,
+		const QByteArray &value) {
+	const auto raw = QByteArray(key.data(), key.size());
+	if (const auto i = _prefs.find(raw); i != end(_prefs)) {
+		if (i->second == value) {
+			return;
+		}
+		i->second = value;
+	} else {
+		_prefs.emplace(raw, value);
+	}
+	writePrefsDelayed();
+}
+
+std::optional<QByteArray> Account::readPrefGeneric(std::string_view key) {
+	const auto i = _prefs.find(QByteArray(key.data(), key.size()));
+	return (i != end(_prefs)) ? i->second : std::optional<QByteArray>();
+}
+
+void Account::writePrefsDelayed() {
+	_prefsChanged = true;
+	_writePrefsTimer.callOnce(kDelayedWriteTimeout);
+}
+
+void Account::writePrefs() {
+	_writePrefsTimer.cancel();
+	if (!_prefsChanged) {
+		return;
+	}
+	_prefsChanged = false;
+
+	if (_prefs.empty()) {
+		if (_prefsKey) {
+			ClearKey(_prefsKey, _basePath);
+			_prefsKey = 0;
+			writeMapDelayed();
+		}
+	} else {
+		if (!_prefsKey) {
+			_prefsKey = GenerateKey(_basePath);
+			writeMapQueued();
+		}
+		quint32 size = sizeof(quint32);
+		for (const auto &[key, value] : _prefs) {
+			size += 2 * sizeof(quint32) + key.size() + value.size();
+		}
+
+		EncryptedDescriptor data(size);
+		data.stream << quint32(_prefs.size());
+		for (const auto &[key, value] : _prefs) {
+			data.stream << quint32(key.size()) << quint32(value.size());
+			data.stream.writeRawData(key.constData(), key.size());
+			data.stream.writeRawData(value.constData(), value.size());
+		}
+
+		FileWriteDescriptor file(_prefsKey, _basePath);
+		file.writeEncrypted(data, _localKey);
+	}
+}
+
+void Account::readPrefs() {
+	FileReadDescriptor prefs;
+	if (!ReadEncryptedFile(prefs, _prefsKey, _basePath, _localKey)) {
+		ClearKey(_prefsKey, _basePath);
+		_prefsKey = 0;
+		writeMapDelayed();
+		return;
+	}
+
+	auto count = quint32();
+	prefs.stream >> count;
+	if (prefs.stream.status() != QDataStream::Ok) {
+		return;
+	}
+	auto map = base::flat_map<QByteArray, QByteArray>();
+	map.reserve(count);
+	for (auto i = quint32(); i != count; ++i) {
+		auto keySize = quint32(), valueSize = quint32();
+		prefs.stream >> keySize >> valueSize;
+		auto key = QByteArray(keySize, Qt::Uninitialized);
+		auto value = QByteArray(valueSize, Qt::Uninitialized);
+		prefs.stream.readRawData(key.data(), keySize);
+		prefs.stream.readRawData(value.data(), valueSize);
+		if (prefs.stream.status() != QDataStream::Ok) {
+			return;
+		}
+		map.emplace(std::move(key), std::move(value));
+	}
+	_prefs = std::move(map);
+}
+
+// Define your own pref types in the similar way.
+template <>
+std::optional<bool> Account::readPrefImpl<bool>(std::string_view key) {
+	if (const auto data = readPrefGeneric(key)) {
+		return !data->isEmpty();
+	}
+	return {};
+}
+
+template <>
+void Account::writePrefImpl<bool>(std::string_view key, bool value) {
+	writePrefGeneric(key, value ? "\x1"_q : QByteArray());
+}
+
+template <>
+std::optional<int> Account::readPrefImpl<int>(std::string_view key) {
+	if (const auto data = readPrefGeneric(key)) {
+		auto ok = false;
+		if (const auto result = data->toInt(&ok); ok) {
+			return result;
+		}
+	}
+	return {};
+}
+
+template <>
+void Account::writePrefImpl<int>(std::string_view key, int value) {
+	writePrefGeneric(key, QByteArray::number(value));
+}
+
+template <>
+std::optional<QString> Account::readPrefImpl<QString>(
+		std::string_view key) {
+	if (const auto data = readPrefGeneric(key)) {
+		return QString::fromUtf8(*data);
+	}
+	return {};
+}
+
+template <>
+void Account::writePrefImpl<QString>(
+		std::string_view key,
+		QString value) {
+	writePrefGeneric(key, value.toUtf8());
+}
+
+template <>
+std::optional<QByteArray> Account::readPrefImpl<QByteArray>(
+		std::string_view key) {
+	return readPrefGeneric(key);
+}
+
+template <>
+void Account::writePrefImpl<QByteArray>(
+		std::string_view key,
+		QByteArray value) {
+	writePrefGeneric(key, std::move(value));
 }
 
 } // namespace Storage

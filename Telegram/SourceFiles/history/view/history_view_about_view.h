@@ -25,14 +25,23 @@ public:
 	[[nodiscard]] not_null<History*> history() const;
 	[[nodiscard]] Element *view() const;
 	[[nodiscard]] HistoryItem *item() const;
+	[[nodiscard]] bool aboveHistory() const;
 
 	bool refresh();
+	[[nodiscard]] bool changeHelloSticker(const ClickHandlerPtr &link);
+
+	void setDisplayedEmptyOverride(Fn<bool()> value);
 
 	void make(Data::ChatIntro data, bool preview = false);
+	void makeBotPreview(
+		TextWithEntities text,
+		DocumentData *document,
+		PhotoData *photo);
 
 	[[nodiscard]] auto sendIntroSticker() const
 		-> rpl::producer<not_null<DocumentData*>>;
 	[[nodiscard]] rpl::producer<> refreshRequests() const;
+	[[nodiscard]] rpl::producer<> destroyRequests() const;
 	[[nodiscard]] rpl::lifetime &lifetime();
 
 	int top = 0;
@@ -50,6 +59,9 @@ private:
 	[[nodiscard]] AdminLog::OwnedItem makeNewPeerInfo(
 		not_null<UserData*> user);
 	[[nodiscard]] AdminLog::OwnedItem makeBlocked();
+	[[nodiscard]] AdminLog::OwnedItem makeNewBotThread();
+	[[nodiscard]] AdminLog::OwnedItem makeManagedBotInfo(
+		not_null<UserData*> user);
 	void makeIntro(not_null<UserData*> user);
 	void setItem(AdminLog::OwnedItem item, DocumentData *sticker);
 	void setHelloChosen(not_null<DocumentData*> sticker);
@@ -57,10 +69,14 @@ private:
 
 	void loadCommonGroups();
 
+	[[nodiscard]] bool displayedEmpty() const;
+
 	const not_null<History*> _history;
 	const not_null<ElementDelegate*> _delegate;
+	Fn<bool()> _displayedEmptyOverride;
 	AdminLog::OwnedItem _item;
 
+	ClickHandlerPtr _introStickerLink;
 	DocumentData *_helloChosen = nullptr;
 	DocumentData *_sticker = nullptr;
 	int _version = 0;
@@ -71,6 +87,7 @@ private:
 	bool _commonGroupsRequested = false;
 	std::vector<not_null<PeerData*>> _commonGroups;
 	rpl::event_stream<> _refreshRequests;
+	rpl::event_stream<> _destroyRequests;
 	rpl::lifetime _lifetime;
 
 };

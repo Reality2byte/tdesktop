@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/weak_ptr.h"
 #include "dialogs/dialogs_main_list.h"
 
 class History;
@@ -34,15 +35,17 @@ struct ForumOffsets {
 		ForumOffsets) = default;
 };
 
-class Forum final {
+class Forum final : public base::has_weak_ptr {
 public:
 	explicit Forum(not_null<History*> history);
 	~Forum();
 
 	[[nodiscard]] Session &owner() const;
 	[[nodiscard]] Main::Session &session() const;
+	[[nodiscard]] not_null<PeerData*> peer() const;
 	[[nodiscard]] not_null<History*> history() const;
-	[[nodiscard]] not_null<ChannelData*> channel() const;
+	[[nodiscard]] UserData *bot() const;
+	[[nodiscard]] ChannelData *channel() const;
 	[[nodiscard]] not_null<Dialogs::MainList*> topicsList();
 	[[nodiscard]] rpl::producer<> destroyed() const;
 	[[nodiscard]] auto topicDestroyed() const
@@ -68,10 +71,10 @@ public:
 	[[nodiscard]] ForumTopic *enforceTopicFor(MsgId rootId);
 	[[nodiscard]] bool topicDeleted(MsgId rootId) const;
 
-	void applyReceivedTopics(
+	[[nodiscard]] bool applyReceivedTopics(
 		const MTPmessages_ForumTopics &topics,
 		ForumOffsets &updateOffsets);
-	void applyReceivedTopics(
+	[[nodiscard]] bool applyReceivedTopics(
 		const MTPmessages_ForumTopics &topics,
 		Fn<void(not_null<ForumTopic*>)> callback = nullptr);
 	void applyReceivedTopics(
@@ -85,11 +88,14 @@ public:
 	void discardCreatingId(MsgId rootId);
 	[[nodiscard]] bool creating(MsgId rootId) const;
 	void created(MsgId rootId, MsgId realId);
+	[[nodiscard]] ForumTopic *reserveNewBotTopic();
 
 	void clearAllUnreadMentions();
 	void clearAllUnreadReactions();
+	void clearAllUnreadPollVotes();
 	void enumerateTopics(Fn<void(not_null<ForumTopic*>)> action) const;
 
+	void topicVisibilityChanged();
 	void listMessageChanged(HistoryItem *from, HistoryItem *to);
 	[[nodiscard]] int recentTopicsListVersion() const;
 	void recentTopicsInvalidate(not_null<ForumTopic*> topic);
@@ -98,6 +104,11 @@ public:
 
 	void saveActiveSubsectionThread(not_null<Thread*> thread);
 	[[nodiscard]] Thread *activeSubsectionThread() const;
+
+	void markUnreadCountsUnknown(MsgId readTillId);
+	void updateUnreadCounts(
+		MsgId readTillId,
+		const base::flat_map<not_null<ForumTopic*>, int> &counts);
 
 	[[nodiscard]] rpl::lifetime &lifetime() {
 		return _lifetime;
@@ -140,5 +151,11 @@ private:
 	rpl::lifetime _lifetime;
 
 };
+
+void ApplyResponseTopics(
+	not_null<Session*> owner,
+	const MTPVector<MTPForumTopic> *topics,
+	const QVector<MTPMessage> &messages,
+	ChannelData *channel = nullptr);
 
 } // namespace Data

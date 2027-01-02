@@ -7,10 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "ui/chat/attach/attach_single_media_preview.h"
 
-#include "editor/photo_editor_common.h"
-#include "ui/chat/attach/attach_prepare.h"
 #include "core/mime_type.h"
+#include "editor/photo_editor_common.h"
 #include "lottie/lottie_single_player.h"
+#include "ui/chat/attach/attach_prepare.h"
 
 namespace Ui {
 
@@ -19,7 +19,6 @@ SingleMediaPreview *SingleMediaPreview::Create(
 		const style::ComposeControls &st,
 		Fn<bool()> gifPaused,
 		const PreparedFile &file,
-		Fn<bool(AttachActionType)> actionAllowed,
 		AttachControls::Type type) {
 	auto preview = QImage();
 	auto animated = false;
@@ -28,15 +27,23 @@ SingleMediaPreview *SingleMediaPreview::Create(
 	if (const auto image = std::get_if<PreparedFileInformation::Image>(
 			&file.information->media)) {
 		preview = Editor::ImageModified(image->data, image->modifications);
-		animated = animationPreview = image->animated;
+		animated = image->animated || file.hasAudioEditScene();
+		animationPreview = image->animated;
 		hasModifications = !image->modifications.empty();
 	} else if (const auto video = std::get_if<PreparedFileInformation::Video>(
 			&file.information->media)) {
 		preview = file.videoCover
 			? file.videoCover->preview
-			: video->thumbnail;
+			: (video->thumbnail.isNull()
+				|| !video->modifications.geometry)
+			? video->thumbnail
+			: Editor::ImageModified(
+				video->thumbnail,
+				video->modifications.geometry);
 		animated = true;
-		animationPreview = video->isGifv;
+		// The animated preview plays the file itself, which knows nothing
+		// about the crop or the rotation, so show the edited frame instead.
+		animationPreview = video->isGifv && !video->modifications.geometry;
 	}
 	if (preview.isNull()) {
 		return nullptr;
@@ -45,7 +52,7 @@ SingleMediaPreview *SingleMediaPreview::Create(
 		&& !hasModifications) {
 		return nullptr;
 	}
-	return CreateChild<SingleMediaPreview>(
+	const auto result = CreateChild<SingleMediaPreview>(
 		parent,
 		st,
 		std::move(gifPaused),
@@ -54,8 +61,13 @@ SingleMediaPreview *SingleMediaPreview::Create(
 		Core::IsMimeSticker(file.information->filemime),
 		file.spoiler,
 		animationPreview ? file.path : QString(),
-		type,
-		std::move(actionAllowed));
+		type);
+	result->setModifyAllowed(
+		file.canEditVideo() || file.hasAudioEditScene());
+	result->setCanShowHighQualityBadge(file.canUseHighQualityPhoto());
+	result->setCanShowAnimatedBadge(file.hasSilentAnimatedEdit());
+	result->setVideoQuality(file.videoQuality());
+	return result;
 }
 
 SingleMediaPreview::SingleMediaPreview(
@@ -67,9 +79,8 @@ SingleMediaPreview::SingleMediaPreview(
 	bool sticker,
 	bool spoiler,
 	const QString &animatedPreviewPath,
-	AttachControls::Type type,
-	Fn<bool(AttachActionType)> actionAllowed)
-: AbstractSingleMediaPreview(parent, st, type, std::move(actionAllowed))
+	AttachControls::Type type)
+: AbstractSingleMediaPreview(parent, st, type)
 , _gifPaused(std::move(gifPaused))
 , _sticker(sticker) {
 	Expects(!preview.isNull());
@@ -126,7 +137,7 @@ void SingleMediaPreview::prepareAnimatedPreview(
 			Lottie::ReadContent(QByteArray(), animatedPreviewPath),
 			Lottie::FrameRequest{ box });
 		_lottiePreview->updates(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			update();
 		}, lifetime());
 	} else if (!animatedPreviewPath.isEmpty()) {

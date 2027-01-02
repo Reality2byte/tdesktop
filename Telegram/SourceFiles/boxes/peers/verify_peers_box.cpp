@@ -7,24 +7,35 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "boxes/peers/verify_peers_box.h"
 
+#include "api/api_text_entities.h"
 #include "apiwrap.h"
 #include "boxes/peer_list_controllers.h"
+#include "chat_helpers/message_field.h"
 #include "data/data_user.h"
 #include "history/history.h"
 #include "main/main_app_config.h"
 #include "main/main_session.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
 #include "ui/widgets/fields/input_field.h"
 #include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
-#include "styles/style_boxes.h"
+
 #include "styles/style_layers.h"
+#include "styles/style_polls.h"
 
 namespace {
 
 constexpr auto kSetupVerificationToastDuration = 4 * crl::time(1000);
+
+[[nodiscard]] TextWithEntities OnlyTextUrlEntities(TextWithEntities text) {
+	text.entities.erase(
+		ranges::remove_if(text.entities, [](const EntityInText &entity) {
+			return entity.type() != EntityType::CustomUrl;
+		}),
+		text.entities.end());
+	return text;
+}
 
 class Controller final : public ChatsListBoxController {
 public:
@@ -51,16 +62,23 @@ private:
 void Setup(
 		not_null<UserData*> bot,
 		not_null<PeerData*> peer,
-		QString description,
+		TextWithEntities description,
 		Fn<void(QString)> done) {
 	using Flag = MTPbots_SetCustomVerification::Flag;
 	bot->session().api().request(MTPbots_SetCustomVerification(
 		MTP_flags(Flag::f_bot
 			| Flag::f_enabled
-			| (description.isEmpty() ? Flag() : Flag::f_custom_description)),
-		bot->inputUser,
-		peer->input,
-		MTP_string(description)
+			| (description.empty() ? Flag() : Flag::f_custom_description)),
+		bot->inputUser(),
+		peer->input(),
+		description.empty()
+			? MTPTextWithEntities()
+			: MTP_textWithEntities(
+				MTP_string(description.text),
+				Api::EntitiesToMTP(
+					&bot->session(),
+					description.entities,
+					Api::ConvertOption::SkipLocal))
 	)).done([=] {
 		done(QString());
 	}).fail([=](const MTP::Error &error) {
@@ -74,9 +92,9 @@ void Remove(
 		Fn<void(QString)> done) {
 	bot->session().api().request(MTPbots_SetCustomVerification(
 		MTP_flags(MTPbots_SetCustomVerification::Flag::f_bot),
-		bot->inputUser,
-		peer->input,
-		MTPstring()
+		bot->inputUser(),
+		peer->input(),
+		MTPTextWithEntities()
 	)).done([=] {
 		done(QString());
 	}).fail([=](const MTP::Error &error) {
@@ -105,7 +123,7 @@ void Controller::confirmAdd(not_null<PeerData*> peer) {
 	show->show(Box([=](not_null<Ui::GenericBox*> box) {
 		struct State {
 			Ui::InputField *field = nullptr;
-			QString description;
+			TextWithEntities description;
 			bool sent = false;
 		};
 		const auto settings = bot->botInfo
@@ -113,33 +131,37 @@ void Controller::confirmAdd(not_null<PeerData*> peer) {
 			: nullptr;
 		const auto modify = settings && settings->canModifyDescription;
 		const auto state = std::make_shared<State>(State{
-			.description = settings ? settings->customDescription : QString()
+			.description = settings
+				? settings->customDescription
+				: TextWithEntities()
 		});
 
 		const auto limit = session().appConfig().get<int>(
 			u"bot_verification_description_length_limit"_q,
 			70);
 		const auto send = [=] {
-			if (modify && state->description.size() > limit) {
+			if (modify && state->description.text.size() > limit) {
 				state->field->showError();
 				return;
 			} else if (state->sent) {
 				return;
 			}
 			state->sent = true;
-			const auto weak = Ui::MakeWeak(box);
-			const auto description = modify ? state->description : QString();
+			const auto weak = base::make_weak(box);
+			const auto description = modify
+				? state->description
+				: TextWithEntities();
 			Setup(bot, peer, description, [=](QString error) {
 				if (error.isEmpty()) {
-					if (const auto strong = weak.data()) {
+					if (const auto strong = weak.get()) {
 						strong->closeBox();
 					}
 					show->showToast({
 						.text = PeerVerifyPhrases(peer).sent(
 							tr::now,
 							lt_name,
-							Ui::Text::Bold(peer->shortName()),
-							Ui::Text::WithEntities),
+							tr::bold(peer->shortName()),
+							tr::marked),
 						.duration = kSetupVerificationToastDuration,
 					});
 				} else {
@@ -153,8 +175,8 @@ void Controller::confirmAdd(not_null<PeerData*> peer) {
 		Ui::ConfirmBox(box, {
 			.text = phrases.text(
 				lt_name,
-				rpl::single(Ui::Text::Bold(peer->shortName())),
-				Ui::Text::WithEntities),
+				rpl::single(tr::bold(peer->shortName())),
+				tr::marked),
 			.confirmed = send,
 			.confirmText = phrases.submit(),
 			.title = phrases.title(),
@@ -172,10 +194,33 @@ void Controller::confirmAdd(not_null<PeerData*> peer) {
 			box,
 			st::createPollField,
 			Ui::InputField::Mode::NoNewlines,
-			rpl::single(state->description),
-			state->description
+			rpl::single(state->description.text),
+			TextWithTags{
+				state->description.text,
+				TextUtilities::ConvertEntitiesToTextTags(
+					state->description.entities)
+			}
 		), st::createPollFieldPadding);
 		state->field = field;
+
+		field->setMarkdownReplacesEnabled(rpl::single(
+			Ui::MarkdownEnabledState{
+				Ui::MarkdownEnabled{ .typedTags = false },
+			}));
+		field->setEditLinkCallback(DefaultEditLinkCallback(show, field));
+		field->setTagMimeProcessor([](QStringView mimeTag) {
+			using Field = Ui::InputField;
+			auto all = TextUtilities::SplitTags(mimeTag);
+			for (auto i = all.begin(); i != all.end();) {
+				if (!Field::IsValidMarkdownLink(*i)
+					|| TextUtilities::IsMentionLink(*i)) {
+					i = all.erase(i);
+					continue;
+				}
+				++i;
+			}
+			return TextUtilities::JoinTag(all);
+		});
 
 		box->setFocusCallback([=] {
 			field->setFocusFast();
@@ -183,12 +228,16 @@ void Controller::confirmAdd(not_null<PeerData*> peer) {
 
 		Ui::AddSkip(box->verticalLayout());
 
-		field->changes() | rpl::start_with_next([=] {
-			state->description = field->getLastText();
+		field->changes() | rpl::on_next([=] {
+			const auto value = field->getTextWithAppliedMarkdown();
+			state->description = OnlyTextUrlEntities({
+				value.text,
+				TextUtilities::ConvertTextTagsToEntities(value.tags),
+			});
 		}, field->lifetime());
 
 		field->setMaxLength(limit * 2);
-		Ui::AddLengthLimitLabel(field, limit, std::nullopt);
+		Ui::AddLengthLimitLabel(field, limit);
 
 		Ui::AddDividerText(box->verticalLayout(), phrases.about());
 	}));
@@ -204,10 +253,10 @@ void Controller::confirmRemove(not_null<PeerData*> peer) {
 				return;
 			}
 			*sent = true;
-			const auto weak = Ui::MakeWeak(box);
+			const auto weak = base::make_weak(box);
 			Remove(bot, peer, [=](QString error) {
 				if (error.isEmpty()) {
-					if (const auto strong = weak.data()) {
+					if (const auto strong = weak.get()) {
 						strong->closeBox();
 					}
 					show->showToast(tr::lng_bot_verify_remove_done(tr::now));

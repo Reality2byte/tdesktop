@@ -16,8 +16,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/wrap/vertical_layout.h"
 #include "webrtc/webrtc_device_common.h"
 #include "webrtc/webrtc_environment.h"
+
 #include "styles/style_calls.h"
-#include "styles/style_layers.h"
 
 namespace Calls {
 namespace {
@@ -25,11 +25,10 @@ namespace {
 class Subsection final : public Ui::Menu::ItemBase {
 public:
 	Subsection(
-		not_null<RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
 		const QString &text);
 
-	not_null<QAction*> action() const override;
 	bool isEnabled() const override;
 
 private:
@@ -37,20 +36,18 @@ private:
 
 	const style::Menu &_st;
 	const base::unique_qptr<Ui::FlatLabel> _text;
-	const not_null<QAction*> _dummyAction;
 
 };
 
 class Selector final : public Ui::Menu::ItemBase {
 public:
 	Selector(
-		not_null<RpWidget*> parent,
+		not_null<Ui::Menu::Menu*> parent,
 		const style::Menu &st,
 		rpl::producer<std::vector<Webrtc::DeviceInfo>> devices,
 		rpl::producer<Webrtc::DeviceResolvedId> chosen,
 		Fn<void(QString)> selected);
 
-	not_null<QAction*> action() const override;
 	bool isEnabled() const override;
 
 private:
@@ -59,14 +56,13 @@ private:
 
 	const base::unique_qptr<Ui::ScrollArea> _scroll;
 	const not_null<Ui::VerticalLayout*> _list;
-	const not_null<QAction*> _dummyAction;
 
 	base::flat_map<QString, int> _ids;
 
 };
 
 Subsection::Subsection(
-	not_null<RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
 	const QString &text)
 : Ui::Menu::ItemBase(parent, st)
@@ -74,18 +70,13 @@ Subsection::Subsection(
 , _text(base::make_unique_q<Ui::FlatLabel>(
 	this,
 	text,
-	st::callDeviceSelectionLabel))
-, _dummyAction(new QAction(parent)) {
+	st::callDeviceSelectionLabel)) {
 	setPointerCursor(false);
 
-	initResizeHook(parent->sizeValue());
+	fitToMenuWidth();
 
 	_text->resizeToWidth(st::callDeviceSelectionLabel.minWidth);
 	_text->moveToLeft(st.itemPadding.left(), st.itemPadding.top());
-}
-
-not_null<QAction*> Subsection::action() const {
-	return _dummyAction;
 }
 
 bool Subsection::isEnabled() const {
@@ -99,24 +90,23 @@ int Subsection::contentHeight() const {
 }
 
 Selector::Selector(
-	not_null<RpWidget*> parent,
+	not_null<Ui::Menu::Menu*> parent,
 	const style::Menu &st,
 	rpl::producer<std::vector<Webrtc::DeviceInfo>> devices,
 	rpl::producer<Webrtc::DeviceResolvedId> chosen,
 	Fn<void(QString)> selected)
 : Ui::Menu::ItemBase(parent, st)
 , _scroll(base::make_unique_q<Ui::ScrollArea>(this))
-, _list(_scroll->setOwnedWidget(object_ptr<Ui::VerticalLayout>(this)))
-, _dummyAction(new QAction(parent)) {
+, _list(_scroll->setOwnedWidget(object_ptr<Ui::VerticalLayout>(this))) {
 	setPointerCursor(false);
 
-	initResizeHook(parent->sizeValue());
+	fitToMenuWidth();
 
 	const auto padding = st.itemPadding;
 	const auto group = std::make_shared<Ui::RadiobuttonGroup>();
 	std::move(
 		chosen
-	) | rpl::start_with_next([=](Webrtc::DeviceResolvedId id) {
+	) | rpl::on_next([=](Webrtc::DeviceResolvedId id) {
 		const auto value = id.isDefault() ? 0 : registerId(id.value);
 		if (!group->hasValue() || group->current() != value) {
 			group->setValue(value);
@@ -138,7 +128,7 @@ Selector::Selector(
 
 	std::move(
 		devices
-	) | rpl::start_with_next([=](const std::vector<Webrtc::DeviceInfo> &v) {
+	) | rpl::on_next([=](const std::vector<Webrtc::DeviceInfo> &v) {
 		while (_list->count()) {
 			delete _list->widgetAt(0);
 		}
@@ -167,10 +157,6 @@ Selector::Selector(
 		}
 		resize(width(), contentHeight());
 	}, lifetime());
-}
-
-not_null<QAction*> Selector::action() const {
-	return _dummyAction;
 }
 
 bool Selector::isEnabled() const {
@@ -214,10 +200,13 @@ void AddDeviceSelection(
 		Unexpected("Type in AddDeviceSelection.");
 	}();
 	menu->addAction(
-		base::make_unique_q<Subsection>(menu, menu->st().menu, title));
+		base::make_unique_q<Subsection>(
+			menu->menu(),
+			menu->st().menu,
+			title));
 	menu->addAction(
 		base::make_unique_q<Selector>(
-			menu,
+			menu->menu(),
 			menu->st().menu,
 			environment->devicesValue(type.type),
 			std::move(type.chosen),

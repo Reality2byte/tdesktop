@@ -48,6 +48,8 @@ constexpr auto kExportDcShift = 0x04;
 constexpr auto kExportMediaDcShift = 0x05;
 constexpr auto kGroupCallStreamDcShift = 0x06;
 constexpr auto kStatsDcShift = 0x07;
+constexpr auto kToncenterDcShift = 0x08;
+constexpr auto kWalletShareDcShift = 0x09;
 constexpr auto kMaxMediaDcCount = 0x10;
 constexpr auto kBaseDownloadDcShift = 0x10;
 constexpr auto kBaseUploadDcShift = 0x20;
@@ -250,11 +252,7 @@ inline MTPvector<T> MTP_vector() {
 template <typename Rng>
 inline auto MTP_vector_from_range(Rng &&range) {
 	using T = std::remove_cvref_t<decltype(*ranges::begin(range))>;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0 ,0)
 	return MTP_vector<T>(std::forward<Rng>(range) | ranges::to<QList>());
-#else // QT_VERSION >= 6.0
-	return MTP_vector<T>(std::forward<Rng>(range) | ranges::to<QVector>());
-#endif // QT_VERSION < 6.0
 }
 
 namespace tl {
@@ -267,6 +265,22 @@ struct Reader;
 
 template <>
 struct Writer<mtpBuffer> {
+	template <typename Item>
+	requires (std::is_same_v<Item, int_type>
+		|| std::is_same_v<Item, long_type>)
+	static void PutVector(mtpBuffer &to, const QVector<Item> &values) {
+		constexpr auto kWide = std::is_same_v<Item, long_type>;
+		const auto start = to.size();
+		to.resizeForOverwrite(start + values.size() * (kWide ? 2 : 1));
+		auto out = to.data() + start;
+		for (const auto &item : values) {
+			*out++ = mtpPrime(item.v);
+			if constexpr (kWide) {
+				*out++ = mtpPrime(item.v >> 32);
+			}
+		}
+	}
+
 	static void PutBytes(mtpBuffer &to, const void *bytes, uint32 count) {
 		constexpr auto kPrime = sizeof(uint32);
 		const auto primes = (count / kPrime) + (count % kPrime ? 1 : 0);

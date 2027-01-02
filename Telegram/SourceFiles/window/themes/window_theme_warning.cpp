@@ -7,15 +7,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/themes/window_theme_warning.h"
 
+#include "lang/lang_keys.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/shadow.h"
+#include "ui/cached_round_corners.h"
 #include "ui/painter.h"
 #include "ui/ui_utility.h"
-#include "ui/cached_round_corners.h"
 #include "window/themes/window_theme.h"
-#include "lang/lang_keys.h"
-#include "styles/style_layers.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_layers.h"
 
 namespace Window {
 namespace Theme {
@@ -26,15 +27,12 @@ constexpr int kWaitBeforeRevertMs = 15999;
 } // namespace
 
 WarningWidget::WarningWidget(QWidget *parent)
-: TWidget(parent)
+: RpWidget(parent)
 , _timer([=] { handleTimer(); })
 , _secondsLeft(kWaitBeforeRevertMs / 1000)
 , _keepChanges(this, tr::lng_theme_keep_changes(), st::defaultBoxButton)
 , _revert(this, tr::lng_theme_revert(), st::defaultBoxButton) {
-	using TextTransform = Ui::RoundButton::TextTransform;
-	_keepChanges->setTextTransform(TextTransform::NoTransform);
 	_keepChanges->setClickedCallback([] { KeepApplied(); });
-	_revert->setTextTransform(TextTransform::NoTransform);
 	_revert->setClickedCallback([] { Revert(); });
 	updateText();
 }
@@ -46,7 +44,7 @@ void WarningWidget::keyPressEvent(QKeyEvent *e) {
 }
 
 void WarningWidget::paintEvent(QPaintEvent *e) {
-	Painter p(this);
+	auto p = QPainter(this);
 
 	if (!_cache.isNull()) {
 		if (!_animation.animating()) {
@@ -70,11 +68,21 @@ void WarningWidget::paintEvent(QPaintEvent *e) {
 
 	p.setFont(st::boxTitleFont);
 	p.setPen(st::boxTitleFg);
-	p.drawTextLeft(_inner.x() + st::boxTitlePosition.x(), _inner.y() + st::boxTitlePosition.y(), width(), tr::lng_theme_sure_keep(tr::now));
+	Ui::DrawTextLeft(
+		p,
+		_inner.x() + st::boxTitlePosition.x(),
+		_inner.y() + st::boxTitlePosition.y(),
+		width(),
+		tr::lng_theme_sure_keep(tr::now));
 
 	p.setFont(st::boxTextFont);
 	p.setPen(st::boxTextFg);
-	p.drawTextLeft(_inner.x() + st::boxTitlePosition.x(), _inner.y() + st::themeWarningTextTop, width(), _text);
+	Ui::DrawTextLeft(
+		p,
+		_inner.x() + st::boxTitlePosition.x(),
+		_inner.y() + st::themeWarningTextTop,
+		width(),
+		_text);
 }
 
 void WarningWidget::resizeEvent(QResizeEvent *e) {

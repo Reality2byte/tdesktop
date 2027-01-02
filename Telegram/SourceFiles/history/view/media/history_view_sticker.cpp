@@ -7,32 +7,37 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "history/view/media/history_view_sticker.h"
 
+#include "base/options.h"
 #include "boxes/sticker_set_box.h"
-#include "history/history.h"
-#include "history/history_item_components.h"
-#include "history/history_item.h"
-#include "history/view/history_view_element.h"
-#include "history/view/history_view_cursor_state.h"
-#include "history/view/media/history_view_media_common.h"
-#include "history/view/media/history_view_sticker_player.h"
-#include "ui/image/image.h"
-#include "ui/chat/chat_style.h"
-#include "ui/effects/path_shift_gradient.h"
-#include "ui/text/custom_emoji_instance.h"
-#include "ui/emoji_config.h"
-#include "ui/painter.h"
-#include "ui/power_saving.h"
+#include "chat_helpers/stickers_lottie.h"
 #include "core/application.h"
-#include "core/core_settings.h"
 #include "core/click_handler_types.h"
-#include "window/window_session_controller.h"
-#include "data/data_session.h"
+#include "core/core_settings.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
 #include "data/data_file_click_handler.h"
 #include "data/data_file_origin.h"
-#include "chat_helpers/stickers_lottie.h"
+#include "data/data_session.h"
+#include "history/view/media/history_view_media_common.h"
+#include "history/view/media/history_view_sticker_player.h"
+#include "history/view/history_view_cursor_state.h"
+#include "history/view/history_view_element.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "history/history_item_components.h"
+#include "lang/lang_keys.h"
+#include "ui/chat/chat_style.h"
+#include "ui/effects/path_shift_gradient.h"
+#include "ui/image/image.h"
+#include "ui/text/custom_emoji_instance.h"
+#include "ui/power_saving.h"
+#include "window/window_session_controller.h"
+
 #include "styles/style_chat.h"
+#include "styles/style_chat_helpers.h"
+#include "styles/style_menu_icons.h"
+
+#include <QtGui/QPainter>
 
 namespace HistoryView {
 namespace {
@@ -42,6 +47,11 @@ constexpr auto kMaxEmojiSizeFixed = 256;
 constexpr auto kPremiumMultiplier = (1 + 0.245 * 2);
 constexpr auto kEmojiMultiplier = 3;
 constexpr auto kMessageEffectMultiplier = 2;
+
+base::options::option<int> OptionStickerSize({
+	.id = "sticker-size",
+	.name = "Sticker size",
+});
 
 [[nodiscard]] QImage CacheDiceImage(
 		const QString &emoji,
@@ -86,7 +96,8 @@ Sticker::Sticker(
 , _data(data)
 , _replacements(replacements)
 , _cachingTag(ChatHelpers::StickerLottieSize::MessageHistory)
-, _skipPremiumEffect(skipPremiumEffect) {
+, _skipPremiumEffect(skipPremiumEffect)
+, _sensitiveBlurred(parent->data()->isMediaSensitive()) {
 	if ((_dataMedia = _data->activeMediaView())) {
 		dataMediaCreated();
 	} else {
@@ -172,12 +183,16 @@ bool Sticker::readyToDrawAnimationFrame() {
 		return true;
 	}
 	const auto sticker = _data->sticker();
-	if (!sticker) {
+	if (!sticker || _sensitiveBlurred) {
 		return false;
 	}
 
 	ensureDataMediaCreated();
-	_dataMedia->checkStickerLarge();
+	if (_parent->context() == Context::MediaEditor) {
+		_dataMedia->automaticLoad(_data->stickerSetOrigin(), nullptr);
+	} else {
+		_dataMedia->checkStickerLarge();
+	}
 	const auto loaded = _dataMedia->loaded();
 	const auto waitingForPremium = hasPremiumEffect()
 		&& _dataMedia->videoThumbnailContent().isEmpty();
@@ -189,6 +204,13 @@ bool Sticker::readyToDrawAnimationFrame() {
 
 QSize Sticker::Size() {
 	const auto side = std::min(st::maxStickerSize, kMaxSizeFixed);
+	if (OptionStickerSize.value() > 0) [[unlikely]] {
+		const auto scaled = std::clamp(
+			style::ConvertScale(OptionStickerSize.value()),
+			style::ConvertScale(50),
+			side);
+		return { scaled, scaled };
+	}
 	return { side, side };
 }
 
@@ -198,11 +220,6 @@ QSize Sticker::Size(not_null<DocumentData*> document) {
 
 QSize Sticker::PremiumEffectSize(not_null<DocumentData*> document) {
 	return Size(document) * kPremiumMultiplier;
-}
-
-QSize Sticker::UsualPremiumEffectSize() {
-	return DownscaledSize({ kMaxSizeFixed, kMaxSizeFixed }, Size())
-		* kPremiumMultiplier;
 }
 
 QSize Sticker::EmojiEffectSize() {
@@ -219,7 +236,7 @@ QSize Sticker::EmojiSize() {
 }
 
 void Sticker::draw(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &r) {
 	if (!customEmojiPart()) {
@@ -234,9 +251,70 @@ void Sticker::draw(
 		|| !paintPixmap(p, context, r)) {
 		paintPath(p, context, r);
 	}
+	if (_sensitiveBlurred) {
+		paintSensitiveTag(p, context, r);
+	}
+}
+
+void Sticker::paintSensitiveTag(
+		QPainter &p,
+		const PaintContext &context,
+		const QRect &r) {
+	auto text = Ui::Text::String();
+	auto iconSkip = 0;
+	text.setText(
+		st::semiboldTextStyle,
+		tr::lng_sensitive_tag(tr::now));
+	iconSkip = st::mediaMenuIconStealth.width() * 1.4;
+	const auto width = iconSkip + text.maxWidth();
+	const auto inner = QRect(0, 0, width, text.minHeight());
+	const auto outer = style::centerrect(
+		r,
+		inner.marginsAdded(st::paidTagPadding));
+	const auto size = outer.size();
+	const auto real = outer.marginsRemoved(st::paidTagPadding);
+	const auto radius = std::min(size.width(), size.height()) / 2;
+	p.setPen(Qt::NoPen);
+	p.setBrush(context.st->msgServiceBg());
+	p.drawRoundedRect(outer, radius, radius);
+	p.setPen(context.st->msgServiceFg());
+	if (iconSkip) {
+		st::mediaMenuIconStealth.paint(
+			p,
+			real.x(),
+			(outer.y()
+				+ (size.height() - st::mediaMenuIconStealth.height()) / 2),
+			outer.width(),
+			context.st->msgServiceFg()->c);
+	}
+	text.draw(
+		p,
+		{
+			.position = { real.x() + iconSkip, real.y() },
+			.availableWidth = width,
+			.palette = context.textPalette,
+			.paused = context.paused,
+		});
 }
 
 ClickHandlerPtr Sticker::link() {
+	if (!_sensitiveBlurred
+		&& _data->isSecretFile()
+		&& _data->sticker()
+		&& !_data->sticker()->isAnimated()
+		&& _dataMedia
+		&& !_dataMedia->loaded()) {
+		if (!_download) {
+			const auto weak = base::make_weak(this);
+			_download = std::make_shared<LambdaClickHandler>([weak] {
+				if (const auto that = weak.get()
+					; that && !that->_sensitiveBlurred) {
+					that->_data->save(that->_parent->data()->fullId(), {});
+				}
+			});
+		}
+		return _download;
+	}
 	return _link;
 }
 
@@ -248,6 +326,10 @@ DocumentData *Sticker::document() {
 	return _data;
 }
 
+bool Sticker::stoppedOnLastFrame() const {
+	return _stopOnLastFrame && (!_lastFrameCached.isNull() || atTheEnd());
+}
+
 void Sticker::stickerClearLoopPlayed() {
 	if (!_playingOnce) {
 		_oncePlayed = false;
@@ -256,7 +338,7 @@ void Sticker::stickerClearLoopPlayed() {
 }
 
 void Sticker::paintAnimationFrame(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &r) {
 	const auto colored = (customEmojiPart() && _data->emojiUsesTextColor())
@@ -264,10 +346,11 @@ void Sticker::paintAnimationFrame(
 		: (context.selected() && !_nextLastFrame)
 		? context.st->msgStickerOverlay()->c
 		: QColor(0, 0, 0, 0);
-	const auto powerSavingFlag = (emojiSticker() || _diceIndex >= 0)
+	const auto powerSavingFlag = emojiSticker()
 		? PowerSaving::kEmojiChat
 		: PowerSaving::kStickersChat;
-	const auto paused = context.paused || On(powerSavingFlag);
+	const auto paused = context.paused
+		|| (_diceIndex < 0 && On(powerSavingFlag));
 	const auto frame = _player
 		? _player->frame(
 			_size,
@@ -329,7 +412,7 @@ void Sticker::paintAnimationFrame(
 }
 
 bool Sticker::paintPixmap(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &r) {
 	const auto pixmap = paintedPixmap(context);
@@ -358,7 +441,7 @@ bool Sticker::paintPixmap(
 }
 
 void Sticker::paintPath(
-		Painter &p,
+		QPainter &p,
 		const PaintContext &context,
 		const QRect &r) {
 	const auto pathGradient = _parent->delegate()->elementPathShiftGradient();
@@ -403,8 +486,15 @@ QPixmap Sticker::paintedPixmap(const PaintContext &context) const {
 		: context.selected()
 		? &context.st->msgStickerOverlay()
 		: nullptr;
-	const auto good = _dataMedia->goodThumbnail();
-	if (const auto image = _dataMedia->getStickerLarge()) {
+	const auto good = _sensitiveBlurred
+		? nullptr
+		: _dataMedia->goodThumbnail();
+	const auto image = _sensitiveBlurred
+		? nullptr
+		: (_parent->context() == Context::MediaEditor)
+		? _dataMedia->getStickerLargeNow()
+		: _dataMedia->getStickerLarge();
+	if (image) {
 		return image->pix(useSize, { .colored = colored });
 	//
 	// Inline thumbnails can't have alpha channel.
@@ -445,7 +535,9 @@ void Sticker::refreshLink() {
 		return;
 	}
 	const auto sticker = _data->sticker();
-	if (emojiSticker()) {
+	if (_sensitiveBlurred) {
+		_link = MakeSensitiveMediaLink(nullptr, _parent->data());
+	} else if (emojiSticker()) {
 		const auto weak = base::make_weak(this);
 		_link = std::make_shared<LambdaClickHandler>([weak] {
 			if (const auto that = weak.get()) {
@@ -521,7 +613,7 @@ void Sticker::dataMediaCreated() const {
 void Sticker::setDiceIndex(const QString &emoji, int index) {
 	_diceEmoji = emoji;
 	_diceIndex = index;
-	_playingOnce = (index >= 0);
+	_playingOnce = (index > 0);
 	_stopOnLastFrame = (index > 0);
 }
 

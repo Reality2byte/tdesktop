@@ -8,14 +8,16 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/boxes/confirm_phone_box.h"
 
 #include "core/file_utilities.h"
+#include "lang/lang_keys.h"
 #include "ui/boxes/confirm_box.h"
-#include "ui/widgets/buttons.h"
-#include "ui/widgets/labels.h"
 #include "ui/text/format_values.h" // Ui::FormatPhone
 #include "ui/text/text_utilities.h"
-#include "lang/lang_keys.h"
-#include "styles/style_layers.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/labels.h"
+
 #include "styles/style_boxes.h"
+#include "styles/style_edit_peer_members.h"
+#include "styles/style_layers.h"
 
 namespace Ui {
 
@@ -34,8 +36,6 @@ ConfirmPhoneBox::ConfirmPhoneBox(
 			tr::lng_intro_fragment_button(),
 			st::fragmentBoxButton);
 		_fragment->setClickedCallback([=] { File::OpenUrl(openUrl); });
-		_fragment->setTextTransform(
-			Ui::RoundButton::TextTransform::NoTransform);
 	}
 	if (timeout) {
 		_call.setStatus({ Ui::SentCodeCall::State::Waiting, *timeout });
@@ -51,9 +51,10 @@ void ConfirmPhoneBox::prepare() {
 		this,
 		tr::lng_confirm_phone_about(
 			lt_phone,
-			rpl::single(Ui::Text::Bold(Ui::FormatPhone(_phone))),
-			Ui::Text::WithEntities),
+			rpl::single(tr::bold(Ui::FormatPhone(_phone))),
+			tr::marked),
 		st::confirmPhoneAboutLabel);
+	_about->resizeToWidth(st::boxWidth - 2 * st::usernamePadding.left());
 
 	_code.create(this, st::confirmPhoneCodeField, tr::lng_code_ph());
 	_code->setAutoSubmit(_sentCodeLength, [=] { sendCode(); });
@@ -74,7 +75,7 @@ void ConfirmPhoneBox::prepare() {
 			+ (_fragment ? (_fragment->height() + fragmentSkip()) : 0));
 
 	_code->submits(
-	) | rpl::start_with_next([=] { sendCode(); }, _code->lifetime());
+	) | rpl::on_next([=] { sendCode(); }, _code->lifetime());
 
 	showChildren();
 }
@@ -183,10 +184,6 @@ void ConfirmPhoneBox::showServerError(const QString &text) {
 	_code->setDisabled(false);
 	_code->setFocus();
 	showError(text);
-}
-
-QString ConfirmPhoneBox::getPhone() const {
-	return _phone;
 }
 
 } // namespace Ui

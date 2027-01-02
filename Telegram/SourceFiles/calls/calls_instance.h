@@ -7,6 +7,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
+#include "base/timer.h"
 #include "mtproto/sender.h"
 
 namespace crl {
@@ -28,6 +29,10 @@ class Track;
 namespace Main {
 class Session;
 } // namespace Main
+
+namespace MTP {
+class DedicatedLoader;
+} // namespace MTP
 
 namespace Ui {
 class Show;
@@ -55,6 +60,11 @@ struct DhConfig;
 struct InviteRequest;
 struct StartConferenceInfo;
 
+struct StartOutgoingCallArgs {
+	bool video = false;
+	bool isConfirmed = false;
+};
+
 struct StartGroupCallArgs {
 	enum class JoinConfirm {
 		None,
@@ -80,7 +90,7 @@ public:
 	Instance();
 	~Instance();
 
-	void startOutgoingCall(not_null<UserData*> user, bool video);
+	void startOutgoingCall(not_null<UserData*> user, StartOutgoingCallArgs);
 	void startOrJoinGroupCall(
 		std::shared_ptr<Ui::Show> show,
 		not_null<PeerData*> peer,
@@ -117,14 +127,15 @@ public:
 	bool minimizeCurrentActiveCall();
 	bool toggleFullScreenCurrentActiveCall();
 	bool closeCurrentActiveCall();
+	void hidePanelLayers();
 	[[nodiscard]] auto getVideoCapture(
 		std::optional<QString> deviceId = std::nullopt,
 		bool isScreenCapture = false)
 		-> std::shared_ptr<tgcalls::VideoCaptureInterface>;
+	void holdVideoCaptureUntilDisabled(
+		not_null<tgcalls::VideoCaptureInterface*> capture);
 	void requestPermissionsOrFail(Fn<void()> onSuccess, bool video = true);
 
-	[[nodiscard]] const ConferenceInvites &conferenceInvites(
-		CallId conferenceId) const;
 	void registerConferenceInvite(
 		CallId conferenceId,
 		not_null<UserData*> user,
@@ -147,8 +158,17 @@ public:
 
 	[[nodiscard]] FnMut<void()> addAsyncWaiter();
 
+	void registerVideoStream(not_null<GroupCall*> call);
+
 	[[nodiscard]] bool isSharingScreen() const;
 	[[nodiscard]] bool isQuitPrevent();
+
+	[[nodiscard]] QString voipModelPath() const;
+	[[nodiscard]] auto readVoipModel() const
+		-> std::shared_ptr<const std::vector<uint8_t>>;
+	[[nodiscard]] bool waitForVoipModel(
+		rpl::lifetime &lifetime,
+		Fn<void()> resume);
 
 private:
 	class Delegate;
@@ -157,7 +177,10 @@ private:
 	not_null<Media::Audio::Track*> ensureSoundLoaded(const QString &key);
 	void playSoundOnce(const QString &key);
 
-	void createCall(not_null<UserData*> user, CallType type, bool isVideo);
+	void createCall(
+		not_null<UserData*> user,
+		CallType type,
+		StartOutgoingCallArgs);
 	void destroyCall(not_null<Call*> call);
 	void finishConferenceInvitations(const StartConferenceInfo &args);
 
@@ -177,7 +200,17 @@ private:
 
 	void refreshDhConfig();
 	void refreshServerConfig(not_null<Main::Session*> session);
+	void requestVoipModels(not_null<Main::Session*> session);
+	void applyVoipModel(
+		not_null<Main::Session*> session,
+		mtpRequestId requestId,
+		const MTPDocument *document);
+	void loadVoipModel(
+		not_null<Main::Session*> session,
+		const MTPDdocument &fields);
+	void selectVoipModel(uint64 id);
 	bytes::const_span updateDhConfig(const MTPmessages_DhConfig &data);
+	bool activateUnconfirmedCall(not_null<UserData*> user);
 
 	void destroyCurrentCall(
 		Data::GroupCall *migrateCall = nullptr,
@@ -198,6 +231,7 @@ private:
 	crl::time _lastServerConfigUpdateTime = 0;
 	base::weak_ptr<Main::Session> _serverConfigRequestSession;
 	std::weak_ptr<tgcalls::VideoCaptureInterface> _videoCapture;
+	std::weak_ptr<tgcalls::VideoCaptureInterface> _videoCaptureNative;
 
 	std::unique_ptr<Call> _currentCall;
 	rpl::event_stream<Call*> _currentCallChanges;
@@ -205,6 +239,7 @@ private:
 
 	std::unique_ptr<GroupCall> _currentGroupCall;
 	std::unique_ptr<GroupCall> _startingGroupCall;
+	base::weak_ptr<Call> _startingGroupCallSource;
 	rpl::event_stream<GroupCall*> _currentGroupCallChanges;
 	std::unique_ptr<Group::Panel> _currentGroupCallPanel;
 
@@ -215,7 +250,21 @@ private:
 
 	base::flat_map<CallId, ConferenceInvites> _conferenceInvites;
 
-	base::flat_set<std::unique_ptr<crl::semaphore>> _asyncWaiters;
+	base::flat_set<std::shared_ptr<crl::semaphore>> _asyncWaiters;
+
+	base::flat_map<
+		not_null<Main::Session*>,
+		std::vector<base::weak_ptr<GroupCall>>> _streams;
+
+	QString _voipModelPath;
+	std::unique_ptr<MTP::DedicatedLoader> _voipModelLoader;
+	base::Timer _voipModelsTimer;
+	rpl::event_stream<> _voipModelUpdates;
+	mtpRequestId _voipModelsRequestId = 0;
+	bool _voipModelUnavailable = false;
+	bool _voipModelWaitExpired = false;
+
+	rpl::lifetime _lifetime;
 
 };
 

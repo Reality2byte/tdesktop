@@ -7,39 +7,49 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "window/notifications_manager.h"
 
-#include "base/options.h"
-#include "base/qt/qt_key_modifiers.h"
-#include "platform/platform_notifications_manager.h"
-#include "window/notifications_manager_default.h"
-#include "media/audio/media_audio_track.h"
-#include "media/audio/media_audio.h"
-#include "mtproto/mtproto_config.h"
-#include "history/history.h"
-#include "history/history_item_components.h"
-#include "history/view/history_view_chat_section.h"
-#include "lang/lang_keys.h"
-#include "data/notify/data_notify_settings.h"
-#include "data/stickers/data_custom_emoji.h"
-#include "data/data_document_media.h"
-#include "data/data_saved_sublist.h"
-#include "data/data_session.h"
-#include "data/data_channel.h"
-#include "data/data_forum_topic.h"
-#include "data/data_user.h"
-#include "data/data_document.h"
-#include "data/data_poll.h"
-#include "base/unixtime.h"
-#include "window/window_controller.h"
-#include "window/window_session_controller.h"
-#include "core/application.h"
-#include "mainwindow.h"
+#include "api/api_reactions_notify_settings.h"
 #include "api/api_updates.h"
 #include "apiwrap.h"
+#include "base/platform/base_platform_info.h"
+#include "base/qt/qt_key_modifiers.h"
+#include "base/options.h"
+#include "base/unixtime.h"
+#include "chat_helpers/message_field.h"
+#include "core/application.h"
+#include "core/core_settings.h"
+#include "core/version.h"
+#include "data/notify/data_notify_settings.h"
+#include "data/stickers/data_custom_emoji.h"
+#include "data/data_changes.h"
+#include "data/data_document.h"
+#include "data/data_document_media.h"
+#include "data/data_forum_topic.h"
+#include "data/data_poll.h"
+#include "data/data_saved_sublist.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "history/view/history_view_chat_section.h"
+#include "history/history.h"
+#include "history/history_item_components.h"
+#include "history/history_item_helpers.h"
+#include "lang/lang_keys.h"
 #include "main/main_account.h"
-#include "main/main_session.h"
 #include "main/main_domain.h"
-#include "ui/text/text_utilities.h"
+#include "main/main_session.h"
+#include "main/main_session_settings.h"
+#include "mainwindow.h"
+#include "media/audio/media_audio.h"
+#include "media/audio/media_audio_track.h"
+#include "mtproto/mtproto_config.h"
+#include "platform/platform_notifications_manager.h"
+#include "storage/storage_account.h"
+#include "window/notifications_emoji.h"
+#include "window/notifications_manager_default.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
 
+#include <QtGui/QGuiApplication>
+#include <QtGui/QScreen>
 #include <QtGui/QWindow>
 
 #if __has_include(<gio/gio.hpp>)
@@ -57,11 +67,54 @@ constexpr auto kMinimalAlertDelay = crl::time(500);
 constexpr auto kWaitingForAllGroupedDelay = crl::time(1000);
 constexpr auto kReactionNotificationEach = 60 * 60 * crl::time(1000);
 
-#ifdef Q_OS_MAC
+#ifdef Q_OS_MACOS
 constexpr auto kSystemAlertDuration = crl::time(1000);
-#else // !Q_OS_MAC
+#else // !Q_OS_MACOS
 constexpr auto kSystemAlertDuration = crl::time(0);
-#endif // Q_OS_MAC
+#endif // Q_OS_MACOS
+
+base::options::toggle OptionCustomNotification({
+	.id = kOptionCustomNotification,
+	.name = "Force non-native notifications availability",
+	.description = "Allow to disable native notifications"
+		" even if custom notifications are broken on this platform",
+	.scope = [] {
+		return Platform::Notifications::Enforced();
+	},
+});
+
+base::options::toggle OptionGNotification({
+	.id = kOptionGNotification,
+	.name = "GNotification",
+	.description = "Force enable GLib's GNotification."
+		" When disabled, autodetect is used.",
+	.scope = [] {
+#if __has_include(<gio/gio.hpp>)
+		using namespace gi::repository;
+		return bool(Gio::Application::get_default());
+#else // __has_include(<gio/gio.hpp>)
+		return false;
+#endif // __has_include(<gio/gio.hpp>)
+	},
+});
+
+base::options::toggle OptionMacModernNotifications({
+	.id = kOptionMacModernNotifications,
+	.name = "Modern macOS notifications",
+	.description = "Use UserNotifications framework"
+		" for native notifications (macOS 10.14+)."
+		" System asks for notifications permission on first launch."
+		" Once used, it stays in use even if turned off,"
+		" because macOS stops showing the older notifications.",
+	.scope = base::options::macos,
+	.restartRequired = true,
+});
+
+base::options::toggle HideReplyButtonOption({
+	.id = kOptionHideReplyButton,
+	.name = "Hide reply button",
+	.description = "Hide reply button in notifications.",
+});
 
 [[nodiscard]] QString PlaceholderReactionText() {
 	static const auto result = QString::fromUtf8("\xf0\x9f\x92\xad");
@@ -126,31 +179,55 @@ constexpr auto kSystemAlertDuration = crl::time(0);
 		: std::optional<DocumentId>();
 }
 
+[[nodiscard]] bool AllowNotificationActions(not_null<PeerData*> peer) {
+	return (Platform::IsMac() || Platform::IsLinux())
+		&& peer->isNotificationsUser();
+}
+
+void AppendToLocalDraft(
+		not_null<History*> history,
+		const FullReplyTo &replyTo,
+		const TextWithTags &added) {
+	const auto existing = history->localDraft(
+		replyTo.topicRootId,
+		replyTo.monoforumPeerId);
+	const auto fresh = Data::DraftIsNull(existing);
+	const auto textWithTags = JoinDraftTexts(
+		existing ? existing->textWithTags : TextWithTags(),
+		added);
+	const auto length = int(textWithTags.text.size());
+	const auto cursor = MessageCursor{ length, length, Ui::kQFixedMax };
+	if (fresh) {
+		history->setLocalDraft(std::make_unique<Data::Draft>(
+			textWithTags,
+			replyTo,
+			SuggestOptions(),
+			cursor,
+			Data::WebPageDraft()));
+	} else {
+		existing->textWithTags = textWithTags;
+		existing->aiApplied = false;
+		existing->cursor = cursor;
+	}
+}
+
 } // namespace
 
+const char kOptionCustomNotification[] = "custom-notification";
 const char kOptionGNotification[] = "gnotification";
-
-base::options::toggle OptionGNotification({
-	.id = kOptionGNotification,
-	.name = "GNotification",
-	.description = "Force enable GLib's GNotification."
-		" When disabled, autodetect is used.",
-	.scope = [] {
-#if __has_include(<gio/gio.hpp>)
-		using namespace gi::repository;
-		return bool(Gio::Application::get_default());
-#else // __has_include(<gio/gio.hpp>)
-		return false;
-#endif // __has_include(<gio/gio.hpp>)
-	},
-	.restartRequired = true,
-});
+const char kOptionMacModernNotifications[] = "mac-modern-notifications";
+const char kOptionHideReplyButton[] = "hide-reply-button";
 
 struct System::Waiter {
 	NotificationInHistoryKey key;
-	UserData *reactionSender = nullptr;
+	UserData *reactionOrVoteSender = nullptr;
 	Data::ItemNotificationType type = Data::ItemNotificationType::Message;
 	crl::time when = 0;
+};
+
+struct System::Alert {
+	NotificationInHistoryKey key;
+	PeerData *notifyBy = nullptr;
 };
 
 System::NotificationInHistoryKey::NotificationInHistoryKey(
@@ -170,7 +247,7 @@ System::System()
 , _waitForAllGroupedTimer([=] { showGrouped(); })
 , _manager(std::make_unique<DummyManager>(this)) {
 	settingsChanged(
-	) | rpl::start_with_next([=](ChangeType type) {
+	) | rpl::on_next([=](ChangeType type) {
 		if (type == ChangeType::DesktopEnabled) {
 			clearAll();
 		} else if (type == ChangeType::ViewParams) {
@@ -180,6 +257,13 @@ System::System()
 			Core::App().domain().notifyUnreadBadgeChanged();
 		}
 	}, lifetime());
+
+	rpl::merge(
+		OptionCustomNotification.changes(),
+		OptionGNotification.changes()
+	 ) | rpl::on_next([=] {
+		createManager();
+	}, lifetime());
 }
 
 void System::createManager() {
@@ -188,12 +272,16 @@ void System::createManager() {
 
 void System::setManager(Fn<std::unique_ptr<Manager>()> create) {
 	Expects(_manager != nullptr);
+	const auto oldManager = _manager.get();
 	const auto guard = gsl::finally([&] {
 		Ensures(_manager != nullptr);
+		if (oldManager != _manager.get()) {
+			_managerChanged.fire({});
+		}
 	});
 
 	if ((Core::App().settings().nativeNotifications()
-				|| Platform::Notifications::Enforced())
+				|| nativeEnforced())
 			&& Platform::Notifications::Supported()) {
 		if (_manager->type() == ManagerType::Native) {
 			return;
@@ -205,7 +293,7 @@ void System::setManager(Fn<std::unique_ptr<Manager>()> create) {
 		}
 	}
 
-	if (Platform::Notifications::Enforced()) {
+	if (nativeEnforced()) {
 		if (_manager->type() != ManagerType::Dummy) {
 			_manager = std::make_unique<DummyManager>(this);
 		}
@@ -214,34 +302,49 @@ void System::setManager(Fn<std::unique_ptr<Manager>()> create) {
 	}
 }
 
+Manager &System::manager() const {
+	Expects(_manager != nullptr);
+	return *_manager;
+}
+
+rpl::producer<> System::managerChanged() const {
+	return _managerChanged.events();
+}
+
+bool System::nativeEnforced() const {
+	return !OptionCustomNotification.value() && Platform::Notifications::Enforced();
+}
+
 Main::Session *System::findSession(uint64 sessionId) const {
 	for (const auto &[index, account] : Core::App().domain().accounts()) {
 		if (const auto session = account->maybeSession()) {
 			if (session->uniqueId() == sessionId) {
-				return session;
+				return session->updates().simRestricted()
+					? nullptr
+					: session;
 			}
 		}
 	}
 	return nullptr;
 }
 
-bool System::skipReactionNotification(not_null<HistoryItem*> item) const {
-	const auto id = ReactionNotificationId{
+bool System::skipSentNotification(
+		not_null<HistoryItem*> item,
+		base::flat_map<SentNotificationId, crl::time> &already) const {
+	const auto id = SentNotificationId{
 		.itemId = item->fullId(),
 		.sessionId = item->history()->session().uniqueId(),
 	};
 	const auto now = crl::now();
 	const auto clearBefore = now - kReactionNotificationEach;
-	for (auto i = begin(_sentReactionNotifications)
-		; i != end(_sentReactionNotifications)
-		;) {
+	for (auto i = begin(already); i != end(already);) {
 		if (i->second <= clearBefore) {
-			i = _sentReactionNotifications.erase(i);
+			i = already.erase(i);
 		} else {
 			++i;
 		}
 	}
-	return !_sentReactionNotifications.emplace(id, now).second;
+	return !already.emplace(id, now).second;
 }
 
 System::SkipState System::skipNotification(
@@ -249,10 +352,20 @@ System::SkipState System::skipNotification(
 	const auto item = notification.item;
 	const auto type = notification.type;
 	const auto messageType = (type == Data::ItemNotificationType::Message);
-	if (!item->notificationThread()->currentNotification()
+	const auto thread = item->maybeNotificationThread();
+	if (!thread
+		|| !thread->currentNotification()
 		|| (messageType && item->skipNotification())
 		|| (type == Data::ItemNotificationType::Reaction
-			&& skipReactionNotification(item))) {
+			&& skipSentNotification(item, _sentReactionNotifications))
+		|| (type == Data::ItemNotificationType::PollVote
+			&& skipSentNotification(item, _sentPollVoteNotifications))) {
+		return { SkipState::Skip };
+	}
+	const auto &settings = Core::App().settings();
+	if (!settings.desktopNotify()
+		&& !settings.soundNotify()
+		&& !settings.flashBounceNotify()) {
 		return { SkipState::Skip };
 	}
 	return computeSkipState(notification);
@@ -281,11 +394,8 @@ System::SkipState System::computeSkipState(
 		&& item->isFromScheduled();
 	const auto notifyBy = messageType
 		? item->specialNotificationPeer()
-		: notification.reactionSender;
-	if (Core::Quitting()) {
-		return { SkipState::Skip };
-	} else if (!Core::App().settings().notifyFromAll()
-		&& &thread->session().account() != &Core::App().domain().active()) {
+		: notification.reactionOrVoteSender;
+	if (Core::Quitting() || !allowsNotifications(&thread->session())) {
 		return { SkipState::Skip };
 	}
 
@@ -346,7 +456,7 @@ void System::registerThread(not_null<Data::Thread*> thread) {
 	if (const auto topic = thread->asTopic()) {
 		const auto &[i, ok] = _watchedTopics.emplace(topic, rpl::lifetime());
 		if (ok) {
-			topic->destroyed() | rpl::start_with_next([=] {
+			topic->destroyed() | rpl::on_next([=] {
 				clearFromTopic(topic);
 			}, i->second);
 		}
@@ -355,7 +465,7 @@ void System::registerThread(not_null<Data::Thread*> thread) {
 			sublist,
 			rpl::lifetime());
 		if (ok) {
-			sublist->destroyed() | rpl::start_with_next([=] {
+			sublist->destroyed() | rpl::on_next([=] {
 				clearFromSublist(sublist);
 			}, i->second);
 		}
@@ -376,7 +486,8 @@ void System::schedule(Data::ItemNotification notification) {
 	const auto ready = (skip.value != SkipState::Unknown)
 		&& item->notificationReady();
 
-	const auto minimalDelay = (type == Data::ItemNotificationType::Reaction)
+	const auto minimalDelay = (type == Data::ItemNotificationType::Reaction
+		|| type == Data::ItemNotificationType::PollVote)
 		? kMinimalDelay
 		: item->Has<HistoryMessageForwarded>()
 		? kMinimalForwardDelay
@@ -384,10 +495,13 @@ void System::schedule(Data::ItemNotification notification) {
 	const auto timing = countTiming(thread, minimalDelay);
 	const auto notifyBy = (type == Data::ItemNotificationType::Message)
 		? item->specialNotificationPeer()
-		: notification.reactionSender;
+		: notification.reactionOrVoteSender;
 	if (!skip.silent) {
 		registerThread(thread);
-		_whenAlerts[thread].emplace(timing.when, notifyBy);
+		_whenAlerts[thread].emplace(timing.when, Alert{
+			.key = NotificationInHistoryKey(notification),
+			.notifyBy = notifyBy,
+		});
 	}
 	if (const auto user = item->history()->peer->asUser()) {
 		if (user->hasStarsPerMessage()
@@ -409,10 +523,15 @@ void System::schedule(Data::ItemNotification notification) {
 		if (it == addTo.end() || it->second.when > timing.when) {
 			addTo.emplace(thread, Waiter{
 				.key = key,
-				.reactionSender = notification.reactionSender,
+				.reactionOrVoteSender = notification.reactionOrVoteSender,
 				.type = notification.type,
 				.when = timing.when,
 			});
+		}
+	} else {
+		thread->popNotification(notification);
+		if (skip.silent) {
+			return;
 		}
 	}
 	if (ready) {
@@ -431,8 +550,15 @@ void System::clearAll() {
 	for (const auto &[thread, _] : _whenMaps) {
 		thread->clearNotifications();
 	}
+	clearPending();
+}
+
+void System::clearPending() {
+	_waitTimer.cancel();
+	clearGrouped();
 	_whenMaps.clear();
 	_whenAlerts.clear();
+	_shownIncoming.clear();
 	_waiters.clear();
 	_settingWaiters.clear();
 	_watchedTopics.clear();
@@ -447,6 +573,7 @@ void System::clearFromTopic(not_null<Data::ForumTopic*> topic) {
 	topic->clearNotifications();
 	_whenMaps.remove(topic);
 	_whenAlerts.remove(topic);
+	_shownIncoming.remove(topic);
 	_waiters.remove(topic);
 	_settingWaiters.remove(topic);
 
@@ -508,6 +635,7 @@ void System::clearForThreadIf(Fn<bool(not_null<Data::Thread*>)> predicate) {
 		}
 	};
 	clearFrom(_whenAlerts);
+	clearFrom(_shownIncoming);
 	clearFrom(_waiters);
 	clearFrom(_settingWaiters);
 
@@ -524,7 +652,65 @@ void System::clearFromHistory(not_null<History*> history) {
 	});
 }
 
+bool System::accountSelected(not_null<Main::Session*> session) const {
+	return Core::App().settings().notifyFromAll()
+		&& !session->settings().accountNotificationsMuted();
+}
+
+bool System::otherAccountSelected(not_null<Main::Session*> session) const {
+	return ranges::any_of(
+		Core::App().domain().accounts(),
+		[&](const auto &entry) {
+		const auto other = entry.account->maybeSession();
+		return other && other != session && accountSelected(other);
+	});
+}
+
+bool System::allowsNotifications(not_null<Main::Session*> session) const {
+	return !session->updates().simRestricted()
+		&& (accountSelected(session)
+			|| ((&session->account() == &Core::App().domain().active())
+				&& !otherAccountSelected(session)));
+}
+
+void System::selectAccounts(
+		not_null<Main::Session*> onlyChange,
+		bool enabled) {
+	selectAccounts([=](not_null<Main::Session*> session) {
+		return (onlyChange == session) ? enabled : accountSelected(session);
+	});
+}
+
+void System::selectAccounts(Fn<bool(not_null<Main::Session*>)> isSelected) {
+	auto &app = Core::App();
+	auto any = false;
+	for (const auto &[index, account] : app.domain().accounts()) {
+		if (const auto session = account->maybeSession()) {
+			const auto selected = isSelected(session);
+			any |= selected;
+			if (session->settings().accountNotificationsMuted() == selected) {
+				session->settings().setAccountNotificationsMuted(!selected);
+				session->saveSettingsDelayed();
+			}
+		}
+	}
+	app.settings().setNotifyFromAll(any);
+	app.saveSettingsDelayed();
+	for (const auto &[index, account] : app.domain().accounts()) {
+		if (const auto session = account->maybeSession()) {
+			if (!allowsNotifications(session)) {
+				clearFromSession(session);
+			}
+		}
+	}
+	app.domain().notifyUnreadBadgeChanged();
+	notifySettingsChanged(ChangeType::AccountSelection);
+}
+
 void System::clearFromSession(not_null<Main::Session*> session) {
+	if (_lastHistorySessionId == session->uniqueId()) {
+		clearGrouped();
+	}
 	if (_manager) {
 		_manager->clearFromSession(session);
 	}
@@ -533,12 +719,22 @@ void System::clearFromSession(not_null<Main::Session*> session) {
 	});
 }
 
-void System::clearIncomingFromHistory(not_null<History*> history) {
+void System::clearIncomingFromHistory(
+		not_null<History*> history,
+		MsgId till) {
+	const auto last = history->lastServerMessage();
+	if (till && (!last || last->id > till)) {
+		clearReadIncoming(history, [=](not_null<HistoryItem*> item) {
+			return item->id <= till;
+		});
+		return;
+	}
 	if (_manager) {
 		_manager->clearFromHistory(history);
 	}
 	history->clearIncomingNotifications();
 	_whenAlerts.remove(history);
+	_shownIncoming.remove(history);
 }
 
 void System::clearIncomingFromTopic(not_null<Data::ForumTopic*> topic) {
@@ -547,6 +743,7 @@ void System::clearIncomingFromTopic(not_null<Data::ForumTopic*> topic) {
 	}
 	topic->clearIncomingNotifications();
 	_whenAlerts.remove(topic);
+	_shownIncoming.remove(topic);
 }
 
 void System::clearIncomingFromSublist(
@@ -556,6 +753,88 @@ void System::clearIncomingFromSublist(
 	}
 	sublist->clearIncomingNotifications();
 	_whenAlerts.remove(sublist);
+}
+
+void System::clearReadFromTopic(
+		not_null<Data::ForumTopic*> topic,
+		MsgId readTillId) {
+	clearReadIncoming(topic, [=](not_null<HistoryItem*> item) {
+		return (item->id <= readTillId);
+	});
+}
+
+void System::clearReadFromSublist(
+		not_null<Data::SavedSublist*> sublist,
+		MsgId readTillId) {
+	const auto sublistPeerId = sublist->sublistPeer()->id;
+	const auto read = [=](not_null<HistoryItem*> item) {
+		return (item->id <= readTillId)
+			&& (item->sublistPeerId() == sublistPeerId);
+	};
+	clearReadIncoming(sublist, read);
+	clearReadIncoming(sublist->owningHistory(), read);
+}
+
+void System::clearReadIncoming(
+		not_null<Data::Thread*> thread,
+		Fn<bool(not_null<HistoryItem*>)> read) {
+	thread->clearIncomingNotifications(read);
+	const auto owner = &thread->owner();
+	const auto peerId = thread->peer()->id;
+	const auto covered = [&](HistoryItem *item) {
+		return item && !item->out() && read(item);
+	};
+	const auto i = _whenAlerts.find(thread);
+	if (i != end(_whenAlerts)) {
+		for (auto j = begin(i->second); j != end(i->second);) {
+			const auto &key = j->second.key;
+			if (key.type == Data::ItemNotificationType::Message
+				&& covered(owner->message(peerId, key.messageId))) {
+				j = i->second.erase(j);
+			} else {
+				++j;
+			}
+		}
+		if (i->second.empty()) {
+			_whenAlerts.erase(i);
+		}
+	}
+	const auto k = _shownIncoming.find(thread);
+	if (k == end(_shownIncoming)) {
+		return;
+	}
+	auto kept = base::flat_set<MsgId>();
+	auto hide = std::vector<not_null<HistoryItem*>>();
+	for (const auto id : k->second) {
+		const auto item = owner->message(peerId, id);
+		if (covered(item)) {
+			hide.push_back(item);
+		} else if (item) {
+			kept.emplace(id);
+		}
+	}
+	if (kept.empty()) {
+		_shownIncoming.erase(k);
+	} else {
+		k->second = std::move(kept);
+	}
+	if (_manager) {
+		// Newest first, so the custom popup queue never promotes a hidden one.
+		for (const auto &item : ranges::views::reverse(hide)) {
+			_manager->clearFromItem(item);
+		}
+	}
+}
+
+void System::rememberShownIncoming(
+		not_null<Data::Thread*> thread,
+		not_null<HistoryItem*> item) {
+	if (!item->out()
+		&& (thread->asHistory()
+			|| thread->asTopic()
+			|| thread->owningHistory()->amMonoforumAdmin())) {
+		_shownIncoming[thread].emplace(item->id);
+	}
 }
 
 void System::clearFromItem(not_null<HistoryItem*> item) {
@@ -568,13 +847,7 @@ void System::clearAllFast() {
 	if (_manager) {
 		_manager->clearAllFast();
 	}
-
-	_whenMaps.clear();
-	_whenAlerts.clear();
-	_waiters.clear();
-	_settingWaiters.clear();
-	_watchedTopics.clear();
-	_watchedSublists.clear();
+	clearPending();
 }
 
 void System::checkDelayed() {
@@ -589,7 +862,7 @@ void System::checkDelayed() {
 			}
 			const auto state = computeSkipState({
 				.item = item,
-				.reactionSender = i->second.reactionSender,
+				.reactionOrVoteSender = i->second.reactionOrVoteSender,
 				.type = i->second.type,
 			});
 			if (state.value == SkipState::Skip) {
@@ -615,19 +888,29 @@ void System::showGrouped() {
 	Expects(_manager != nullptr);
 
 	if (const auto session = findSession(_lastHistorySessionId)) {
-		if (const auto lastItem = session->data().message(_lastHistoryItemId)) {
-			_waitForAllGroupedTimer.cancel();
+		const auto lastItem = session->data().message(_lastHistoryItemId);
+		if (lastItem && allowsNotifications(session)) {
+			const auto thread = lastItem->maybeNotificationThread();
+			// A summary of several forwards may span threads, so skip it.
+			if (thread && _lastForwardedCount < 2) {
+				rememberShownIncoming(thread, lastItem);
+			}
 			_manager->showNotification({
 				.item = lastItem,
 				.forwardedCount = _lastForwardedCount,
 				.soundId = _lastSoundId,
 			});
-			_lastForwardedCount = 0;
-			_lastHistoryItemId = FullMsgId();
-			_lastHistorySessionId = 0;
-			_lastSoundId = {};
 		}
 	}
+	clearGrouped();
+}
+
+void System::clearGrouped() {
+	_waitForAllGroupedTimer.cancel();
+	_lastForwardedCount = 0;
+	_lastHistoryItemId = FullMsgId();
+	_lastHistorySessionId = 0;
+	_lastSoundId = {};
 }
 
 void System::showNext() {
@@ -656,9 +939,13 @@ void System::showNext() {
 	auto alertThread = (Data::Thread*)nullptr;
 	auto alertSoundId = std::optional<DocumentId>();
 	for (auto i = _whenAlerts.begin(); i != _whenAlerts.end();) {
+		if (!allowsNotifications(&i->first->session())) {
+			i = _whenAlerts.erase(i);
+			continue;
+		}
 		while (!i->second.empty() && i->second.begin()->first <= ms) {
 			const auto thread = i->first;
-			const auto from = i->second.begin()->second;
+			const auto from = i->second.begin()->second.notifyBy;
 			if (const auto soundId = MaybeSoundFor(thread, from)) {
 				alertThread = thread;
 				alertSoundId = soundId;
@@ -695,9 +982,18 @@ void System::showNext() {
 		if (settings.soundNotify()) {
 			const auto owner = &alertThread->owner();
 			const auto id = owner->notifySettings().sound(alertThread).id;
+			auto volume
+				= owner->session().settings().ringtoneVolume(
+					alertThread->peer()->id,
+					alertThread->topicRootId(),
+					alertThread->monoforumPeerId());
+			if (!volume) {
+				volume = owner->session().settings().ringtoneVolume(
+					Data::DefaultNotifyType(alertThread->peer()));
+			}
 			_manager->maybePlaySound(crl::guard(&owner->session(), [=] {
 				const auto track = lookupSound(owner, id);
-				track->playOnce();
+				track->playOnce(volume ? volume * 0.01 : 0);
 				Media::Player::mixer()->suppressAll(track->getLengthMs());
 				Media::Player::mixer()->scheduleFaderCallback();
 			}));
@@ -719,6 +1015,12 @@ void System::showNext() {
 		auto notifyThread = (Data::Thread*)nullptr;
 		for (auto i = _waiters.begin(); i != _waiters.end();) {
 			const auto thread = i->first;
+			if (!allowsNotifications(&thread->session())) {
+				thread->clearNotifications();
+				_whenMaps.remove(thread);
+				i = _waiters.erase(i);
+				continue;
+			}
 			auto current = thread->currentNotification();
 			if (current && current->item->id != i->second.key.messageId) {
 				auto j = _whenMaps.find(thread);
@@ -776,7 +1078,7 @@ void System::showNext() {
 			: nullptr;
 		auto forwardedCount = isForwarded ? 1 : 0;
 
-		const auto thread = notifyItem->notificationThread();
+		const auto thread = not_null(notifyThread);
 		const auto j = _whenMaps.find(thread);
 		if (j == _whenMaps.cend()) {
 			thread->clearNotifications();
@@ -819,7 +1121,9 @@ void System::showNext() {
 					? nextNotify->item.get()
 					: nullptr;
 				if (nextItem
-					&& qAbs(int64(nextItem->date()) - int64(groupedItem->date())) < 2) {
+					&& std::abs(int64(nextItem->date())
+						- int64(groupedItem->date()))
+						< 2) {
 					if (isForwarded
 						&& groupedItem->author() == nextItem->author()) {
 						++forwardedCount;
@@ -871,18 +1175,30 @@ void System::showNext() {
 			showGrouped();
 			const auto reactionNotification
 				= (notify->type == Data::ItemNotificationType::Reaction);
+			const auto pollVoteNotification
+				= (notify->type == Data::ItemNotificationType::PollVote);
 			const auto reaction = reactionNotification
-				? notify->item->lookupUnreadReaction(notify->reactionSender)
+				? notify->item->lookupUnreadReaction(notify->reactionOrVoteSender)
 				: Data::ReactionId();
-			const auto soundFrom = reactionNotification
-				? notify->reactionSender
+			const auto pollVoteOption = pollVoteNotification
+				? notify->item->lookupUnreadPollVote(
+					notify->reactionOrVoteSender)
+				: QByteArray();
+			const auto soundFrom = (reactionNotification
+				|| pollVoteNotification)
+				? notify->reactionOrVoteSender
 				: notify->item->specialNotificationPeer();
-			if (!reactionNotification || !reaction.empty()) {
+			if ((!reactionNotification || !reaction.empty())
+				&& (!pollVoteNotification || !pollVoteOption.isEmpty())) {
+				if (messageType) {
+					rememberShownIncoming(thread, notify->item);
+				}
 				_manager->showNotification({
 					.item = notify->item,
 					.forwardedCount = forwardedCount,
-					.reactionFrom = notify->reactionSender,
+					.reactionFrom = notify->reactionOrVoteSender,
 					.reactionId = reaction,
+					.pollVoteOption = pollVoteOption,
 					.soundId = (notifySilent
 						? std::nullopt
 						: MaybeSoundFor(notifyThread, soundFrom)),
@@ -967,8 +1283,72 @@ void System::notifySettingsChanged(ChangeType type) {
 	return _settingsChanged.fire(std::move(type));
 }
 
-void System::playSound(not_null<Main::Session*> session, DocumentId id) {
-	lookupSound(&session->data(), id)->playOnce();
+bool System::setEnabled(bool enabled) {
+	auto &settings = Core::App().settings();
+	const auto desktop = settings.desktopNotify();
+	const auto sound = settings.soundNotify();
+	const auto flash = settings.flashBounceNotify();
+	if (desktop == enabled && (enabled || (!sound && !flash))) {
+		return false;
+	}
+	settings.setDesktopNotify(enabled);
+	if (enabled) {
+		if (!sound && settings.rememberedSoundNotifyFromTray()) {
+			settings.setSoundNotify(true);
+			settings.setRememberedSoundNotifyFromTray(false);
+		}
+		if (!flash && settings.rememberedFlashBounceNotifyFromTray()) {
+			settings.setFlashBounceNotify(true);
+			settings.setRememberedFlashBounceNotifyFromTray(false);
+		}
+	} else {
+		if (desktop || sound) {
+			settings.setRememberedSoundNotifyFromTray(sound);
+		}
+		if (desktop || flash) {
+			settings.setRememberedFlashBounceNotifyFromTray(flash);
+		}
+		settings.setSoundNotify(false);
+		settings.setFlashBounceNotify(false);
+	}
+	Core::App().saveSettingsDelayed();
+	if (desktop != enabled) {
+		notifySettingsChanged(ChangeType::DesktopEnabled);
+	} else if (!enabled) {
+		clearPending();
+	}
+	if (sound != settings.soundNotify()) {
+		notifySettingsChanged(ChangeType::SoundEnabled);
+	}
+	if (flash != settings.flashBounceNotify()) {
+		notifySettingsChanged(ChangeType::FlashBounceEnabled);
+	}
+	return true;
+}
+
+bool System::volumeSupported() const {
+	// Play through native notification system if toasts are enabled.
+	return Core::App().settings().soundNotify()
+		&& (!Core::App().settings().desktopNotify()
+			|| _manager->type() != ManagerType::Native
+			|| Platform::Notifications::VolumeSupported());
+}
+
+rpl::producer<bool> System::volumeSupportedValue() const {
+	return rpl::single(
+		rpl::empty_value()
+	) | rpl::then(
+		rpl::merge(settingsChanged() | rpl::to_empty, managerChanged())
+	) | rpl::map([=] {
+		return volumeSupported();
+	}) | rpl::distinct_until_changed();
+}
+
+void System::playSound(
+		not_null<Main::Session*> session,
+		DocumentId id,
+		float64 volumeOverride) {
+	lookupSound(&session->data(), id)->playOnce(volumeOverride);
 }
 
 Manager::DisplayOptions Manager::getNotificationOptions(
@@ -984,7 +1364,8 @@ Manager::DisplayOptions Manager::getNotificationOptions(
 	result.hideNameAndPhoto = hideEverything
 		|| (view > Core::Settings::NotifyView::ShowName);
 	result.hideMessageText = hideEverything
-		|| (view > Core::Settings::NotifyView::ShowPreview);
+		|| (view > Core::Settings::NotifyView::ShowPreview)
+		|| (peer && peer->isSecretChat());
 	result.hideMarkAsRead = result.hideMessageText
 		|| (type != Data::ItemNotificationType::Message)
 		|| !item
@@ -994,11 +1375,12 @@ Manager::DisplayOptions Manager::getNotificationOptions(
 			&& (!topic || !Data::CanSendTexts(topic)))
 		|| peer->isBroadcast()
 		|| (peer->slowmodeSecondsLeft() > 0)
-		|| (peer->starsPerMessageChecked() > 0);
+		|| (peer->starsPerMessageChecked() > 0)
+		|| HideReplyButtonOption.value();
 	result.spoilerLoginCode = item
 		&& !item->out()
-		&& peer->isNotificationsUser()
-		&& Core::App().isSharingScreen();
+		&& (peer->isNotificationsUser()
+			|| peer->isVerifyCodes());
 	return result;
 }
 
@@ -1006,12 +1388,14 @@ TextWithEntities Manager::ComposeReactionEmoji(
 		not_null<Main::Session*> session,
 		const Data::ReactionId &reaction) {
 	if (const auto emoji = std::get_if<QString>(&reaction.data)) {
-		return TextWithEntities{ *emoji };
+		return TextWithEntities{ WithEmojiPresentation(*emoji) };
 	}
 	const auto id = v::get<DocumentId>(reaction.data);
 	const auto document = session->data().document(id);
 	const auto sticker = document->sticker();
-	const auto text = sticker ? sticker->alt : PlaceholderReactionText();
+	const auto text = sticker
+		? WithEmojiPresentation(sticker->alt)
+		: PlaceholderReactionText();
 	return TextWithEntities{
 		text,
 		{
@@ -1036,7 +1420,7 @@ TextWithEntities Manager::ComposeReactionNotification(
 			tr::now,
 			lt_reaction,
 			reactionWithEntities,
-			Ui::Text::WithEntities);
+			tr::marked);
 	};
 	if (hideContent) {
 		return simple(tr::lng_reaction_notext);
@@ -1049,7 +1433,7 @@ TextWithEntities Manager::ComposeReactionNotification(
 			reactionWithEntities,
 			lt_text,
 			item->notificationText(),
-			Ui::Text::WithEntities);
+			tr::marked);
 	};
 	if (!media || media->webpage()) {
 		return text();
@@ -1070,28 +1454,21 @@ TextWithEntities Manager::ComposeReactionNotification(
 				lt_reaction,
 				reactionWithEntities,
 				lt_emoji,
-				Ui::Text::WithEntities(sticker->alt),
-				Ui::Text::WithEntities);
+				tr::marked(WithEmojiPresentation(sticker->alt)),
+				tr::marked);
 		}
 		return simple(tr::lng_reaction_document);
 	} else if (const auto contact = media->sharedContact()) {
-		const auto name = contact->firstName.isEmpty()
-			? contact->lastName
-			: contact->lastName.isEmpty()
-			? contact->firstName
-			: tr::lng_full_name(
-				tr::now,
-				lt_first_name,
-				contact->firstName,
-				lt_last_name,
-				contact->lastName);
+		const auto name = langFullName(
+			contact->firstName,
+			contact->lastName);
 		return tr::lng_reaction_contact(
 			tr::now,
 			lt_reaction,
 			reactionWithEntities,
 			lt_name,
-			Ui::Text::WithEntities(name),
-			Ui::Text::WithEntities);
+			tr::marked(name),
+			tr::marked);
 	} else if (media->location()) {
 		return simple(tr::lng_reaction_location);
 		// lng_reaction_live_location not used right now :(
@@ -1104,13 +1481,61 @@ TextWithEntities Manager::ComposeReactionNotification(
 				reactionWithEntities,
 				lt_title,
 				poll->question,
-				Ui::Text::WithEntities);
+				tr::marked);
 	} else if (media->game()) {
 		return simple(tr::lng_reaction_game);
 	} else if (media->invoice()) {
 		return simple(tr::lng_reaction_invoice);
 	}
 	return text();
+}
+
+TextWithEntities Manager::ComposePollVoteNotification(
+		not_null<HistoryItem*> item,
+		const QByteArray &option,
+		bool hideContent) {
+	if (hideContent) {
+		return tr::lng_poll_vote_notext(tr::now, tr::marked);
+	}
+	const auto poll = LookupNotificationPoll(item);
+	if (!poll) {
+		return tr::lng_poll_vote_notext(tr::now, tr::marked);
+	}
+	if (const auto answer = poll->answerByOption(option)) {
+		return tr::lng_poll_vote_option(
+			tr::now,
+			lt_option,
+			answer->text,
+			tr::marked);
+	}
+	return tr::lng_poll_vote(
+		tr::now,
+		lt_title,
+		poll->question,
+		tr::marked);
+}
+
+Manager::ContextId Manager::ItemContextId(not_null<HistoryItem*> item) {
+	const auto history = item->history();
+	return {
+		.sessionId = history->session().uniqueId(),
+		.peerId = history->peer->id,
+		.topicRootId = item->topicRootId(),
+		.monoforumPeerId = (history->amMonoforumAdmin()
+			? item->sublistPeerId()
+			: PeerId()),
+	};
+}
+
+Manager::ContextId Manager::SublistContextId(
+		not_null<Data::SavedSublist*> sublist) {
+	return {
+		.sessionId = sublist->session().uniqueId(),
+		.peerId = sublist->owningHistory()->peer->id,
+		// Monoforum items are never in a topic, so topicRootId() is General.
+		.topicRootId = Data::ForumTopic::kGeneralId,
+		.monoforumPeerId = sublist->sublistPeer()->id,
+	};
 }
 
 TextWithEntities Manager::addTargetAccountName(
@@ -1157,34 +1582,38 @@ void Manager::notificationActivated(
 			id.msgId);
 		const auto topic = item ? item->topic() : nullptr;
 		const auto sublist = item ? item->savedSublist() : nullptr;
-		if (!options.draft.text.isEmpty()) {
-			const auto topicRootId = topic
-				? topic->rootId()
-				: id.contextId.topicRootId;
-			const auto monoforumPeerId = (sublist && sublist->parentChat())
-				? sublist->sublistPeer()->id
-				: id.contextId.monoforumPeerId;
-			const auto replyToId = (id.msgId > 0
-				&& !history->peer->isUser()
-				&& id.msgId != topicRootId)
-				? FullMsgId(history->peer->id, id.msgId)
-				: FullMsgId();
-			const auto length = int(options.draft.text.size());
-			auto draft = std::make_unique<Data::Draft>(
-				std::move(options.draft),
-				FullReplyTo{
-					.messageId = replyToId,
-					.topicRootId = topicRootId,
-					.monoforumPeerId = monoforumPeerId,
-				},
-				SuggestPostOptions(),
-				MessageCursor{
-					length,
-					length,
-					Ui::kQFixedMax,
-				},
-				Data::WebPageDraft());
-			history->setLocalDraft(std::move(draft));
+		const auto topicRootId = topic
+			? topic->rootId()
+			: (history->peer->isForum() && !history->peer->isBot())
+			? id.contextId.topicRootId
+			: MsgId();
+		const auto monoforumPeerId = (sublist && sublist->parentChat())
+			? sublist->sublistPeer()->id
+			: id.contextId.monoforumPeerId;
+		const auto replyToId = (id.msgId > 0
+			&& !history->peer->isUser()
+			&& id.msgId != topicRootId)
+			? FullMsgId(history->peer->id, id.msgId)
+			: FullMsgId();
+		const auto replyTo = FullReplyTo{
+			.messageId = replyToId,
+			.topicRootId = topicRootId,
+			.monoforumPeerId = monoforumPeerId,
+		};
+		const auto typed = !options.draft.text.isEmpty();
+		const auto thread = typed
+			? history->threadFor(topicRootId, monoforumPeerId)
+			: nullptr;
+		const auto shown = thread
+			&& ranges::any_of(session->windows(), [&](const auto &window) {
+				return (window->activeChatCurrent().thread() == thread);
+			});
+		const auto append = [=, draft = std::move(options.draft)] {
+			AppendToLocalDraft(history, replyTo, draft);
+		};
+		if (typed && !shown) {
+			session->local().readDraftsWithCursors(history);
+			append();
 		}
 		const auto openSeparated = options.allowNewWindow
 			&& base::IsCtrlPressed();
@@ -1192,6 +1621,16 @@ void Manager::notificationActivated(
 			history,
 			id.msgId,
 			openSeparated);
+		if (shown) {
+			Core::App().materializeLocalDrafts();
+			append();
+			const auto current = history->threadFor(
+				topicRootId,
+				monoforumPeerId);
+			if (current) {
+				session->changes().localDraftAdded(current, append);
+			}
+		}
 		onAfterNotificationActivated(id, window);
 	}
 }
@@ -1229,7 +1668,7 @@ Window::SessionController *Manager::openNotificationMessage(
 
 	const auto separateId = !topic
 		? Window::SeparateId(history->peer)
-		: history->peer->asChannel()->useSubsectionTabs()
+		: history->peer->useSubsectionTabs()
 		? Window::SeparateId(Window::SeparateType::Chat, topic)
 		: Window::SeparateId(Window::SeparateType::Forum, history);
 	const auto separate = Core::App().separateWindowFor(separateId);
@@ -1263,13 +1702,10 @@ Window::SessionController *Manager::openNotificationMessage(
 	}
 	const auto window = separate
 		? separate->sessionController()
-		: openSeparated
-		? [&] {
-			const auto window = Core::App().ensureSeparateWindowFor(
-				separateId,
-				itemId);
-			return window ? window->sessionController() : nullptr;
-		}()
+		: (openSeparated && CanShowSeparateWindow(separateId))
+		? Core::App().ensureSeparateWindowFor(
+			separateId,
+			itemId)->sessionController()
 		: history->session().tryResolveWindow();
 	if (window) {
 		window->widget()->showFromTray();
@@ -1290,7 +1726,9 @@ Window::SessionController *Manager::openNotificationMessage(
 void Manager::notificationReplied(
 		NotificationId id,
 		const TextWithTags &reply) {
-	if (!id.contextId.sessionId || !id.contextId.peerId) {
+	if (!id.contextId.sessionId
+		|| !id.contextId.peerId
+		|| Core::App().passcodeLocked()) {
 		return;
 	}
 
@@ -1309,7 +1747,8 @@ void Manager::notificationReplied(
 		? sublist->sublistPeer()->id
 		: id.contextId.monoforumPeerId;
 
-	auto message = Api::MessageToSend(Api::SendAction(history));
+	auto message = Api::MessageToSend(
+		Api::SendAction::FromOutsideChat(history));
 	message.textWithTags = reply;
 	const auto replyToId = (id.msgId > 0 && !history->peer->isUser()
 		&& id.msgId != topicRootId)
@@ -1322,7 +1761,6 @@ void Manager::notificationReplied(
 		.topicRootId = topic ? topic->rootId() : 0,
 		.monoforumPeerId = monoforumPeerId,
 	};
-	message.action.clearDraft = false;
 	history->session().api().sendMessage(std::move(message));
 
 	if (item && item->isUnreadMention() && !item->isIncomingUnreadMedia()) {
@@ -1330,12 +1768,103 @@ void Manager::notificationReplied(
 	}
 }
 
+void Manager::notificationActionActivated(
+		NotificationId id,
+		const QString &actionId) {
+	if (Core::App().passcodeLocked()) {
+		return;
+	} else if (actionId == u"markAsRead"_q) {
+		notificationReplied(id, {});
+		return;
+	}
+	if (!actionId.startsWith(u"callbackButton:"_q)) {
+		return;
+	}
+	const auto payload = QStringView(actionId).mid(15);
+	const auto sep = payload.indexOf(':');
+	if (sep < 0) {
+		return;
+	}
+	const auto row = payload.left(sep).toInt();
+	const auto column = payload.mid(sep + 1).toInt();
+	if (!id.contextId.sessionId || !id.contextId.peerId) {
+		return;
+	}
+	const auto session = system()->findSession(id.contextId.sessionId);
+	if (!session) {
+		return;
+	}
+	const auto history = session->data().history(id.contextId.peerId);
+	const auto item = history->owner().message(history->peer, id.msgId);
+	if (!item || !item->isRegular()) {
+		return;
+	}
+	const auto owner = &history->owner();
+	const auto fullId = item->fullId();
+	const auto button = HistoryMessageMarkupButton::Get(
+		owner,
+		fullId,
+		row,
+		column);
+	if (!button || button->requestId) {
+		return;
+	}
+	using ButtonType = HistoryMessageMarkupButton::Type;
+	if (button->type != ButtonType::Callback) {
+		return;
+	}
+	auto flags = MTPmessages_GetBotCallbackAnswer::Flags(0);
+	flags |= MTPmessages_GetBotCallbackAnswer::Flag::f_data;
+	const auto sendData = button->data;
+	button->requestId = session->api().request(
+		MTPmessages_GetBotCallbackAnswer(
+			MTP_flags(flags),
+			history->peer->input(),
+			MTP_int(item->id),
+			MTP_bytes(sendData),
+			MTP_inputCheckPasswordEmpty())
+	).done([=](const MTPmessages_BotCallbackAnswer &result) {
+		const auto item = owner->message(fullId);
+		if (!item) {
+			return;
+		}
+		if (const auto button = HistoryMessageMarkupButton::Get(
+				owner,
+				fullId,
+				row,
+				column)) {
+			button->requestId = 0;
+			owner->requestItemRepaint(item);
+		}
+	}).fail([=](const MTP::Error &error) {
+		const auto item = owner->message(fullId);
+		if (!item) {
+			return;
+		}
+		if (const auto button = HistoryMessageMarkupButton::Get(
+				owner,
+				fullId,
+				row,
+				column)) {
+			button->requestId = 0;
+		}
+	}).send();
+}
+
+void Manager::maybePlaySound(Fn<void()> playSound) {
+	if (_system->volumeSupported()) {
+		doMaybePlaySound(std::move(playSound));
+	}
+}
+
 void NativeManager::doShowNotification(NotificationFields &&fields) {
-	const auto options = getNotificationOptions(
-		fields.item,
-		(fields.reactionFrom
-			? Data::ItemNotificationType::Reaction
-			: Data::ItemNotificationType::Message));
+	const auto pollVote = !fields.pollVoteOption.isEmpty();
+	const auto type = fields.reactionFrom
+		? (pollVote
+			? Data::ItemNotificationType::PollVote
+			: Data::ItemNotificationType::Reaction)
+		: Data::ItemNotificationType::Message;
+	const auto options = getNotificationOptions(fields.item, type);
 	const auto item = fields.item;
 	const auto peer = item->history()->peer;
 	const auto reactionFrom = fields.reactionFrom;
@@ -1362,12 +1891,22 @@ void NativeManager::doShowNotification(NotificationFields &&fields) {
 		? tr::lng_notification_reminder(tr::now)
 		: subWithChat();
 	const auto fullTitle = addTargetAccountName(title, &peer->session());
+	const auto hideReactionSender = reactionFrom
+		&& !peer->session().api().reactionsNotifySettings()
+			.showPreviewsCurrent();
 	const auto subtitle = reactionFrom
-		? (reactionFrom != peer ? reactionFrom->name() : QString())
+		? ((!hideReactionSender && reactionFrom != peer)
+			? reactionFrom->name()
+			: QString())
 		: options.hideNameAndPhoto
 		? QString()
 		: item->notificationHeader();
-	const auto text = reactionFrom
+	const auto text = pollVote
+		? TextWithPermanentSpoiler(ComposePollVoteNotification(
+			item,
+			fields.pollVoteOption,
+			options.hideMessageText))
+		: reactionFrom
 		? TextWithPermanentSpoiler(ComposeReactionNotification(
 			item,
 			fields.reactionId,
@@ -1396,18 +1935,39 @@ void NativeManager::doShowNotification(NotificationFields &&fields) {
 			return Core::App().notifications().lookupSoundBytes(owner, 0);
 		});
 	} : Fn<NotificationSound()>();
+	auto actions = std::vector<NotificationAction>();
+	if (AllowNotificationActions(peer) && !options.hideMarkAsRead) {
+		if (const auto markup = item->inlineReplyMarkup()) {
+			using ButtonType = HistoryMessageMarkupButton::Type;
+			const auto &rows = markup->data.rows;
+			const auto rowsCount = int(rows.size());
+			for (auto row = 0; row != rowsCount; ++row) {
+				const auto &buttons = rows[row];
+				const auto colsCount = int(buttons.size());
+				for (auto col = 0; col != colsCount; ++col) {
+					const auto &button = buttons[col];
+					if (button.type == ButtonType::Callback) {
+						actions.push_back({
+							.id = u"callbackButton:%1:%2"_q.arg(row).arg(col),
+							.text = button.text,
+						});
+					}
+				}
+			}
+		}
+	}
+	const auto contextId = ItemContextId(item);
 	doShowNativeNotification({
 		.peer = item->history()->peer,
-		.topicRootId = item->topicRootId(),
-		.monoforumPeerId = (item->history()->amMonoforumAdmin()
-			? item->sublistPeerId()
-			: PeerId()),
+		.topicRootId = contextId.topicRootId,
+		.monoforumPeerId = contextId.monoforumPeerId,
 		.itemId = item->id,
 		.title = scheduled ? WrapFromScheduled(fullTitle) : fullTitle,
 		.subtitle = subtitle,
 		.message = text,
 		.sound = sound,
 		.options = options,
+		.actions = std::move(actions),
 	}, userpicView);
 }
 
@@ -1419,6 +1979,32 @@ System::~System() = default;
 
 QString WrapFromScheduled(const QString &text) {
 	return QString::fromUtf8("\xF0\x9F\x93\x85 ") + text;
+}
+
+QRect NotificationDisplayRect(Window::Controller *controller) {
+	const auto displayChecksum
+		= Core::App().settings().notificationsDisplayChecksum();
+
+	auto screen = (QScreen*)(nullptr);
+	if (displayChecksum) {
+		using namespace Platform;
+		for (const auto candidateScreen : QGuiApplication::screens()) {
+			if (ScreenNameChecksum(candidateScreen) == displayChecksum) {
+				screen = candidateScreen;
+				break;
+			}
+		}
+	}
+
+	if (screen) {
+		return screen->availableGeometry();
+	} else if (controller) {
+		return controller->widget()->desktopRect();
+	}
+	// When the last monitor is removed QGuiApplication has no screens at
+	// all, so primaryScreen() is nullptr.
+	const auto primary = QGuiApplication::primaryScreen();
+	return primary ? primary->availableGeometry() : QRect();
 }
 
 } // namespace Notifications

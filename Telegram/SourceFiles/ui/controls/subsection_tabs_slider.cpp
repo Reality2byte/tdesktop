@@ -11,15 +11,29 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ui/effects/ripple_animation.h"
 #include "ui/widgets/scroll_area.h"
 #include "ui/dynamic_image.h"
+#include "ui/painter.h"
+#include "ui/round_rect.h"
 #include "ui/unread_badge_paint.h"
+#include "ui/unread_counter_format.h"
+
 #include "styles/style_chat.h"
 #include "styles/style_dialogs.h"
 #include "styles/style_filter_icons.h"
+#include "styles/style_layers.h"
 
 namespace Ui {
 namespace {
 
 constexpr auto kMaxNameLines = 3;
+constexpr auto kVerticalPinScale = 0.6;
+constexpr auto kHorizontalPinScale = 0.75;
+
+int HorizontalPinWidth() {
+	return int(
+		std::ceil(
+			st::dialogsPinnedIcon.icon.width()
+				* kHorizontalPinScale));
+}
 
 class VerticalButton final : public SubsectionButton {
 public:
@@ -27,17 +41,32 @@ public:
 		not_null<QWidget*> parent,
 		not_null<SubsectionButtonDelegate*> delegate,
 		SubsectionTab &&data);
+	~VerticalButton();
 
 private:
 	void paintEvent(QPaintEvent *e) override;
 
 	void dataUpdatedHook() override;
+	void invalidateCache() override;
+	QImage prepareRippleMask() const override final {
+		return isPinned()
+			? _rippleMask
+			: Ui::RippleButton::prepareRippleMask();
+	}
 
-	void updateSize();
+	void updateSize() override;
+	void paintPinnedBackground(QPainter &p, const QRect &bgRect);
+	QPainterPath createClipPath(const QRect &rect) const;
+	[[nodiscard]] const QPainterPath &cachedClipPath(const QRect &rect);
 
 	const style::ChatTabsVertical &_st;
 	Text::String _text;
 	bool _subscribed = false;
+	RoundRect _roundRect;
+	QImage _rippleMask;
+	QPainterPath _clipPathCache;
+	QRect _clipPathRect;
+	bool _clipPathValid = false;
 
 };
 
@@ -53,10 +82,24 @@ private:
 	void paintEvent(QPaintEvent *e) override;
 
 	void dataUpdatedHook() override;
-	void updateSize();
+	void invalidateCache() override;
+	QImage prepareRippleMask() const override final {
+		return isPinned()
+			? _rippleMask
+			: Ui::RippleButton::prepareRippleMask();
+	}
+	void updateSize() override;
+	void paintPinnedBackground(QPainter &p, const QRect &bgRect);
+	QPainterPath createClipPath(const QRect &rect) const;
+	[[nodiscard]] const QPainterPath &cachedClipPath(const QRect &rect);
 
 	const style::SettingsSlider &_st;
 	Text::String _text;
+	RoundRect _roundRect;
+	QImage _rippleMask;
+	QPainterPath _clipPathCache;
+	QRect _clipPathRect;
+	bool _clipPathValid = false;
 
 };
 
@@ -66,8 +109,15 @@ VerticalButton::VerticalButton(
 	SubsectionTab &&data)
 : SubsectionButton(parent, delegate, std::move(data))
 , _st(st::chatTabsVertical)
-, _text(_st.nameStyle, _data.text, kDefaultTextOptions, _st.nameWidth) {
+, _text(_st.nameStyle, _data.text, kDefaultTextOptions, _st.nameWidth)
+, _roundRect(st::boxRadius, st::windowBgOver) {
 	updateSize();
+}
+
+VerticalButton::~VerticalButton() {
+	if (_subscribed) {
+		_data.userpic->subscribeToUpdates(nullptr);
+	}
 }
 
 void VerticalButton::dataUpdatedHook() {
@@ -75,10 +125,76 @@ void VerticalButton::dataUpdatedHook() {
 	updateSize();
 }
 
+void VerticalButton::invalidateCache() {
+	_roundRect.setColor(st::white);
+	if (isPinned()) {
+		const auto bgRect = rect()
+			- QMargins(_backgroundMargin, 0, _backgroundMargin, 0);
+		const auto ratio = style::DevicePixelRatio();
+		_rippleMask = QImage(
+			bgRect.size() * ratio,
+			QImage::Format_ARGB32_Premultiplied);
+		_rippleMask.setDevicePixelRatio(ratio);
+		_rippleMask.fill(Qt::transparent);
+		{
+			auto p = QPainter(&_rippleMask);
+			_roundRect.paintSomeRounded(p, QRect(QPoint(), bgRect.size()), 0);
+		}
+	} else {
+		_rippleMask = QImage();
+	}
+	_roundRect.setColor(st::shadowFg);
+	_clipPathValid = false;
+}
+
 void VerticalButton::updateSize() {
 	resize(_st.width, _st.baseHeight + std::min(
 		_st.nameStyle.font->height * kMaxNameLines,
 		_text.countHeight(_st.nameWidth, true)));
+	_clipPathValid = false;
+}
+
+void VerticalButton::paintPinnedBackground(QPainter &p, const QRect &bgRect) {
+	if (isFirstPinned() && isLastPinned()) {
+		_roundRect.paint(p, bgRect);
+	} else if (isFirstPinned()) {
+		_roundRect.paintSomeRounded(
+			p,
+			bgRect,
+			RectPart::TopLeft | RectPart::TopRight);
+	} else if (isLastPinned()) {
+		_roundRect.paintSomeRounded(
+			p,
+			bgRect,
+			RectPart::BottomLeft | RectPart::BottomRight);
+	} else {
+		_roundRect.paintSomeRounded(p, bgRect, 0);
+	}
+}
+
+QPainterPath VerticalButton::createClipPath(const QRect &rect) const {
+	QPainterPath path;
+	path.setFillRule(Qt::WindingFill);
+	const auto radius = st::boxRadius;
+	if (isFirstPinned() && isLastPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+	} else if (isFirstPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+		path.addRect(rect.adjusted(0, rect.height() / 2, 0, 0));
+	} else if (isLastPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+		path.addRect(rect.adjusted(0, 0, 0, -rect.height() / 2));
+	}
+	return path;
+}
+
+const QPainterPath &VerticalButton::cachedClipPath(const QRect &rect) {
+	if (!_clipPathValid || _clipPathRect != rect) {
+		_clipPathCache = createClipPath(rect);
+		_clipPathRect = rect;
+		_clipPathValid = true;
+	}
+	return _clipPathCache;
 }
 
 void VerticalButton::paintEvent(QPaintEvent *e) {
@@ -89,7 +205,18 @@ void VerticalButton::paintEvent(QPaintEvent *e) {
 		_st.rippleBg,
 		_st.rippleBgActive,
 		active);
-	paintRipple(p, QPoint(0, 0), &color);
+
+	if (isPinned()) {
+		const auto bgRect = rect()
+			- QMargins(_backgroundMargin, 0, _backgroundMargin, 0);
+		if (isFirstPinned() || isLastPinned()) {
+			p.setClipPath(cachedClipPath(bgRect));
+		}
+		paintPinnedBackground(p, bgRect);
+		paintRipple(p, QPoint(_backgroundMargin, 0), &color);
+	} else {
+		paintRipple(p, QPoint(0, 0), &color);
+	}
 
 	if (!_subscribed) {
 		_subscribed = true;
@@ -113,36 +240,35 @@ void VerticalButton::paintEvent(QPaintEvent *e) {
 	const auto &state = _data.badges;
 	const auto top = _st.userpicTop / 2;
 	auto right = width() - textLeft;
-	UnreadBadgeStyle st;
+	auto st = UnreadBadgeStyle();
 	if (state.unread) {
 		st.muted = state.unreadMuted;
-		const auto counter = (state.unreadCounter <= 0)
-			? QString()
-			: ((state.mention || state.reaction)
-				&& (state.unreadCounter > 999))
-			? (u"99+"_q)
-			: (state.unreadCounter > 999999)
-			? (u"99999+"_q)
-			: QString::number(state.unreadCounter);
+		const auto counter = FormatUnreadCounter(
+			state.unreadCounter,
+			state.mention || state.reaction,
+			true);
 		const auto badge = PaintUnreadBadge(p, counter, right, top, st);
 		right -= badge.width() + st.padding;
 	}
 	if (state.mention || state.reaction) {
-		UnreadBadgeStyle st;
-		st.sizeId = state.mention
-			? UnreadBadgeSize::Dialogs
-			: UnreadBadgeSize::ReactionInDialogs;
-		st.muted = state.mention
+		const auto muted = state.mention
 			? state.mentionMuted
 			: state.reactionMuted;
-		st.padding = 0;
-		st.textTop = 0;
-		const auto counter = QString();
-		const auto badge = PaintUnreadBadge(p, counter, right, top, st);
-		(state.mention
-			? st::dialogsUnreadMention.icon
-			: st::dialogsUnreadReaction.icon).paintInCenter(p, badge);
-		right -= badge.width() + st.padding + st::dialogsUnreadPadding;
+		const auto &icon = state.mention
+			? (muted
+				? st::dialogsUnreadMentionMuted.icon
+				: st::dialogsUnreadMention.icon)
+			: (muted
+				? st::dialogsUnreadReactionMuted.icon
+				: st::dialogsUnreadReaction.icon);
+		icon.paint(p, right - icon.width(), top, width());
+		right -= icon.width() + st::dialogsUnreadPadding;
+	}
+	if (isPinned() && isFirstPinned()) {
+		const auto offset = st::lineWidth * 5;
+		p.scale(kVerticalPinScale, kVerticalPinScale);
+		p.translate(offset + _backgroundMargin, offset);
+		st::dialogsPinnedIcon.icon.paint(p, 0, 0, width());
 	}
 }
 
@@ -152,19 +278,22 @@ HorizontalButton::HorizontalButton(
 	not_null<SubsectionButtonDelegate*> delegate,
 	SubsectionTab &&data)
 : SubsectionButton(parent, delegate, std::move(data))
-, _st(st) {
+, _st(st)
+, _roundRect(st::boxRadius, st::windowBgOver) {
 	dataUpdatedHook();
 }
 
 void HorizontalButton::updateSize() {
-	auto width = _st.strictSkip + _text.maxWidth();
+	const auto pinWidth = _reservePinnedIcon ? HorizontalPinWidth() : 0;
+	auto width = _st.strictSkip + _text.maxWidth() + pinWidth;
 
 	const auto &state = _data.badges;
-	UnreadBadgeStyle st;
+	auto st = UnreadBadgeStyle();
 	if (state.unread) {
-		const auto counter = (state.unreadCounter <= 0)
-			? QString()
-			: QString::number(state.unreadCounter);
+		const auto counter = FormatUnreadCounter(
+			state.unreadCounter,
+			false,
+			false);
 		const auto badge = CountUnreadBadgeSize(counter, st);
 		width += badge.width() + st.padding;
 	}
@@ -179,6 +308,52 @@ void HorizontalButton::updateSize() {
 		width += badge.width() + st.padding + st::dialogsUnreadPadding;
 	}
 	resize(width, _st.height);
+	_clipPathValid = false;
+}
+
+void HorizontalButton::paintPinnedBackground(
+		QPainter &p,
+		const QRect &bgRect) {
+	if (isFirstPinned() && isLastPinned()) {
+		_roundRect.paint(p, bgRect);
+	} else if (isFirstPinned()) {
+		_roundRect.paintSomeRounded(
+			p,
+			bgRect,
+			RectPart::TopLeft | RectPart::BottomLeft);
+	} else if (isLastPinned()) {
+		_roundRect.paintSomeRounded(
+			p,
+			bgRect,
+			RectPart::TopRight | RectPart::BottomRight);
+	} else {
+		_roundRect.paintSomeRounded(p, bgRect, 0);
+	}
+}
+
+QPainterPath HorizontalButton::createClipPath(const QRect &rect) const {
+	QPainterPath path;
+	path.setFillRule(Qt::WindingFill);
+	const auto radius = st::boxRadius;
+	if (isFirstPinned() && isLastPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+	} else if (isFirstPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+		path.addRect(rect.adjusted(rect.width() / 2, 0, 0, 0));
+	} else if (isLastPinned()) {
+		path.addRoundedRect(rect, radius, radius);
+		path.addRect(rect.adjusted(0, 0, -rect.width() / 2, 0));
+	}
+	return path;
+}
+
+const QPainterPath &HorizontalButton::cachedClipPath(const QRect &rect) {
+	if (!_clipPathValid || _clipPathRect != rect) {
+		_clipPathCache = createClipPath(rect);
+		_clipPathRect = rect;
+		_clipPathValid = true;
+	}
+	return _clipPathCache;
 }
 
 void HorizontalButton::dataUpdatedHook() {
@@ -192,6 +367,28 @@ void HorizontalButton::dataUpdatedHook() {
 	updateSize();
 }
 
+void HorizontalButton::invalidateCache() {
+	_roundRect.setColor(st::white);
+	if (isPinned()) {
+		const auto bgRect = rect()
+			- QMargins(0, _backgroundMargin, 0, _backgroundMargin);
+		const auto ratio = style::DevicePixelRatio();
+		_rippleMask = QImage(
+			bgRect.size() * ratio,
+			QImage::Format_ARGB32_Premultiplied);
+		_rippleMask.setDevicePixelRatio(ratio);
+		_rippleMask.fill(Qt::transparent);
+		{
+			auto p = QPainter(&_rippleMask);
+			_roundRect.paintSomeRounded(p, QRect(QPoint(), bgRect.size()), 0);
+		}
+	} else {
+		_rippleMask = QImage();
+	}
+	_roundRect.setColor(st::shadowFg);
+	_clipPathValid = false;
+}
+
 void HorizontalButton::paintEvent(QPaintEvent *e) {
 	auto p = QPainter(this);
 	const auto active = _delegate->buttonActive(this);
@@ -200,44 +397,82 @@ void HorizontalButton::paintEvent(QPaintEvent *e) {
 		_st.rippleBg,
 		_st.rippleBgActive,
 		active);
-	paintRipple(p, QPoint(0, 0), &color);
 
+	if (isPinned()) {
+		const auto bgRect = rect()
+			- QMargins(0, _backgroundMargin, 0, _backgroundMargin);
+		if (isFirstPinned() || isLastPinned()) {
+			p.setClipPath(cachedClipPath(bgRect));
+		}
+		paintPinnedBackground(p, bgRect);
+		paintRipple(p, QPoint(0, _backgroundMargin), &color);
+	} else {
+		paintRipple(p, QPoint(0, 0), &color);
+	}
+
+	const auto rtl = style::RightToLeft();
+	const auto labelWidth = _text.maxWidth();
+	const auto labelPadding = _st.strictSkip / 2;
+	const auto labelLeft = rtl
+		? (width() - labelWidth - labelPadding)
+		: labelPadding;
 	p.setPen(anim::pen(_st.labelFg, _st.labelFgActive, active));
-	_text.draw(p, {
-		.position = QPoint(_st.strictSkip / 2, _st.labelTop),
-		.outerWidth = width(),
-		.availableWidth = _text.maxWidth(),
-		.paused = _delegate->buttonPaused(),
-	});
+	_text.draw(
+		p,
+		{
+			.position = QPoint(labelLeft, _st.labelTop),
+			.availableWidth = labelWidth,
+			.paused = _delegate->buttonPaused(),
+		});
 
-	auto right = width() - _st.strictSkip + (_st.strictSkip / 2);
-	UnreadBadgeStyle st;
+	const auto pinWidth = _reservePinnedIcon ? HorizontalPinWidth() : 0;
+	auto right = width()
+		- pinWidth
+		- _st.strictSkip
+		+ (_st.strictSkip / 2);
+	auto st = UnreadBadgeStyle();
 	const auto &state = _data.badges;
 	const auto badgeTop = (height() - st.size) / 2;
 	if (state.unread) {
 		st.muted = state.unreadMuted;
-		const auto counter = (state.unreadCounter <= 0)
-			? QString()
-			: QString::number(state.unreadCounter);
-		const auto badge = PaintUnreadBadge(p, counter, right, badgeTop, st);
+		st.align = rtl ? style::al_left : style::al_right;
+		const auto counter = FormatUnreadCounter(
+			state.unreadCounter,
+			false,
+			false);
+		const auto badge = PaintUnreadBadge(
+			p,
+			counter,
+			rtl ? width() - right : right,
+			badgeTop,
+			st);
 		right -= badge.width() + st.padding;
 	}
 	if (state.mention || state.reaction) {
-		UnreadBadgeStyle st;
-		st.sizeId = state.mention
-			? UnreadBadgeSize::Dialogs
-			: UnreadBadgeSize::ReactionInDialogs;
-		st.muted = state.mention
+		const auto muted = state.mention
 			? state.mentionMuted
 			: state.reactionMuted;
-		st.padding = 0;
-		st.textTop = 0;
-		const auto counter = QString();
-		const auto badge = PaintUnreadBadge(p, counter, right, badgeTop, st);
-		(state.mention
-			? st::dialogsUnreadMention.icon
-			: st::dialogsUnreadReaction.icon).paintInCenter(p, badge);
-		right -= badge.width() + st.padding + st::dialogsUnreadPadding;
+		const auto &icon = state.mention
+			? (muted
+				? st::dialogsUnreadMentionMuted.icon
+				: st::dialogsUnreadMention.icon)
+			: (muted
+				? st::dialogsUnreadReactionMuted.icon
+				: st::dialogsUnreadReaction.icon);
+		icon.paint(p, right - icon.width(), badgeTop, width());
+	}
+
+	if (pinWidth && isPinned() && isLastPinned()) {
+		const auto &pin = st::dialogsPinnedIcon.icon;
+		const auto pinLeft = width() - pinWidth - _st.strictSkip / 3;
+		const auto pinTop
+			= (height() - pin.height() * kHorizontalPinScale) / 2;
+		p.translate(
+			rtl ? (width() - pinLeft - pinWidth) : pinLeft,
+			pinTop);
+		p.setRenderHint(QPainter::SmoothPixmapTransform);
+		p.scale(kHorizontalPinScale, kHorizontalPinScale);
+		pin.paint(p, 0, 0, pin.width());
 	}
 }
 
@@ -255,7 +490,10 @@ SubsectionButton::SubsectionButton(
 SubsectionButton::~SubsectionButton() = default;
 
 void SubsectionButton::setData(SubsectionTab &&data) {
+	Expects(_data.userpic.get() == data.userpic.get());
+
 	_data = std::move(data);
+	RippleButton::finishAnimating();
 	dataUpdatedHook();
 	update();
 }
@@ -264,11 +502,48 @@ DynamicImage *SubsectionButton::userpic() const {
 	return _data.userpic.get();
 }
 
-void SubsectionButton::setActiveShown(float64 activeShown) {
-	if (_activeShown != activeShown) {
-		_activeShown = activeShown;
+void SubsectionButton::setIsPinned(bool pinned) {
+	if (_isPinned != pinned) {
+		_isPinned = pinned;
+		invalidateCache();
 		update();
 	}
+}
+
+bool SubsectionButton::isPinned() const {
+	return _isPinned;
+}
+
+void SubsectionButton::setPinnedPosition(bool isFirst, bool isLast) {
+	if (_isFirstPinned != isFirst || _isLastPinned != isLast) {
+		_isFirstPinned = isFirst;
+		_isLastPinned = isLast;
+		invalidateCache();
+		update();
+	}
+}
+
+bool SubsectionButton::isFirstPinned() const {
+	return _isFirstPinned;
+}
+
+bool SubsectionButton::isLastPinned() const {
+	return _isLastPinned;
+}
+
+void SubsectionButton::setPinnedIconSpace(bool reserve) {
+	if (_reservePinnedIcon != reserve) {
+		_reservePinnedIcon = reserve;
+		RippleButton::finishAnimating();
+		updateSize();
+		invalidateCache();
+		update();
+	}
+}
+
+void SubsectionButton::setBackgroundMargin(int margin) {
+	_backgroundMargin = margin;
+	invalidateCache();
 }
 
 void SubsectionButton::contextMenuEvent(QContextMenuEvent *e) {
@@ -290,7 +565,7 @@ SubsectionSlider::~SubsectionSlider() = default;
 
 void SubsectionSlider::setupBar() {
 	_bar->setAttribute(Qt::WA_TransparentForMouseEvents);
-	sizeValue() | rpl::start_with_next([=](QSize size) {
+	sizeValue() | rpl::on_next([=](QSize size) {
 		const auto thickness = _barSt.stroke - (_barSt.stroke / 2);
 		_bar->setGeometry(
 			0,
@@ -298,7 +573,7 @@ void SubsectionSlider::setupBar() {
 			_vertical ? thickness : size.width(),
 			_vertical ? size.height() : thickness);
 	}, _bar->lifetime());
-	_bar->paintRequest() | rpl::start_with_next([=](QRect clip) {
+	_bar->paintRequest() | rpl::on_next([=](QRect clip) {
 		const auto start = -_barSt.stroke / 2;
 		const auto currentRange = getCurrentActiveRange();
 		const auto from = currentRange.from + _barSt.skip;
@@ -350,11 +625,30 @@ void SubsectionSlider::setSections(
 			_tabs.push_back(makeButton(std::move(data)));
 			_tabs.back()->show();
 		}
+		_tabs.back()->setBackgroundMargin(_barSt.radius);
 		_tabs.back()->move(_vertical ? 0 : size, _vertical ? size : 0);
 
 		const auto index = int(_tabs.size()) - 1;
-		_tabs.back()->setClickedCallback([=] {
-			activate(index);
+		const auto isPinned = (index >= _fixedCount)
+			&& (index < _fixedCount + _pinnedCount);
+		_tabs.back()->setIsPinned(isPinned);
+		const auto isFirst = isPinned && (index == _fixedCount);
+		const auto isLast = isPinned
+			&& (index == _fixedCount + _pinnedCount - 1);
+		_tabs.back()->setPinnedPosition(isFirst, isLast);
+		_tabs.back()->setPinnedIconSpace(!_vertical && isLast);
+		_tabs.back()->setClickedCallback([=, raw = _tabs.back().get()] {
+			if (_tabsReorderedOnce) {
+				const auto i = ranges::find(
+					_tabs,
+					raw,
+					&std::unique_ptr<SubsectionButton>::get);
+				if (i != end(_tabs)) {
+					activate(int(i - begin(_tabs)));
+				}
+			} else {
+				activate(index);
+			}
 		});
 		size += _vertical ? _tabs.back()->height() : _tabs.back()->width();
 	}
@@ -369,7 +663,7 @@ void SubsectionSlider::setSections(
 }
 
 void SubsectionSlider::activate(int index) {
-	if (_active == index) {
+	if (_isReorderingCallback && _isReorderingCallback()) {
 		return;
 	}
 	const auto old = _active;
@@ -384,7 +678,7 @@ void SubsectionSlider::activate(int index) {
 			}
 		}
 	};
-	const auto weak = MakeWeak(_bar);
+	const auto weak = base::make_weak(_bar);
 	_sectionActivated.fire_copy(index);
 	if (weak) {
 		const auto duration = st::chatTabsSlider.duration;
@@ -394,7 +688,7 @@ void SubsectionSlider::activate(int index) {
 	}
 }
 
-void SubsectionSlider::setActiveSectionFast(int active) {
+void SubsectionSlider::setActiveSectionFast(int active, bool ignoreScroll) {
 	Expects(active < int(_tabs.size()));
 
 	if (_active == active) {
@@ -403,13 +697,19 @@ void SubsectionSlider::setActiveSectionFast(int active) {
 	_active = active;
 	_activeFrom.stop();
 	_activeSize.stop();
-	const auto now = getFinalActiveRange();
-	_requestShown.fire({ now.from, now.from + now.size });
+	if (_active >= 0 && !ignoreScroll) {
+		const auto now = getFinalActiveRange();
+		_requestShown.fire({ now.from, now.from + now.size });
+	}
 	_bar->update();
 }
 
 rpl::producer<ScrollToRequest> SubsectionSlider::requestShown() const {
 	return _requestShown.events();
+}
+
+void SubsectionSlider::setIsReorderingCallback(Fn<bool()> callback) {
+	_isReorderingCallback = std::move(callback);
 }
 
 int SubsectionSlider::sectionsCount() const {
@@ -425,34 +725,13 @@ rpl::producer<int> SubsectionSlider::sectionContextMenu() const {
 }
 
 int SubsectionSlider::lookupSectionPosition(int index) const {
+	Expects(!_tabs.empty());
 	Expects(index >= 0 && index < _tabs.size());
 
 	return _vertical ? _tabs[index]->y() : _tabs[index]->x();
 }
 
 void SubsectionSlider::paintEvent(QPaintEvent *e) {
-}
-
-int SubsectionSlider::lookupSectionIndex(QPoint position) const {
-	Expects(!_tabs.empty());
-
-	const auto count = sectionsCount();
-	if (_vertical) {
-		for (auto i = 0; i != count; ++i) {
-			const auto tab = _tabs[i].get();
-			if (position.y() < tab->y() + tab->height()) {
-				return i;
-			}
-		}
-	} else {
-		for (auto i = 0; i != count; ++i) {
-			const auto tab = _tabs[i].get();
-			if (position.x() < tab->x() + tab->width()) {
-				return i;
-			}
-		}
-	}
-	return count - 1;
 }
 
 SubsectionSlider::Range SubsectionSlider::getFinalActiveRange() const {
@@ -511,6 +790,89 @@ not_null<SubsectionButton*> SubsectionSlider::buttonAt(int index) {
 	return _tabs[index].get();
 }
 
+void SubsectionSlider::setButtonShift(int index, int shift) {
+	Expects(index >= 0 && index < _tabs.size());
+
+	auto position = 0;
+	for (auto i = 0; i < index; ++i) {
+		position += _vertical ? _tabs[i]->height() : _tabs[i]->width();
+	}
+
+	const auto targetPos = position + shift;
+
+	_tabs[index]->move(
+		_vertical ? 0 : targetPos,
+		_vertical ? targetPos : 0);
+	recalculatePinnedPositionsByUI();
+}
+
+void SubsectionSlider::reorderButtons(int from, int to) {
+	Expects(from >= 0 && from < _tabs.size());
+	Expects(to >= 0 && to < _tabs.size());
+	if (from == to) {
+		return;
+	}
+
+	_active = base::reorder_index(_active, from, to);
+	base::reorder(_tabs, from, to);
+
+	auto position = 0;
+	const auto lastPinned = _fixedCount + _pinnedCount - 1;
+	for (auto i = 0; i < int(_tabs.size()); ++i) {
+		_tabs[i]->setPinnedIconSpace(
+			!_vertical
+				&& (_pinnedCount > 0)
+				&& (i == lastPinned));
+		_tabs[i]->move(_vertical ? 0 : position, _vertical ? position : 0);
+		position += _vertical ? _tabs[i]->height() : _tabs[i]->width();
+	}
+	_bar->update();
+	_tabsReorderedOnce = true;
+}
+
+void SubsectionSlider::recalculatePinnedPositions() {
+	for (auto i = 0; i < int(_tabs.size()); ++i) {
+		const auto isPinned = (i >= _fixedCount)
+			&& (i < _fixedCount + _pinnedCount);
+		_tabs[i]->setIsPinned(isPinned);
+		if (isPinned) {
+			const auto isFirst = (i == _fixedCount);
+			const auto isLast = (i == _fixedCount + _pinnedCount - 1);
+			_tabs[i]->setPinnedPosition(isFirst, isLast);
+		}
+	}
+}
+
+void SubsectionSlider::recalculatePinnedPositionsByUI() {
+	if (_pinnedCount == 0) {
+		return;
+	}
+
+	auto pinnedIndices = std::vector<int>();
+	for (auto i = 0; i < int(_tabs.size()); ++i) {
+		if (_tabs[i]->isPinned()) {
+			pinnedIndices.push_back(i);
+		}
+	}
+
+	if (pinnedIndices.empty()) {
+		return;
+	}
+
+	ranges::sort(pinnedIndices, [&](int a, int b) {
+		const auto posA = _vertical ? _tabs[a]->y() : _tabs[a]->x();
+		const auto posB = _vertical ? _tabs[b]->y() : _tabs[b]->x();
+		return posA < posB;
+	});
+
+	for (auto i = 0; i < int(pinnedIndices.size()); ++i) {
+		const auto index = pinnedIndices[i];
+		const auto isFirst = (i == 0);
+		const auto isLast = (i == int(pinnedIndices.size()) - 1);
+		_tabs[index]->setPinnedPosition(isFirst, isLast);
+	}
+}
+
 VerticalSlider::VerticalSlider(not_null<QWidget*> parent)
 : SubsectionSlider(parent, true) {
 }
@@ -541,19 +903,30 @@ std::unique_ptr<SubsectionButton> HorizontalSlider::makeButton(
 		std::move(data));
 }
 
-std::shared_ptr<DynamicImage> MakeAllSubsectionsThumbnail(
-		Fn<QColor()> textColor) {
+std::shared_ptr<DynamicImage> MakeIconSubsectionsThumbnail(
+		const style::icon &icon,
+		Fn<QColor()> textColor,
+		std::optional<QMargins> invertedPadding = {}) {
 	class Image final : public DynamicImage {
 	public:
-		Image(Fn<QColor()> textColor) : _textColor(std::move(textColor)) {
+		Image(
+			const style::icon &icon,
+			Fn<QColor()> textColor,
+			std::optional<QMargins> invertedPadding)
+		: _icon(icon)
+		, _textColor(std::move(textColor))
+		, _invertedPadding(invertedPadding) {
 			Expects(_textColor != nullptr);
 		}
 
-		std::shared_ptr<DynamicImage> clone() {
-			return std::make_shared<Image>(_textColor);
+		std::shared_ptr<DynamicImage> clone() override {
+			return std::make_shared<Image>(
+				_icon,
+				_textColor,
+				_invertedPadding);
 		}
 
-		QImage image(int size) {
+		QImage image(int size) override {
 			const auto ratio = style::DevicePixelRatio();
 			const auto full = size * ratio;
 			const auto color = _textColor();
@@ -561,19 +934,49 @@ std::shared_ptr<DynamicImage> MakeAllSubsectionsThumbnail(
 				_cache = QImage(
 					QSize(full, full),
 					QImage::Format_ARGB32_Premultiplied);
-				_cache.fill(Qt::TransparentMode);
+				_cache.setDevicePixelRatio(ratio);
 			} else if (_color == color) {
 				return _cache;
 			}
 			_color = color;
+			if (_invertedPadding) {
+				_cache.fill(Qt::transparent);
+				auto p = QPainter(&_cache);
+				const auto fill = QRect(QPoint(), _icon.size()).marginsAdded(
+					*_invertedPadding).size();
+				const auto inner = QRect(
+					(size - fill.width()) / 2,
+					(size - fill.height()) / 2,
+					fill.width(),
+					fill.height());
+				auto hq = PainterHighQualityEnabler(p);
+				const auto radius = fill.width() / 6.;
+				p.setPen(Qt::NoPen);
+				p.setBrush(color);
+				p.drawRoundedRect(inner, radius, radius);
+				_icon.paint(
+					p,
+					(inner.topLeft()
+						+ QPoint(
+							_invertedPadding->left(),
+							_invertedPadding->top())),
+					size);
+				return _cache;
+			}
+
 			if (_mask.isNull()) {
-				_mask = st::foldersAll.instance(QColor(255, 255, 255));
+				_mask = _icon.instance(QColor(255, 255, 255));
 			}
 			const auto position = ratio * QPoint(
 				(size - (_mask.width() / ratio)) / 2,
 				(size - (_mask.height() / ratio)) / 2);
 			if (_mask.width() <= full && _mask.height() <= full) {
-				style::colorizeImage(_mask, color, &_cache, QRect(), position);
+				style::colorizeImage(
+					_mask,
+					color,
+					&_cache,
+					QRect(),
+					position);
 			} else {
 				_cache = style::colorizeImage(_mask, color).scaled(
 					full,
@@ -584,7 +987,7 @@ std::shared_ptr<DynamicImage> MakeAllSubsectionsThumbnail(
 			}
 			return _cache;
 		}
-		void subscribeToUpdates(Fn<void()> callback) {
+		void subscribeToUpdates(Fn<void()> callback) override {
 			if (!callback) {
 				_cache = QImage();
 				_mask = QImage();
@@ -592,13 +995,33 @@ std::shared_ptr<DynamicImage> MakeAllSubsectionsThumbnail(
 		}
 
 	private:
+		const style::icon &_icon;
 		Fn<QColor()> _textColor;
 		QImage _mask;
 		QImage _cache;
 		QColor _color;
+		std::optional<QMargins> _invertedPadding;
 
 	};
-	return std::make_shared<Image>(std::move(textColor));
+	return std::make_shared<Image>(
+		icon,
+		std::move(textColor),
+		invertedPadding);
+}
+
+std::shared_ptr<DynamicImage> MakeAllSubsectionsThumbnail(
+		Fn<QColor()> textColor) {
+	return MakeIconSubsectionsThumbnail(
+		st::foldersAll,
+		std::move(textColor));
+}
+
+std::shared_ptr<DynamicImage> MakeNewChatSubsectionsThumbnail(
+		Fn<QColor()> textColor) {
+	return MakeIconSubsectionsThumbnail(
+		st::newChatIcon,
+		std::move(textColor),
+		st::newChatIconPadding);
 }
 
 } // namespace Ui

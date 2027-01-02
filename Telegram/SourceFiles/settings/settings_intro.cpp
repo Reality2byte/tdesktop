@@ -7,24 +7,23 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "settings/settings_intro.h"
 
-#include "settings/settings_advanced.h"
-#include "settings/settings_main.h"
-#include "settings/settings_chat.h"
+#include "boxes/abstract_box.h"
+#include "lang/lang_keys.h"
+#include "settings/sections/settings_advanced.h"
+#include "settings/sections/settings_chat.h"
+#include "settings/sections/settings_main.h"
 #include "settings/settings_codes.h"
-#include "ui/basic_click_handlers.h"
-#include "ui/wrap/fade_wrap.h"
-#include "ui/wrap/vertical_layout.h"
-#include "ui/widgets/shadow.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/scroll_area.h"
+#include "ui/wrap/fade_wrap.h"
+#include "ui/wrap/vertical_layout.h"
 #include "ui/cached_round_corners.h"
 #include "ui/vertical_list.h"
-#include "lang/lang_keys.h"
-#include "boxes/abstract_box.h"
 #include "window/window_controller.h"
-#include "styles/style_settings.h"
-#include "styles/style_layers.h"
+
 #include "styles/style_info.h"
+#include "styles/style_layers.h"
+#include "styles/style_settings.h"
 
 namespace Settings {
 namespace {
@@ -137,7 +136,7 @@ Ui::RpWidget *TopBar::pushButton(base::unique_qptr<Ui::RpWidget> button) {
 	auto weak = wrapped.get();
 	_buttons.push_back(std::move(wrapped));
 	weak->widthValue(
-	) | rpl::start_with_next([this] {
+	) | rpl::on_next([this] {
 		updateControlsGeometry(width());
 	}, lifetime());
 	return weak;
@@ -177,6 +176,11 @@ public:
 	IntroWidget(
 		QWidget *parent,
 		not_null<Window::Controller*> window);
+
+	QAccessible::Role accessibilityRole() override {
+		return QAccessible::Dialog;
+	}
+	QString accessibilityName() override;
 
 	void forceContentRepaint();
 
@@ -226,13 +230,13 @@ IntroWidget::IntroWidget(
 , _topShadow(this) {
 	_wrap->setAttribute(Qt::WA_OpaquePaintEvent);
 	_wrap->paintRequest(
-	) | rpl::start_with_next([=](QRect clip) {
+	) | rpl::on_next([=](QRect clip) {
 		auto p = QPainter(_wrap.data());
 		p.fillRect(clip, st::boxBg);
 	}, _wrap->lifetime());
 
 	_scrollTopSkip.changes(
-	) | rpl::start_with_next([this] {
+	) | rpl::on_next([this] {
 		updateControlsGeometry();
 	}, lifetime());
 
@@ -243,6 +247,10 @@ IntroWidget::IntroWidget(
 		) | rpl::filter([](bool shown) {
 			return true;
 		}));
+}
+
+QString IntroWidget::accessibilityName() {
+	return tr::lng_menu_settings(tr::now);
 }
 
 void IntroWidget::updateControlsGeometry() {
@@ -290,6 +298,7 @@ void IntroWidget::createTopBar(not_null<Window::Controller*> window) {
 		base::make_unique_q<Ui::IconButton>(
 			_topBar,
 			st::infoLayerTopBarClose));
+	close->setAccessibleName(tr::lng_close(tr::now));
 	close->addClickHandler([=] {
 		window->hideSettingsAndLayer();
 	});
@@ -300,6 +309,8 @@ void IntroWidget::createTopBar(not_null<Window::Controller*> window) {
 }
 
 void IntroWidget::setInnerWidget(object_ptr<Ui::RpWidget> content) {
+	using namespace rpl::mappers;
+
 	_innerWrap = _scroll->setOwnedWidget(
 		object_ptr<Ui::PaddingWrap<Ui::RpWidget>>(
 			this,
@@ -307,16 +318,15 @@ void IntroWidget::setInnerWidget(object_ptr<Ui::RpWidget> content) {
 			_innerWrap ? _innerWrap->padding() : style::margins()));
 	_innerWrap->move(0, 0);
 
-	// MSVC BUG + REGRESSION rpl::mappers::tuple :(
 	rpl::combine(
 		_scroll->scrollTopValue(),
 		_scroll->heightValue(),
-		_innerWrap->entity()->desiredHeightValue()
-	) | rpl::start_with_next([this](
+		_innerWrap->entity()->desiredHeightValue(),
+		tuple(_1, _1 + _2, _3)
+	) | rpl::on_next([this](
 			int top,
-			int height,
+			int bottom,
 			int desired) {
-		const auto bottom = top + height;
 		_innerDesiredHeight = desired;
 		_innerWrap->setVisibleTopBottom(top, bottom);
 		_scrollTillBottomChanges.fire_copy(std::max(desired - bottom, 0));
@@ -341,6 +351,14 @@ void IntroWidget::showContent(not_null<Window::Controller*> window) {
 }
 
 void IntroWidget::setInnerFocus() {
+	for (const auto childObject : _innerWrap->entity()->children()) {
+		const auto childWidget = static_cast<QWidget*>(childObject);
+		if (childObject->isWidgetType() && childWidget->focusPolicy() != Qt::NoFocus) {
+			childWidget->setFocus(Qt::OtherFocusReason);
+			return;
+		}
+	}
+
 	setFocus();
 }
 
@@ -419,11 +437,11 @@ void LayerWidget::setupHeightConsumers() {
 	_content->scrollTillBottomChanges(
 	) | rpl::filter([this] {
 		return !_inResize;
-	}) | rpl::start_with_next([this] {
+	}) | rpl::on_next([this] {
 		resizeToWidth(width());
 	}, lifetime());
 	_content->desiredHeightValue(
-	) | rpl::start_with_next([this](int height) {
+	) | rpl::on_next([this](int height) {
 		accumulate_max(_desiredHeight, height);
 		if (_content && !_inResize) {
 			resizeToWidth(width());
@@ -439,7 +457,7 @@ void LayerWidget::parentResized() {
 	const auto parentWidth = parentSize.width();
 	const auto newWidth = (parentWidth < MinimalSupportedWidth())
 		? parentWidth
-		: qMin(
+		: std::min(
 			parentWidth - 2 * st::infoMinimalLayerMargin,
 			st::infoDesiredWidth);
 	resizeToWidth(newWidth);

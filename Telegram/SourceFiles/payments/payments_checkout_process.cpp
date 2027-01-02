@@ -7,22 +7,26 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "payments/payments_checkout_process.h"
 
-#include "payments/payments_form.h"
-#include "payments/ui/payments_panel.h"
-#include "main/main_session.h"
-#include "main/main_account.h"
-#include "storage/storage_account.h"
-#include "history/history_item.h"
-#include "history/history.h"
-#include "data/data_user.h" // UserData::isBot.
-#include "boxes/passcode_box.h"
-#include "core/local_url_handlers.h" // TryConvertUrlToLocal.
-#include "core/file_utilities.h" // File::OpenUrl.
-#include "core/core_cloud_password.h" // Core::CloudPasswordState
-#include "core/click_handler_types.h"
-#include "lang/lang_keys.h"
-#include "apiwrap.h"
 #include "api/api_cloud_password.h"
+#include "api/api_updates.h"
+#include "apiwrap.h"
+#include "boxes/passcode_box.h"
+#include "core/application.h"
+#include "core/click_handler_types.h"
+#include "core/core_cloud_password.h" // Core::CloudPasswordState
+#include "core/core_screenshot_protection.h"
+#include "core/file_utilities.h" // File::OpenUrl.
+#include "core/local_url_handlers.h" // TryConvertUrlToLocal.
+#include "data/data_user.h" // UserData::isBot.
+#include "history/history.h"
+#include "history/history_item.h"
+#include "lang/lang_keys.h"
+#include "main/main_account.h"
+#include "main/main_session.h"
+#include "payments/ui/payments_panel.h"
+#include "payments/payments_form.h"
+#include "storage/storage_account.h"
+#include "webview/webview_dialog.h"
 #include "window/themes/window_theme.h"
 
 #include <QJsonDocument>
@@ -53,7 +57,7 @@ base::flat_map<not_null<Main::Session*>, SessionProcesses> Processes;
 	const auto j = Processes.emplace(session).first;
 	auto &result = j->second;
 	session->account().sessionChanges(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		Processes.erase(session);
 	}, result.lifetime);
 	return result;
@@ -131,16 +135,21 @@ void CheckoutProcess::Start(
 		Fn<void(NonPanelPaymentForm)> nonPanelPaymentFormProcess) {
 	const auto randomId = giftCodeInvoice.randomId;
 	auto id = InvoiceId{ std::move(giftCodeInvoice) };
-	auto &processes = LookupSessionProcesses(SessionFromId(id));
-	const auto i = processes.byRandomId.find(randomId);
-	if (i != end(processes.byRandomId)) {
-		i->second->setReactivateCallback(std::move(reactivate));
-		i->second->setNonPanelPaymentFormProcess(
-			std::move(nonPanelPaymentFormProcess));
-		i->second->requestActivate();
-		return;
+	const auto session = SessionFromId(id);
+	auto processes = &LookupSessionProcesses(session);
+	const auto i = processes->byRandomId.find(randomId);
+	if (i != end(processes->byRandomId)) {
+		if (i->second->_form->paymentSent()) {
+			i->second->setReactivateCallback(std::move(reactivate));
+			i->second->setNonPanelPaymentFormProcess(
+				std::move(nonPanelPaymentFormProcess));
+			i->second->requestActivate();
+			return;
+		}
+		i->second->closeAndReactivate(CheckoutResult::Cancelled);
+		processes = &LookupSessionProcesses(session); // close() may erase it
 	}
-	const auto j = processes.byRandomId.emplace(
+	const auto j = processes->byRandomId.emplace(
 		randomId,
 		std::make_unique<CheckoutProcess>(
 			std::move(id),
@@ -254,6 +263,11 @@ std::optional<PaidInvoice> CheckoutProcess::InvoicePaid(
 }
 
 void CheckoutProcess::ClearAll() {
+	if (Webview::InsideBlockingPopup()) {
+		// See the comment in CheckoutProcess::close().
+		Webview::RunWhenBlockingPopupFinished([] { ClearAll(); });
+		return;
+	}
 	Processes.clear();
 }
 
@@ -325,17 +339,31 @@ CheckoutProcess::CheckoutProcess(
 , _reactivate(std::move(reactivate))
 , _nonPanelPaymentFormProcess(std::move(nonPanelPaymentFormProcess)) {
 	_form->updates(
-	) | rpl::start_with_next([=](const FormUpdate &update) {
+	) | rpl::on_next([=](const FormUpdate &update) {
 		handleFormUpdate(update);
 	}, _lifetime);
 
+	Core::App().screenshotProtection().addContentReason(
+		_panel->widget(),
+		_panel->screenshotProtectionValue(),
+		_panel->lifetime());
+
+	const auto updates = &_session->updates();
+	rpl::single(
+		updates->simRestricted()
+	) | rpl::then(
+		updates->simRestrictionChanges()
+	) | rpl::on_next([=](bool restricted) {
+		_panel->widget()->setDisabled(restricted);
+	}, _panel->lifetime());
+
 	_panel->savedMethodChosen(
-	) | rpl::start_with_next([=](QString id) {
+	) | rpl::on_next([=](QString id) {
 		_form->chooseSavedMethod(id);
 	}, _panel->lifetime());
 
 	_panel->backRequests(
-	) | rpl::start_with_next([=] {
+	) | rpl::on_next([=] {
 		panelCancelEdit();
 	}, _panel->lifetime());
 	if (!_nonPanelPaymentFormProcess) {
@@ -345,7 +373,7 @@ CheckoutProcess::CheckoutProcess(
 
 	if (mode == Mode::Payment) {
 		_session->api().cloudPassword().state(
-		) | rpl::start_with_next([=](const Core::CloudPasswordState &state) {
+		) | rpl::on_next([=](const Core::CloudPasswordState &state) {
 			_form->setHasPassword(state.hasPassword);
 		}, _lifetime);
 	}
@@ -394,8 +422,14 @@ void CheckoutProcess::handleFormUpdate(const FormUpdate &update) {
 		showForm();
 		const auto submitted = (_submitState == SubmitState::Validating);
 		_submitState = SubmitState::Validated;
-		if (submitted) {
+		if (!submitted) {
+			return;
+		}
+		const auto &options = _form->shippingOptions();
+		if (options.list.empty()) {
 			panelSubmit();
+		} else if (options.selectedId.isEmpty()) {
+			chooseShippingOption();
 		}
 	}, [&](const PaymentMethodUpdate &data) {
 		showForm();
@@ -410,7 +444,7 @@ void CheckoutProcess::handleFormUpdate(const FormUpdate &update) {
 		UnregisterPaymentStart(this);
 		_submitState = SubmitState::Validated;
 		_panel->showWarning(data.bot->name(), data.provider->name());
-		if (const auto box = _enterPasswordBox.data()) {
+		if (const auto box = _enterPasswordBox.get()) {
 			box->closeBox();
 		}
 	}, [&](const VerificationNeeded &data) {
@@ -419,7 +453,10 @@ void CheckoutProcess::handleFormUpdate(const FormUpdate &update) {
 			rpl::single(_form->invoice().provider));
 		_sendFormFailed = false;
 		_sendFormPending = true;
-		if (!_panel->showWebview(data.url, false, std::move(bottomText))) {
+		if (!_panel->showWebview(
+				data.url,
+				Ui::WebviewMode::Verification,
+				std::move(bottomText))) {
 			File::OpenUrl(data.url);
 			close();
 		}
@@ -534,7 +571,7 @@ void CheckoutProcess::handleError(const Error &error) {
 		showToast({ "SmartGlocal Error: " + id });
 	} break;
 	case Error::Type::TmpPassword:
-		if (const auto box = _enterPasswordBox.data()) {
+		if (const auto box = _enterPasswordBox.get()) {
 			if (!box->handleCustomCheckError(id)) {
 				showToast({ "Error: Could not generate tmp password." });
 			}
@@ -542,7 +579,7 @@ void CheckoutProcess::handleError(const Error &error) {
 		break;
 	case Error::Type::Send:
 		_sendFormFailed = true;
-		if (const auto box = _enterPasswordBox.data()) {
+		if (const auto box = _enterPasswordBox.get()) {
 			box->closeBox();
 		}
 		if (_submitState == SubmitState::Finishing) {
@@ -598,6 +635,17 @@ void CheckoutProcess::closeAndReactivate(CheckoutResult result) {
 }
 
 void CheckoutProcess::close() {
+	if (Webview::InsideBlockingPopup()) {
+		// A blocking popup may have been opened from inside a webview
+		// callback, so the frames of that callback, and the closures
+		// owning them, are still on the stack below the popup. Destroying
+		// this process (and with it the panel and the webview) here would
+		// pull the ground from under them, so wait for a clean stack.
+		Webview::RunWhenBlockingPopupFinished(crl::guard(this, [=] {
+			close();
+		}));
+		return;
+	}
 	const auto i = Processes.find(_session);
 	if (i == end(Processes)) {
 		return;
@@ -646,10 +694,7 @@ void CheckoutProcess::panelSubmit() {
 		chooseShippingOption();
 	} else if (_submitState != SubmitState::Validated
 		&& options.list.empty()
-		&& (invoice.isShippingAddressRequested
-			|| invoice.isNameRequested
-			|| invoice.isEmailRequested
-			|| invoice.isPhoneRequested)) {
+		&& invoice.requestsInformation()) {
 		_submitState = SubmitState::Validating;
 		_form->validateInformation(_form->information());
 	} else if (!method.newCredentials
@@ -681,7 +726,9 @@ void CheckoutProcess::panelAcceptTermsAndSubmit() {
 void CheckoutProcess::panelWebviewMessage(
 		const QJsonDocument &message,
 		bool saveInformation) {
-	if (!message.isArray()) {
+	if (_sendFormPending) {
+		return;
+	} else if (!message.isArray()) {
 		LOG(("Payments Error: "
 			"Not an array received in buy_callback arguments."));
 		return;
@@ -857,7 +904,7 @@ void CheckoutProcess::requestPassword() {
 		fields.customSubmitButton = tr::lng_payments_password_submit();
 		fields.customCheckCallback = [=](
 				const Core::CloudPasswordResult &result,
-				QPointer<PasscodeBox> box) {
+				base::weak_qptr<PasscodeBox> box) {
 			_enterPasswordBox = box;
 			_form->submit(result);
 		};
@@ -878,12 +925,12 @@ void CheckoutProcess::panelSetPassword() {
 		rpl::merge(
 			box->newPasswordSet() | rpl::to_empty,
 			box->passwordReloadNeeded()
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_session->api().cloudPassword().reload();
 		}, box->lifetime());
 
 		box->clearUnconfirmedPassword(
-		) | rpl::start_with_next([=] {
+		) | rpl::on_next([=] {
 			_session->api().cloudPassword().clearUnconfirmedPassword();
 		}, box->lifetime());
 
@@ -903,7 +950,7 @@ void CheckoutProcess::getPasswordState(
 		return;
 	}
 	_session->api().cloudPassword().state(
-	) | rpl::start_with_next([=](const Core::CloudPasswordState &state) {
+	) | rpl::on_next([=](const Core::CloudPasswordState &state) {
 		_gettingPasswordState.destroy();
 		callback(state);
 	}, _gettingPasswordState);
@@ -956,7 +1003,11 @@ QVariant CheckoutProcess::panelClickHandlerContext() {
 void CheckoutProcess::performInitialSilentValidation() {
 	const auto &invoice = _form->invoice();
 	const auto &saved = _form->information();
+	// WHY: a flexible invoice makes the server forward the address to the
+	// bot as a shipping query, so validation must wait for the user's Pay.
 	if (invoice.receipt
+		|| invoice.isFlexible
+		|| !invoice.requestsInformation()
 		|| (invoice.isNameRequested && saved.name.isEmpty())
 		|| (invoice.isEmailRequested && saved.email.isEmpty())
 		|| (invoice.isPhoneRequested && saved.phone.isEmpty())

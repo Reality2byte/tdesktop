@@ -7,10 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "support/support_templates.h"
 
-#include "ui/toast/toast.h"
-#include "data/data_session.h"
 #include "core/shortcuts.h"
+#include "data/data_session.h"
 #include "main/main_session.h"
+#include "ui/toast/toast.h"
 
 #include <QtNetwork/QNetworkAccessManager>
 
@@ -450,7 +450,7 @@ struct Templates::Updates {
 Templates::Templates(not_null<Main::Session*> session) : _session(session) {
 	load();
 	Shortcuts::Requests(
-	) | rpl::start_with_next([=](not_null<Shortcuts::Request*> request) {
+	) | rpl::on_next([=](not_null<Shortcuts::Request*> request) {
 		using Command = Shortcuts::Command;
 		request->check(
 			Command::SupportReloadTemplates
@@ -463,7 +463,7 @@ Templates::Templates(not_null<Main::Session*> session) : _session(session) {
 
 void Templates::reload() {
 	_reloadToastSubscription = errors(
-	) | rpl::start_with_next([=](QStringList errors) {
+	) | rpl::on_next([=](QStringList errors) {
 		Ui::Toast::Show(errors.isEmpty()
 			? "Templates reloaded!"
 			: ("Errors:\n\n" + errors.join("\n\n")));
@@ -573,7 +573,7 @@ void Templates::updateRequestFinished(QNetworkReply *reply) {
 			errors = std::move(result.errors),
 			index = std::move(index)
 		]() mutable {
-			auto &existing = _data.files.at(path);
+			const auto &existing = _data.files.at(path);
 			auto &parsed = one.files.at(path);
 			MoveKeys(parsed, existing);
 			ReplaceFileIndex(_index, ComputeIndex(one), path);
